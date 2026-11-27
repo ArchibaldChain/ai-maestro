@@ -20,7 +20,7 @@ export interface SessionRow {
   native_id: string | null;
   parent_session_id: string | null;
   continued_from: string | null;
-  role: "chat" | "worker" | "dispatch";
+  role: "chat" | "worker" | "maestro";
   permission_profile: "chat" | "worker" | "dev";
   dev_mode: number;
   cwd: string;
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS session (
   native_id TEXT,
   parent_session_id TEXT REFERENCES session(id),
   continued_from TEXT REFERENCES session(id),
-  role TEXT NOT NULL DEFAULT 'chat' CHECK (role IN ('chat','worker','dispatch')),
+  role TEXT NOT NULL DEFAULT 'chat' CHECK (role IN ('chat','worker','maestro')),
   permission_profile TEXT NOT NULL DEFAULT 'chat' CHECK (permission_profile IN ('chat','worker','dev')),
   dev_mode INTEGER NOT NULL DEFAULT 0,
   cwd TEXT NOT NULL,
