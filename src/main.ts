@@ -1,0 +1,56 @@
+import http from "node:http";
+import { APP_NAME, loadConfig } from "./config.ts";
+import { Store } from "./db.ts";
+import { SessionManager } from "./session-manager.ts";
+import { createHandler } from "./server.ts";
+import { detectTailscaleIP, loadOrCreateToken, tcpProbe } from "./net.ts";
+
+const cfg = loadConfig();
+const { token, created } = loadOrCreateToken(cfg.tokenPath);
+
+if (await tcpProbe("127.0.0.1", cfg.port, 500)) {
+  console.error(`[${APP_NAME}] port ${cfg.port} on 127.0.0.1 is already in use (another instance?). Set MAESTRO_PORT.`);
+  process.exit(1);
+}
+
+const store = new Store(cfg.dbPath);
+const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg.claudeBin, defaultModel: cfg.defaultModel });
+const handler = createHandler({ store, manager, token });
+
+// Bind only loopback + the Tailscale address; never 0.0.0.0 (design §8.2).
+const tsIP = process.env.MAESTRO_NO_TAILSCALE ? null : await detectTailscaleIP();
+const hosts = ["127.0.0.1", ...(tsIP ? [tsIP] : [])];
+const servers: http.Server[] = [];
+for (const host of hosts) {
+  const srv = http.createServer(handler);
+  srv.requestTimeout = 0; // SSE connections are long-lived
+  await new Promise<void>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(cfg.port, host, () => resolve());
+  }).catch((e) => {
+    console.error(`[${APP_NAME}] cannot bind ${host}:${cfg.port}: ${e.message}`);
+    if (host === "127.0.0.1") process.exit(1);
+  });
+  if (srv.listening) servers.push(srv);
+}
+
+console.log(`[${APP_NAME}] data dir: ${cfg.dataDir}`);
+console.log(`[${APP_NAME}] token file: ${cfg.tokenPath} (0600)${created ? " - generated now" : ""}`);
+if (created) console.log(`[${APP_NAME}] token: ${token}`);
+for (const s of servers) {
+  const a = s.address() as { address: string; port: number };
+  console.log(`[${APP_NAME}] listening: http://${a.address}:${a.port}/   (first visit: append #token=<token>)`);
+}
+if (!tsIP) console.log(`[${APP_NAME}] ${process.env.MAESTRO_NO_TAILSCALE ? "MAESTRO_NO_TAILSCALE set" : "no Tailscale address found"}; loopback only`);
+
+let stopping = false;
+const shutdown = async () => {
+  if (stopping) return;
+  stopping = true;
+  for (const s of servers) { s.close(); s.closeAllConnections(); }
+  await manager.shutdown();
+  store.close();
+  process.exit(0);
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

@@ -1,0 +1,177 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Store } from "../src/db.ts";
+import { SessionManager } from "../src/session-manager.ts";
+import { createHandler } from "../src/server.ts";
+import { isTailscaleIPv4, loadOrCreateToken, tcpProbe } from "../src/net.ts";
+
+const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-claude.mjs");
+
+/** Minimal SSE reader over fetch (Authorization header; EventSource cannot set headers). */
+function sseClient(url: string, headers: Record<string, string>) {
+  const msgs: { event: string; id?: string; data: any }[] = [];
+  const waiters: [(m: any) => boolean, (m: any) => void][] = [];
+  const ac = new AbortController();
+  (async () => {
+    const r = await fetch(url, { headers, signal: ac.signal });
+    const dec = new TextDecoder();
+    let buf = "";
+    for await (const chunk of r.body as any) {
+      buf += dec.decode(chunk, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, i); buf = buf.slice(i + 2);
+        const m: any = { event: "message" };
+        for (const l of block.split("\n")) {
+          if (l.startsWith("event: ")) m.event = l.slice(7);
+          else if (l.startsWith("id: ")) m.id = l.slice(4);
+          else if (l.startsWith("data: ")) m.data = JSON.parse(l.slice(6));
+        }
+        if (m.data === undefined) continue;
+        msgs.push(m);
+        for (const w of [...waiters]) if (w[0](m)) { waiters.splice(waiters.indexOf(w), 1); w[1](m); }
+      }
+    }
+  })().catch(() => {});
+  const next = (pred: (m: any) => boolean, ms = 5000) => {
+    const hit = msgs.find(pred);
+    if (hit) return Promise.resolve(hit);
+    return new Promise<any>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("sse timeout")), ms);
+      waiters.push([pred, (m) => { clearTimeout(t); resolve(m); }]);
+    });
+  };
+  return { msgs, next, close: () => ac.abort() };
+}
+
+test("HTTP + SSE: auth, create session, stream, approval allow/deny, usage, rate limit, dev-mode restart with --resume", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-srv-"));
+  const projDir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-proj-"));
+  const fakeLog = path.join(dataDir, "fake.log");
+  const { token, created } = loadOrCreateToken(path.join(dataDir, "token"));
+  assert.ok(created);
+  assert.equal(fs.statSync(path.join(dataDir, "token")).mode & 0o777, 0o600);
+  assert.equal(loadOrCreateToken(path.join(dataDir, "token")).token, token);
+
+  const store = new Store(path.join(dataDir, "t.db"));
+  const manager = new SessionManager({ store, dataDir, claudeBin: FAKE,
+    baseEnv: { ...process.env, FAKE_CLAUDE_LOG: fakeLog, FAKE_UTIL: "0.96", ANTHROPIC_API_KEY: "leak" } });
+  const srv = http.createServer(createHandler({ store, manager, token }));
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as any).port}`;
+  const auth = { authorization: `Bearer ${token}` };
+  const post = (p: string, body: unknown, h: Record<string, string> = auth) =>
+    fetch(base + p, { method: "POST", headers: { ...h, "content-type": "application/json" }, body: JSON.stringify(body) });
+
+  try {
+    assert.equal((await fetch(base + "/api/state")).status, 401);
+    assert.equal((await fetch(base + "/api/state", { headers: { authorization: "Bearer nope" } })).status, 401);
+    assert.equal((await fetch(base + "/")).status, 200); // static shell is public, holds no data
+    const login = await post("/api/login", { token }, {});
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie")!.split(";")[0];
+    assert.match(login.headers.get("set-cookie")!, /HttpOnly; SameSite=Strict/);
+    assert.equal((await fetch(base + "/api/state", { headers: { cookie } })).status, 200);
+    // non-JSON POST rejected (CSRF guard)
+    assert.equal((await fetch(base + "/api/sessions", { method: "POST", headers: auth, body: "cwd=/" })).status, 415);
+
+    const sse = sseClient(base + "/api/stream", auth);
+    await sse.next((m) => m.event === "hello");
+
+    const cr = await post("/api/sessions", { cwd: projDir, model: "haiku", devMode: true });
+    assert.equal(cr.status, 201);
+    const s = await cr.json();
+    assert.equal(s.toolset.profile, "dev");
+    assert.equal(s.parent_session_id, null);
+    assert.equal((await post("/api/sessions", { cwd: "/definitely/not/here" })).status, 400);
+
+    // turn 1: WRITE -> allow
+    assert.equal((await post(`/api/sessions/${s.id}/messages`, { text: "WRITE please" })).status, 202);
+    const ap = await sse.next((m) => m.event === "approvals" && m.data.approvals.length === 1);
+    const reqId = ap.data.approvals[0].requestId;
+    assert.equal((await (await fetch(`${base}/api/sessions/${s.id}`, { headers: auth })).json()).status, "awaiting_input");
+    assert.equal((await post(`/api/sessions/${s.id}/permissions/${reqId}`, { allow: true })).status, 200);
+    assert.equal((await post(`/api/sessions/${s.id}/permissions/${reqId}`, { allow: true })).status, 409);
+    await sse.next((m) => m.event === "delta" && m.data.sessionId === s.id);
+    await sse.next((m) => m.event === "event" && m.data.kind === "assistant_msg" && m.data.text === "done: allowed");
+    await sse.next((m) => m.event === "event" && m.data.kind === "usage");
+    const rl = await sse.next((m) => m.event === "rate_limit");
+    assert.equal(rl.data.info.unifiedWindows.five_hour.utilization, 0.96);
+
+    // turn 2: WRITE -> deny
+    await post(`/api/sessions/${s.id}/messages`, { text: "WRITE again" });
+    const ap2 = await sse.next((m) => m.event === "approvals" && m.data.approvals.length === 1 && m.data.approvals[0].requestId !== reqId);
+    await post(`/api/sessions/${s.id}/permissions/${ap2.data.approvals[0].requestId}`, { allow: false, message: "nope" });
+    await sse.next((m) => m.event === "event" && m.data.kind === "assistant_msg" && m.data.text === "done: denied");
+    await sse.next((m) => m.event === "session" && m.data.session.id === s.id && m.data.session.status === "idle"
+      && JSON.parse(m.data.session.total_usage ?? "{}").turns === 2);
+
+    const view = await (await fetch(`${base}/api/sessions/${s.id}`, { headers: auth })).json();
+    assert.equal(view.status, "idle");
+    assert.ok(view.native_id);
+    assert.deepEqual(view.toolset.init_tools, ["Read", "Edit", "Write", "Bash"]);
+    assert.equal(view.total_usage.turns, 2);
+    assert.equal(view.context_tokens, 1115);
+
+    // event log: kinds and append-only
+    const evs = await (await fetch(`${base}/api/sessions/${s.id}/events`, { headers: auth })).json();
+    const kinds = new Set(evs.map((e: any) => e.kind));
+    for (const k of ["user_msg", "assistant_msg", "tool_use", "tool_result", "approval_req", "approval_resp", "usage", "rate_limit", "status"]) assert.ok(kinds.has(k), k);
+    assert.ok(evs.filter((e: any) => e.kind === "user_msg").every((e: any) => e.trigger === "user"));
+    assert.throws(() => store.db.exec("DELETE FROM event"), /append-only/);
+    assert.ok(fs.existsSync(path.join(dataDir, "sessions", s.id, "raw.jsonl")));
+
+    // SSE resume via Last-Event-ID replays persisted events
+    const lastSeq = evs.at(-1).seq;
+    const sse2 = sseClient(base + "/api/stream", { ...auth, "last-event-id": String(evs[0].seq) });
+    await sse2.next((m) => m.event === "event" && Number(m.id) === lastSeq);
+    sse2.close();
+
+    // dev mode off -> process restarted with --resume <native_id> and empty tool set
+    const dm = await post(`/api/sessions/${s.id}/dev-mode`, { enabled: false });
+    assert.equal((await dm.json()).toolset.profile, "chat");
+    await post(`/api/sessions/${s.id}/messages`, { text: "hello" });
+    await sse.next((m) => m.event === "event" && m.data.kind === "assistant_msg" && m.data.text === "echo: hello");
+    const spawns = fs.readFileSync(fakeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.argv);
+    assert.equal(spawns.length, 2);
+    assert.ok(!spawns[0].argv.includes("--resume"));
+    assert.equal(spawns[1].argv[spawns[1].argv.indexOf("--resume") + 1], view.native_id);
+    assert.equal(spawns[1].argv[spawns[1].argv.indexOf("--tools") + 1], "");
+    assert.ok(spawns.every((sp) => !sp.envHas.ANTHROPIC_API_KEY && !sp.envHas.OPENAI_API_KEY));
+
+    // crash mid-turn -> status error
+    await post(`/api/sessions/${s.id}/messages`, { text: "CRASH" });
+    await sse.next((m) => m.event === "session" && m.data.session.id === s.id && m.data.session.status === "error");
+    sse.close();
+  } finally {
+    await manager.shutdown();
+    srv.closeAllConnections();
+    srv.close();
+    store.close();
+  }
+});
+
+test("net helpers: tailscale range, short probe on closed port", async () => {
+  assert.ok(isTailscaleIPv4("100.78.68.77"));
+  assert.ok(!isTailscaleIPv4("100.10.0.1"));
+  assert.ok(!isTailscaleIPv4("10.0.0.1"));
+  const t0 = Date.now();
+  const open = await tcpProbe("127.0.0.1", 1, 500);
+  assert.equal(open, false);
+  assert.ok(Date.now() - t0 < 1500);
+});
+
+test("daemon restart marks live sessions dormant", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-db-"));
+  const st = new Store(path.join(dir, "x.db"));
+  const s = st.createSession({ cwd: dir, name: "x", devMode: false });
+  st.updateSession(s.id, { status: "running" });
+  new SessionManager({ store: st, dataDir: dir, claudeBin: FAKE });
+  assert.equal(st.getSession(s.id)!.status, "dormant");
+  st.close();
+});

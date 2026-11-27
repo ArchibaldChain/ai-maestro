@@ -1,0 +1,213 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import readline from "node:readline";
+
+/**
+ * Built-in tool sets per permission profile (design §6, §6.1, §6.3).
+ * chat: no built-in tools at all (M1 has no MCP server, so the session has zero tools).
+ * dev:  Read/Edit/Write/Bash; anything not auto-allowed by the CLI goes through
+ *       --permission-prompt-tool stdio and must be approved in the UI.
+ */
+export const PROFILE_TOOLS = {
+  chat: [] as string[],
+  dev: ["Read", "Edit", "Write", "Bash"],
+} as const;
+
+export type Profile = keyof typeof PROFILE_TOOLS;
+
+/** Flags that must never appear (design §1, G10). */
+const FORBIDDEN_ARGS = [
+  "--dangerously-skip-permissions",
+  "--allow-dangerously-skip-permissions",
+  "bypassPermissions",
+  "--yolo",
+  "danger-full-access",
+];
+const STRIPPED_ENV = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+
+export interface RunnerOptions {
+  claudeBin: string;
+  cwd: string;
+  profile: Profile;
+  model?: string | null;
+  resumeId?: string | null;
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "resumeId">): string[] {
+  const args = [
+    "-p",
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool", "stdio",
+    "--strict-mcp-config",
+  ];
+  if (o.model) args.push("--model", o.model);
+  if (o.resumeId) args.push("--resume", o.resumeId);
+  // --tools is variadic: keep it last and pass one comma-joined value. The prompt goes over
+  // stdin (stream-json), so nothing positional follows that could be swallowed.
+  args.push("--tools", PROFILE_TOOLS[o.profile].join(","));
+  assertSafeArgs(args);
+  return args;
+}
+
+export function buildChildEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const k of STRIPPED_ENV) delete env[k];
+  assertSafeEnv(env);
+  return env;
+}
+
+export function assertSafeArgs(args: string[]) {
+  for (const a of args) {
+    if (FORBIDDEN_ARGS.some((f) => a.includes(f))) throw new Error(`forbidden CLI argument: ${a}`);
+  }
+}
+
+export function assertSafeEnv(env: NodeJS.ProcessEnv) {
+  for (const k of STRIPPED_ENV) if (k in env) throw new Error(`child env must not contain ${k}`);
+}
+
+export type RunnerEvent =
+  | { type: "init"; sessionId: string; tools: string[]; model?: string; raw: any }
+  | { type: "text_delta"; text: string; parentToolUseId: string | null }
+  | { type: "assistant"; raw: any }
+  | { type: "user"; raw: any }
+  | { type: "permission_request"; requestId: string; toolName: string; input: any; toolUseId?: string;
+      agentId?: string; description?: string; raw: any }
+  | { type: "rate_limit"; info: any; raw: any }
+  | { type: "result"; raw: any }
+  | { type: "system"; subtype: string; raw: any }
+  | { type: "stderr"; text: string }
+  | { type: "parse_error"; line: string }
+  | { type: "exit"; code: number | null; signal: string | null; pendingRequestIds: string[] };
+
+export interface PermissionDecision {
+  allow: boolean;
+  message?: string;
+}
+
+/**
+ * One `claude -p` stream-json process. Multiple user turns go to the same process over stdin;
+ * a new process (with --resume <native id>) is only needed after exit or a tool-set change.
+ * Note: one process may emit several init/result pairs (background subagents) - a result is
+ * never treated as process end.
+ */
+export class ClaudeRunner extends EventEmitter {
+  readonly args: string[];
+  private child: ChildProcess | null = null;
+  private pending = new Map<string, any>(); // request_id -> original can_use_tool request
+  private exited = false;
+  private readonly opts: RunnerOptions;
+
+  constructor(opts: RunnerOptions) {
+    super();
+    this.opts = opts;
+    this.args = buildClaudeArgs(opts);
+  }
+
+  get alive() { return !!this.child && !this.exited; }
+  get pid() { return this.child?.pid; }
+  pendingRequestIds() { return [...this.pending.keys()]; }
+
+  start() {
+    if (this.child) throw new Error("runner already started");
+    const env = buildChildEnv(this.opts.baseEnv ?? process.env);
+    const child = spawn(this.opts.claudeBin, this.args, {
+      cwd: this.opts.cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true, // own process group
+    });
+    this.child = child;
+    child.on("error", (err) => this.emitEvent({ type: "stderr", text: `spawn error: ${err.message}` }));
+    child.stdin!.on("error", () => { /* EPIPE after exit is reported via exit */ });
+    const rl = readline.createInterface({ input: child.stdout! });
+    rl.on("line", (line) => this.handleLine(line));
+    child.stderr!.setEncoding("utf8");
+    child.stderr!.on("data", (d: string) => this.emitEvent({ type: "stderr", text: d }));
+    child.on("close", (code, signal) => {
+      this.exited = true;
+      const ids = [...this.pending.keys()];
+      this.pending.clear();
+      this.emitEvent({ type: "exit", code, signal, pendingRequestIds: ids });
+    });
+  }
+
+  private emitEvent(e: RunnerEvent) { this.emit("event", e); }
+
+  private write(obj: unknown) {
+    if (!this.alive) throw new Error("claude process is not running");
+    this.child!.stdin!.write(JSON.stringify(obj) + "\n");
+  }
+
+  sendUserMessage(text: string) {
+    this.write({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "" });
+  }
+
+  /** Answer a can_use_tool control_request (format verified in M0, docs/m0-results.md B.3). */
+  respondPermission(requestId: string, d: PermissionDecision) {
+    const req = this.pending.get(requestId);
+    if (!req) throw new Error(`no pending permission request ${requestId}`);
+    this.pending.delete(requestId);
+    const response = d.allow
+      // Unmodified input is echoed back as updatedInput (the CLI's control schema expects it on allow).
+      ? { behavior: "allow", updatedInput: req.input ?? {} }
+      : { behavior: "deny", message: d.message || "Denied by user" };
+    this.write({ type: "control_response", response: { subtype: "success", request_id: requestId, response } });
+  }
+
+  handleLine(line: string) {
+    if (!line.trim()) return;
+    let m: any;
+    try { m = JSON.parse(line); } catch { this.emitEvent({ type: "parse_error", line }); return; }
+    this.emit("raw", line);
+    switch (m.type) {
+      case "system":
+        if (m.subtype === "init") {
+          this.emitEvent({ type: "init", sessionId: m.session_id, tools: m.tools ?? [], model: m.model, raw: m });
+        } else {
+          this.emitEvent({ type: "system", subtype: m.subtype, raw: m });
+        }
+        return;
+      case "stream_event": {
+        const ev = m.event;
+        if (ev?.type === "content_block_delta" && ev.delta?.type === "text_delta") {
+          this.emitEvent({ type: "text_delta", text: ev.delta.text, parentToolUseId: m.parent_tool_use_id ?? null });
+        }
+        return;
+      }
+      case "assistant": this.emitEvent({ type: "assistant", raw: m }); return;
+      case "user": this.emitEvent({ type: "user", raw: m }); return;
+      case "rate_limit_event": this.emitEvent({ type: "rate_limit", info: m.rate_limit_info, raw: m }); return;
+      case "result": this.emitEvent({ type: "result", raw: m }); return;
+      case "control_request": {
+        const r = m.request ?? {};
+        if (r.subtype === "can_use_tool") {
+          this.pending.set(m.request_id, r);
+          this.emitEvent({ type: "permission_request", requestId: m.request_id, toolName: r.tool_name, input: r.input,
+            toolUseId: r.tool_use_id, agentId: r.agent_id, description: r.description, raw: m });
+        } else {
+          // Unknown control requests: acknowledge so the CLI does not stall (same as M0 driver).
+          this.write({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response: {} } });
+          this.emitEvent({ type: "system", subtype: `control_request:${r.subtype}`, raw: m });
+        }
+        return;
+      }
+      default:
+        this.emitEvent({ type: "system", subtype: String(m.type), raw: m });
+    }
+  }
+
+  /** Kill the whole process group (design §8.4). */
+  stop(graceMs = 3000): Promise<void> {
+    const child = this.child;
+    if (!child || this.exited) return Promise.resolve();
+    return new Promise((resolve) => {
+      child.once("close", () => resolve());
+      try { child.stdin!.end(); } catch {}
+      const kill = (sig: NodeJS.Signals) => { try { process.kill(-child.pid!, sig); } catch {} };
+      kill("SIGTERM");
+      setTimeout(() => { if (!this.exited) kill("SIGKILL"); }, graceMs).unref();
+    });
+  }
+}

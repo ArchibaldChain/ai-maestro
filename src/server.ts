@@ -1,0 +1,170 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { COOKIE_NAME } from "./config.ts";
+import { tokenEquals } from "./net.ts";
+import type { Store } from "./db.ts";
+import type { LiveMessage, SessionManager } from "./session-manager.ts";
+
+const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
+const STATIC: Record<string, [string, string]> = {
+  "/": ["index.html", "text/html; charset=utf-8"],
+  "/app.js": ["app.js", "text/javascript; charset=utf-8"],
+  "/style.css": ["style.css", "text/css; charset=utf-8"],
+};
+
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+function parseCookies(h: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (h ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function send(res: http.ServerResponse, status: number, body: unknown) {
+  const s = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(s);
+}
+
+async function readJson(req: http.IncomingMessage): Promise<any> {
+  // Requiring a JSON content type blocks simple cross-site form posts (plus SameSite=Strict cookie).
+  if (!String(req.headers["content-type"] ?? "").startsWith("application/json")) throw new HttpError(415, "expected application/json");
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > 1_000_000) throw new HttpError(413, "body too large");
+    chunks.push(c as Buffer);
+  }
+  try { return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}; }
+  catch { throw new HttpError(400, "invalid JSON"); }
+}
+
+export function createHandler(deps: { store: Store; manager: SessionManager; token: string }) {
+  const { store, manager, token } = deps;
+
+  const authed = (req: http.IncomingMessage) => {
+    const h = req.headers.authorization;
+    if (h?.startsWith("Bearer ") && tokenEquals(h.slice(7).trim(), token)) return true;
+    const c = parseCookies(req.headers.cookie)[COOKIE_NAME];
+    return !!c && tokenEquals(c, token);
+  };
+
+  const sessionView = (id: string) => {
+    const s = store.getSession(id);
+    if (!s) throw new HttpError(404, "no such session");
+    return { ...s, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
+      toolset: manager.toolInfo(s) };
+  };
+
+  const sse = (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive",
+      "x-accel-buffering": "no" });
+    const write = (event: string, data: unknown, id?: number) => {
+      res.write(`${id != null ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    const lastId = Number(req.headers["last-event-id"] ?? url.searchParams.get("after") ?? NaN);
+    write("hello", { approvals: manager.listApprovals(), rateLimit: manager.rateLimit,
+      maxSeq: (store.db.prepare("SELECT COALESCE(MAX(seq),0) AS m FROM event").get() as any).m });
+    if (Number.isFinite(lastId)) for (const e of store.eventsAfter(lastId)) write("event", e, e.seq);
+    const onLive = (m: LiveMessage) => {
+      if (m.kind === "event") write("event", m.event, m.event.seq);
+      else write(m.kind, m);
+    };
+    manager.on("live", onLive);
+    const hb = setInterval(() => res.write(": hb\n\n"), 25_000);
+    req.on("close", () => { clearInterval(hb); manager.off("live", onLive); });
+  };
+
+  return async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://x");
+      const p = url.pathname;
+      res.setHeader("x-content-type-options", "nosniff");
+      res.setHeader("referrer-policy", "no-referrer");
+
+      if (req.method === "GET" && STATIC[p]) {
+        const [file, type] = STATIC[p];
+        res.writeHead(200, { "content-type": type, "cache-control": "no-cache",
+          "content-security-policy": "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'" });
+        fs.createReadStream(path.join(PUBLIC_DIR, file)).pipe(res);
+        return;
+      }
+
+      if (req.method === "POST" && p === "/api/login") {
+        const body = await readJson(req);
+        if (typeof body.token !== "string" || !tokenEquals(body.token.trim(), token)) throw new HttpError(401, "bad token");
+        res.setHeader("set-cookie", `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
+        return send(res, 200, { ok: true });
+      }
+
+      if (!p.startsWith("/api/")) throw new HttpError(404, "not found");
+      if (!authed(req)) throw new HttpError(401, "unauthorized");
+
+      if (req.method === "GET" && p === "/api/stream") return sse(req, res, url);
+
+      if (req.method === "GET" && p === "/api/state") {
+        return send(res, 200, {
+          sessions: store.listSessions().map((s) => ({ ...sessionView(s.id), project_name: s.project_name })),
+          approvals: manager.listApprovals(), rateLimit: manager.rateLimit,
+        });
+      }
+
+      if (req.method === "POST" && p === "/api/sessions") {
+        const b = await readJson(req);
+        if (typeof b.cwd !== "string" || !b.cwd) throw new HttpError(400, "cwd required");
+        let s;
+        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: b.model, devMode: !!b.devMode }); }
+        catch (e: any) { throw new HttpError(400, e.message); }
+        return send(res, 201, sessionView(s.id));
+      }
+
+      const m = /^\/api\/sessions\/([0-9a-f-]{36})(\/.*)?$/.exec(p);
+      if (m) {
+        const id = m[1], sub = m[2] ?? "";
+        if (req.method === "GET" && sub === "") return send(res, 200, sessionView(id));
+        sessionView(id); // 404 check
+        if (req.method === "GET" && sub === "/events") {
+          return send(res, 200, store.eventsAfter(Number(url.searchParams.get("after") ?? 0), id));
+        }
+        if (req.method === "POST" && sub === "/messages") {
+          const b = await readJson(req);
+          if (typeof b.text !== "string" || !b.text.trim()) throw new HttpError(400, "text required");
+          manager.sendMessage(id, b.text);
+          return send(res, 202, { ok: true });
+        }
+        const pm = /^\/permissions\/([^/]+)$/.exec(sub);
+        if (req.method === "POST" && pm) {
+          const b = await readJson(req);
+          if (typeof b.allow !== "boolean") throw new HttpError(400, "allow (boolean) required");
+          try { manager.respondApproval(id, decodeURIComponent(pm[1]), b.allow, b.message); }
+          catch (e: any) { throw new HttpError(409, e.message); }
+          return send(res, 200, { ok: true });
+        }
+        if (req.method === "POST" && sub === "/dev-mode") {
+          const b = await readJson(req);
+          await manager.setDevMode(id, !!b.enabled);
+          return send(res, 200, sessionView(id));
+        }
+        if (req.method === "POST" && sub === "/stop") {
+          await manager.stopProcess(id);
+          return send(res, 200, { ok: true });
+        }
+      }
+      throw new HttpError(404, "not found");
+    } catch (e: any) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      if (!res.headersSent) send(res, status, { error: e.message });
+      else res.end();
+    }
+  };
+}

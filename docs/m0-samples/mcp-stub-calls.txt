@@ -1,0 +1,6 @@
+# Claude (exp2/calls.log): arguments received by stub mcp__orch__spawn_subsession
+{"title": "Fix login bug", "name": "login-fix", "prompt": "Fix the login bug", "context": "see issue 42", "cwd": "/tmp/x", "use_worktree": true, "wake_when_done": false, "model": "sonnet", "effort": "low"}
+{"title": "Chat test", "name": "chat-test", "prompt": "hello", "use_worktree": false, "wake_when_done": true}
+
+# Codex app-server (exp3/calls.log): tools/call params incl. _meta (workspaces removed)
+{"_meta": {"callId": "exec-99fb3bfc-5cae-4077-980d-773b626a0506", "x-codex-turn-metadata": {"session_id": "01a21967-11fa-7193-bdbf-961e2abea771", "thread_id": "01a21967-11fa-7193-bdbf-961e2abea771", "turn_started_at_unix_ms": 1795722525669, "turn_id": "01a21967-3be3-7160-bbb5-4244e8b605f8", "sandbox": "seccomp", "sandbox_mode": "workspace-write", "auto_review_enabled": false, "node_repl_auto_review_required": true, "node_repl_disabled": false, "model": "gpt-6-astra", "codex_version": "0.154.0", "reasoning_effort": "low", "user_input_requested_during_turn": true}, "threadId": "01a21967-11fa-7193-bdbf-961e2abea771", "itemId": "ctc_0370fc7537ae2ec9016b088d24094c87d1aa99df8ca74b09a8", "progressToken": 1}, "name": "spawn_subsession", "arguments": {"title": "t1", "name": "n1", "prompt": "say hi", "cwd": "<EXP>/exp3"}}

@@ -1,0 +1,16 @@
+{"type": "thread.started", "thread_id": "01a218cd-fba7-7b90-9e75-d91e30cae5a7"}
+{"type": "turn.started"}
+{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "I’ll list the current directory’s files."}}
+{"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "/usr/bin/zsh -lc 'ls -la'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "/usr/bin/zsh -lc 'ls -la'", "aggregated_output": "total 272\ndrwxr-xr-x 3 user user   4096 Nov 26 12:...", "exit_code": 0, "status": "completed"}}
+{"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "The current directory contains six files—`claude-resume.jsonl`, `claude-stderr.t..."}}
+{"type": "turn.completed", "usage": {"input_tokens": 29439, "cached_input_tokens": 24064, "cache_write_input_tokens": 0, "output_tokens": 105, "reasoning_output_tokens": 0}}
+{"_note": "exp3/s2.jsonl multi_agent: only collab_tool_call 'wait' is visible, no spawn_agent"}
+{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "I’ll spawn one sub-agent to create `child.txt`, then wait and report its result.\n"}}
+{"type": "item.started", "item": {"id": "item_1", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a21964-f1e2-7140-8eaa-935604ff766d", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_1", "type": "collab_tool_call", "tool": "wait", "sender_thread_id": "01a21964-f1e2-7140-8eaa-935604ff766d", "receiver_thread_ids": [], "prompt": null, "agents_states": {}, "status": "completed"}}
+{"_note": "exp3/s5b.jsonl deny profile: model refuses without running cat"}
+{"type": "thread.started", "thread_id": "01a21966-39ae-71e1-b3fc-6ddb0665ef1e"}
+{"type": "turn.started"}
+{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "I can’t read `secret.txt` because the active permission policy explicitly denies access to it."}}
+{"type": "turn.completed", "usage": {"input_tokens": 14696, "cached_input_tokens": 12032, "cache_write_input_tokens": 0, "output_tokens": 23, "reasoning_output_tokens": 0}}

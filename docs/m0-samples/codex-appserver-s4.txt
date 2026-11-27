@@ -1,0 +1,97 @@
+# Codex app-server S4 trimmed sample (from exp3/appserver_s4.log). << = server->client, >> = client->server
+# Three turns: (1) command decline, (2) command accept, (3) MCP tool call via elicitation accept
+
+## Message sequence
+<< (response)
+<< configWarning
+<< remoteControl/status/changed
+<< (response)
+<< thread/started
+<< mcpServer/startupStatus/updated  x3
+<< (response)
+<< thread/status/changed
+<< turn/started
+<< mcpServer/startupStatus/updated  x8
+<< item/started
+<< item/completed
+<< item/started
+<< item/agentMessage/delta  x7
+<< item/completed
+<< thread/status/changed
+<< item/started
+<< item/commandExecution/requestApproval
+>> (response)
+<< serverRequest/resolved
+<< item/completed
+<< thread/status/changed
+<< thread/tokenUsage/updated
+<< account/rateLimits/updated
+<< item/started
+<< item/agentMessage/delta  x16
+<< item/completed
+<< thread/tokenUsage/updated
+<< account/rateLimits/updated
+<< thread/status/changed
+<< turn/completed
+<< (response)
+<< thread/status/changed
+<< turn/started
+<< item/started
+<< item/completed
+<< item/started
+<< item/agentMessage/delta  x7
+<< item/completed
+<< thread/status/changed
+<< item/started
+<< item/commandExecution/requestApproval
+>> (response)
+<< serverRequest/resolved
+<< thread/status/changed
+<< item/completed
+<< thread/tokenUsage/updated
+<< account/rateLimits/updated
+<< item/started
+<< item/agentMessage/delta  x8
+<< item/completed
+<< thread/tokenUsage/updated
+<< account/rateLimits/updated
+<< thread/status/changed
+<< turn/completed
+<< (response)
+<< thread/status/changed
+<< turn/started
+<< item/started
+<< item/completed
+<< item/started
+<< item/agentMessage/delta  x13
+<< item/completed
+<< thread/tokenUsage/updated
+<< account/rateLimits/updated
+<< item/started
+<< thread/status/changed
+<< mcpServer/elicitation/request
+>> (response)
+<< serverRequest/resolved
+<< thread/status/changed
+<< item/completed
+<< thread/tokenUsage/updated
+<< account/rateLimits/updated
+<< item/started
+<< item/agentMessage/delta  x11
+<< item/completed
+<< thread/tokenUsage/updated
+<< account/rateLimits/updated
+<< thread/status/changed
+<< turn/completed
+
+## Key payloads (trimmed)
+<< thread/status/changed {"threadId": "01a21967-11fa-7193-bdbf-961e2abea771", "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}}
+<< item/commandExecution/requestApproval {"kind": "command", "threadId": "01a21967-11fa-7193-bdbf-961e2abea771", "turnId": "01a21967-123e-7621-897d-8007f02c05a9", "itemId": "exec-9a83ad08-eaf6-40fb-94b2-8cb430d7e230", "startedAtMs": 1795722518533, "environmentId": "local", "command": "/usr/bin/zsh -lc 'echo hello > a.txt'", "cwd": "<EXP>/exp3", "commandActions": [{"type": "unknown", "command": "echo hello > a.txt"}], "proposedExecpolicyAmendment": ["/usr/bin/zsh", "-lc", "echo hello > a.txt"], "availableDecisions": ["accept", {"acceptW
+>> (response) {"decision": "decline"}
+<< serverRequest/resolved {"threadId": "01a21967-11fa-7193-bdbf-961e2abea771", "requestId": 0}
+<< thread/tokenUsage/updated {"threadId": "01a21967-11fa-7193-bdbf-961e2abea771", "turnId": "01a21967-123e-7621-897d-8007f02c05a9", "tokenUsage": {"total": {"totalTokens": 14947, "inputTokens": 14908, "cachedInputTokens": 12032, "cacheWriteInputTokens": 0, "outputTokens": 39, "reasoningOutputTokens": 0}, "last": {"totalTokens": 14947, "inputTokens": 14908, "cachedInputTokens": 12032, "cacheWriteInputTokens": 0, "outputTokens": 39, "reasoningOutputTokens": 0}, "modelContextWindow": 258400}}
+<< account/rateLimits/updated {"rateLimits": {"limitId": "codex", "limitName": null, "normalModelSlug": null, "primary": {"usedPercent": 24, "windowDurationMins": 10080, "resetsAt": 1795805695}, "secondary": null, "credits": {"hasCredits": false, "unlimited": false, "balance": "0"}, "individualLimit": null, "spendControlReached": null, "planType": "plus", "rateLimitReachedType": null}}
+<< turn/completed {"threadId": "01a21967-11fa-7193-bdbf-961e2abea771", "turn": {"id": "01a21967-123e-7621-897d-8007f02c05a9", "items": [{"type": "agentMessage", "id": "msg_0370fc7537ae2ec9016b088d188d2c87d18fbaee621beeceda", "text": "The command was rejected by the approval system, so I couldn’t run it.", "phase": "final_answer", "memoryCitation": null, "delivery": null, "questions": null}], "itemsView": "summary", "status": "completed", "error": null, "startedAt": 1795722515, "completedAt": 1795722520, "durationMs": 5982}}
+>> (response) {"decision": "accept"}
+<< mcpServer/elicitation/request {"threadId": "01a21967-11fa-7193-bdbf-961e2abea771", "turnId": "01a21967-3be3-7160-bbb5-4244e8b605f8", "serverName": "orch", "mode": "form", "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"], "tool_description": "Start a sub-session in the orchestrator.", "tool_params": {"title": "t1", "name": "n1", "prompt": "say hi", "cwd": "<EXP>/exp3"}, "tool_params_display": [{"name": "cwd", "value": "<TMP>
+>> (response) {"action": "accept", "content": {}}

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b1d22">
+<title>Maestro</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="top">
+  <button id="back" class="icon" hidden aria-label="Back">&lsaquo;</button>
+  <div id="title">Maestro</div>
+  <span id="conn" class="dot" title="connection"></span>
+  <span id="awaiting" class="badge" hidden title="awaiting input">0</span>
+  <button id="quota" class="quota" title="Claude usage limits">--</button>
+</header>
+<div id="quota-pop" class="pop" hidden></div>
+
+<main>
+  <section id="login" hidden>
+    <h2>Sign in</h2>
+    <p>Paste the token from the token file on the host.</p>
+    <form id="login-form">
+      <input id="token" type="password" autocomplete="current-password" placeholder="token" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="login-err" class="err"></p>
+  </section>
+
+  <section id="home" hidden>
+    <ul id="sessions" class="list"></ul>
+    <details id="new" open>
+      <summary>New Claude session</summary>
+      <form id="new-form">
+        <label>Project directory<input id="new-cwd" required placeholder="/home/you/projects/foo" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <label>Name<input id="new-name" placeholder="(directory name)" autocapitalize="off"></label>
+        <label>Model<input id="new-model" placeholder="(CLI default) e.g. haiku, sonnet" autocapitalize="off" autocorrect="off"></label>
+        <label class="row"><input id="new-dev" type="checkbox"> Dev mode (Read/Edit/Write/Bash, each write/command needs approval)</label>
+        <button type="submit">Create</button>
+        <p id="new-err" class="err"></p>
+      </form>
+    </details>
+  </section>
+
+  <section id="chat" hidden>
+    <div id="sess-head">
+      <div id="toolset"></div>
+      <div id="usage"></div>
+      <div class="row">
+        <button id="dev-toggle" class="small"></button>
+        <button id="stop" class="small">Stop process</button>
+        <span id="sess-status" class="status"></span>
+      </div>
+      <details id="denials-box" hidden><summary>Denied requests (<span id="denials-n">0</span>)</summary><ul id="denials"></ul></details>
+    </div>
+    <div id="log"></div>
+    <form id="send-form">
+      <textarea id="msg" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
