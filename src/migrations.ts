@@ -1,0 +1,211 @@
+import type { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+
+/**
+ * PRAGMA user_version based schema migrations, run at daemon start (Store constructor).
+ * - Ordered list; migration N brings the DB from version N-1 to N.
+ * - Each migration runs in its own transaction and the user_version bump happens inside
+ *   that same transaction (user_version lives in the DB header page, so it rolls back too).
+ * - Before migrating an existing (non-empty) DB file, a consistent copy is written to
+ *   <data dir>/backups/ with VACUUM INTO (includes WAL content).
+ * - Migrations that rebuild tables set `foreignKeys: false`: PRAGMA foreign_keys is a no-op
+ *   inside a transaction, so it is switched off around the transaction and a
+ *   foreign_key_check runs before COMMIT (SQLite "12-step" table rebuild).
+ */
+export interface Migration {
+  version: number;
+  name: string;
+  foreignKeys?: boolean; // default true; false = run with FK enforcement off (table rebuild)
+  up(db: DatabaseSync): void;
+}
+
+/** v1 = the M1 schema exactly as shipped (baseline). IF NOT EXISTS so un-versioned M1 DBs adopt it as-is. */
+export const SCHEMA_V1 = `
+CREATE TABLE IF NOT EXISTS project (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  path TEXT NOT NULL UNIQUE,
+  trusted INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  name TEXT NOT NULL,
+  agent TEXT NOT NULL CHECK (agent IN ('claude','codex')),
+  model TEXT,
+  effort TEXT,
+  native_id TEXT,
+  parent_session_id TEXT REFERENCES session(id),
+  continued_from TEXT REFERENCES session(id),
+  role TEXT NOT NULL DEFAULT 'chat' CHECK (role IN ('chat','worker','maestro')),
+  permission_profile TEXT NOT NULL DEFAULT 'chat' CHECK (permission_profile IN ('chat','worker','dev')),
+  dev_mode INTEGER NOT NULL DEFAULT 0,
+  cwd TEXT NOT NULL,
+  worktree TEXT,
+  status TEXT NOT NULL DEFAULT 'idle',
+  wake_when_done INTEGER NOT NULL DEFAULT 0,
+  context_tokens INTEGER,
+  total_usage TEXT,
+  tools TEXT,
+  created_by TEXT NOT NULL DEFAULT 'user',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_parent ON session(parent_session_id);
+CREATE TABLE IF NOT EXISTS event (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES session(id),
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  "trigger" TEXT,
+  parent_tool_use_id TEXT,
+  agent_id TEXT,
+  payload TEXT NOT NULL,
+  text TEXT
+);
+CREATE INDEX IF NOT EXISTS event_session ON event(session_id, seq);
+CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(text, content='event', content_rowid='seq');
+CREATE TRIGGER IF NOT EXISTS event_ai AFTER INSERT ON event WHEN new.text IS NOT NULL BEGIN
+  INSERT INTO event_fts(rowid, text) VALUES (new.seq, new.text);
+END;
+-- append-only: forbid UPDATE/DELETE on event
+CREATE TRIGGER IF NOT EXISTS event_no_update BEFORE UPDATE ON event BEGIN
+  SELECT RAISE(ABORT, 'event table is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS event_no_delete BEFORE DELETE ON event BEGIN
+  SELECT RAISE(ABORT, 'event table is append-only');
+END;
+`;
+
+/** Event-table indexes and triggers (append-only guard + FTS feed), recreated by v2. */
+const EVENT_OBJECTS_V2 = `
+DROP TRIGGER IF EXISTS event_ai;
+DROP TRIGGER IF EXISTS event_no_update;
+DROP TRIGGER IF EXISTS event_no_delete;
+DROP INDEX IF EXISTS event_session;
+CREATE INDEX event_session ON event(session_id, seq);
+CREATE TRIGGER event_ai AFTER INSERT ON event WHEN new.text IS NOT NULL BEGIN
+  INSERT INTO event_fts(rowid, text) VALUES (new.seq, new.text);
+END;
+CREATE TRIGGER event_no_update BEFORE UPDATE ON event BEGIN
+  SELECT RAISE(ABORT, 'event table is append-only');
+END;
+CREATE TRIGGER event_no_delete BEFORE DELETE ON event BEGIN
+  SELECT RAISE(ABORT, 'event table is append-only');
+END;
+`;
+
+const SESSION_COLS = `id, project_id, name, agent, model, effort, native_id, parent_session_id, continued_from, role,
+  permission_profile, dev_mode, cwd, worktree, status, wake_when_done, context_tokens, total_usage, tools,
+  created_by, created_at, updated_at`;
+
+export const MIGRATIONS: Migration[] = [
+  { version: 1, name: "M1 baseline", up: (db) => db.exec(SCHEMA_V1) },
+  {
+    version: 2,
+    name: "node_id on project/session; session.role CHECK chat|worker|maestro (table rebuild)",
+    foreignKeys: false,
+    up: (db) => {
+      db.exec(`ALTER TABLE project ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local';`);
+      db.exec(`
+CREATE TABLE session_new (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id),
+  name TEXT NOT NULL,
+  agent TEXT NOT NULL CHECK (agent IN ('claude','codex')),
+  model TEXT,
+  effort TEXT,
+  native_id TEXT,
+  parent_session_id TEXT REFERENCES session(id),
+  continued_from TEXT REFERENCES session(id),
+  role TEXT NOT NULL DEFAULT 'chat' CHECK (role IN ('chat','worker','maestro')),
+  permission_profile TEXT NOT NULL DEFAULT 'chat' CHECK (permission_profile IN ('chat','worker','dev')),
+  dev_mode INTEGER NOT NULL DEFAULT 0,
+  cwd TEXT NOT NULL,
+  worktree TEXT,
+  status TEXT NOT NULL DEFAULT 'idle',
+  wake_when_done INTEGER NOT NULL DEFAULT 0,
+  context_tokens INTEGER,
+  total_usage TEXT,
+  tools TEXT,
+  created_by TEXT NOT NULL DEFAULT 'user',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  node_id TEXT NOT NULL DEFAULT 'local'
+);
+-- pre-rename DBs (role 'dispatch', created_by 'dispatch') are mapped to 'maestro'
+INSERT INTO session_new (${SESSION_COLS}, node_id)
+  SELECT id, project_id, name, agent, model, effort, native_id, parent_session_id, continued_from,
+    CASE role WHEN 'dispatch' THEN 'maestro' ELSE role END,
+    permission_profile, dev_mode, cwd, worktree, status, wake_when_done, context_tokens, total_usage, tools,
+    CASE created_by WHEN 'dispatch' THEN 'maestro' ELSE created_by END,
+    created_at, updated_at, 'local'
+  FROM session;
+DROP TABLE session;
+ALTER TABLE session_new RENAME TO session;
+CREATE INDEX session_parent ON session(parent_session_id);
+${EVENT_OBJECTS_V2}`);
+    },
+  },
+];
+
+export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;
+
+export function userVersion(db: DatabaseSync): number {
+  return Number((db.prepare("PRAGMA user_version").get() as any).user_version);
+}
+
+function hasUserTables(db: DatabaseSync): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
+}
+
+export interface MigrateResult { from: number; to: number; backup: string | null; applied: string[] }
+
+export function migrate(db: DatabaseSync, opts: { dbPath: string; backupDir?: string; migrations?: Migration[]; log?: (s: string) => void } ): MigrateResult {
+  const migrations = opts.migrations ?? MIGRATIONS;
+  const from = userVersion(db);
+  const target = migrations.at(-1)?.version ?? 0;
+  if (from > target) throw new Error(`database schema version ${from} is newer than this daemon supports (${target})`);
+  const pending = migrations.filter((m) => m.version > from);
+  const res: MigrateResult = { from, to: from, backup: null, applied: [] };
+  if (!pending.length) return res;
+
+  if (opts.dbPath !== ":memory:" && hasUserTables(db)) {
+    const dir = opts.backupDir ?? path.join(path.dirname(opts.dbPath), "backups");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const file = path.join(dir, `${path.basename(opts.dbPath)}.v${from}.${stamp}.bak`);
+    db.prepare("VACUUM INTO ?").run(file);
+    fs.chmodSync(file, 0o600);
+    res.backup = file;
+    opts.log?.(`backed up DB (schema v${from}) to ${file}`);
+  }
+
+  for (const m of pending) {
+    const fkOff = m.foreignKeys === false;
+    if (fkOff) db.exec("PRAGMA foreign_keys=OFF");
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        m.up(db);
+        if (fkOff) {
+          const bad = db.prepare("PRAGMA foreign_key_check").all();
+          if (bad.length) throw new Error(`migration v${m.version}: foreign key check failed: ${JSON.stringify(bad.slice(0, 3))}`);
+        }
+        db.exec(`PRAGMA user_version = ${m.version}`);
+        db.exec("COMMIT");
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    } finally {
+      if (fkOff) db.exec("PRAGMA foreign_keys=ON");
+    }
+    res.to = m.version;
+    res.applied.push(`v${m.version} ${m.name}`);
+    opts.log?.(`migrated DB to schema v${m.version}: ${m.name}`);
+  }
+  return res;
+}

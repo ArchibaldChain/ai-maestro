@@ -2,9 +2,14 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { migrate, type MigrateResult } from "./migrations.ts";
 
 export type SessionStatus =
-  | "running" | "queued" | "idle" | "awaiting_input" | "dormant" | "error" | "archived";
+  | "running" | "queued" | "waking" | "idle" | "awaiting_input" | "dormant" | "error" | "archived";
+
+export type AgentKind = "claude" | "codex";
+export type Role = "chat" | "worker" | "maestro";
+export type PermissionProfile = "chat" | "worker" | "dev";
 
 export type EventKind =
   | "user_msg" | "assistant_msg" | "tool_use" | "tool_result" | "subagent"
@@ -14,14 +19,14 @@ export interface SessionRow {
   id: string;
   project_id: string;
   name: string;
-  agent: "claude" | "codex";
+  agent: AgentKind;
   model: string | null;
   effort: string | null;
   native_id: string | null;
   parent_session_id: string | null;
   continued_from: string | null;
-  role: "chat" | "worker" | "maestro";
-  permission_profile: "chat" | "worker" | "dev";
+  role: Role;
+  permission_profile: PermissionProfile;
   dev_mode: number;
   cwd: string;
   worktree: string | null;
@@ -33,6 +38,7 @@ export interface SessionRow {
   created_by: string;
   created_at: string;
   updated_at: string;
+  node_id: string; // design §13.1: always 'local' for now
 }
 
 export interface EventRow {
@@ -47,75 +53,18 @@ export interface EventRow {
   text: string | null;
 }
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS project (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  path TEXT NOT NULL UNIQUE,
-  trusted INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS session (
-  id TEXT PRIMARY KEY,
-  project_id TEXT NOT NULL REFERENCES project(id),
-  name TEXT NOT NULL,
-  agent TEXT NOT NULL CHECK (agent IN ('claude','codex')),
-  model TEXT,
-  effort TEXT,
-  native_id TEXT,
-  parent_session_id TEXT REFERENCES session(id),
-  continued_from TEXT REFERENCES session(id),
-  role TEXT NOT NULL DEFAULT 'chat' CHECK (role IN ('chat','worker','maestro')),
-  permission_profile TEXT NOT NULL DEFAULT 'chat' CHECK (permission_profile IN ('chat','worker','dev')),
-  dev_mode INTEGER NOT NULL DEFAULT 0,
-  cwd TEXT NOT NULL,
-  worktree TEXT,
-  status TEXT NOT NULL DEFAULT 'idle',
-  wake_when_done INTEGER NOT NULL DEFAULT 0,
-  context_tokens INTEGER,
-  total_usage TEXT,
-  tools TEXT,
-  created_by TEXT NOT NULL DEFAULT 'user',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS session_parent ON session(parent_session_id);
-CREATE TABLE IF NOT EXISTS event (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id TEXT NOT NULL REFERENCES session(id),
-  ts TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  "trigger" TEXT,
-  parent_tool_use_id TEXT,
-  agent_id TEXT,
-  payload TEXT NOT NULL,
-  text TEXT
-);
-CREATE INDEX IF NOT EXISTS event_session ON event(session_id, seq);
-CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(text, content='event', content_rowid='seq');
-CREATE TRIGGER IF NOT EXISTS event_ai AFTER INSERT ON event WHEN new.text IS NOT NULL BEGIN
-  INSERT INTO event_fts(rowid, text) VALUES (new.seq, new.text);
-END;
--- append-only: forbid UPDATE/DELETE on event
-CREATE TRIGGER IF NOT EXISTS event_no_update BEFORE UPDATE ON event BEGIN
-  SELECT RAISE(ABORT, 'event table is append-only');
-END;
-CREATE TRIGGER IF NOT EXISTS event_no_delete BEFORE DELETE ON event BEGIN
-  SELECT RAISE(ABORT, 'event table is append-only');
-END;
-`;
-
 const now = () => new Date().toISOString();
 
 export class Store {
   readonly db: DatabaseSync;
+  readonly migration: MigrateResult;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, opts: { backupDir?: string; log?: (s: string) => void } = {}) {
     if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ":memory:") fs.chmodSync(dbPath, 0o600);
     this.db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
-    this.db.exec(SCHEMA);
+    this.migration = migrate(this.db, { dbPath, backupDir: opts.backupDir, log: opts.log });
   }
 
   close() { this.db.close(); }
@@ -133,15 +82,19 @@ export class Store {
     return id;
   }
 
-  createSession(s: { cwd: string; name: string; model?: string | null; devMode: boolean; parentSessionId?: string | null }): SessionRow {
+  createSession(s: { cwd: string; name: string; model?: string | null; devMode: boolean; parentSessionId?: string | null;
+    agent?: AgentKind; role?: Role }): SessionRow {
     const id = crypto.randomUUID();
     const projectId = this.ensureProject(s.cwd);
     const t = now();
+    const role = s.role ?? "chat";
+    const devMode = role === "chat" && s.devMode;
+    const profile: PermissionProfile = role === "worker" ? "worker" : devMode ? "dev" : "chat";
     this.db.prepare(`INSERT INTO session (id, project_id, name, agent, model, native_id, parent_session_id, role,
-      permission_profile, dev_mode, cwd, status, created_by, created_at, updated_at)
-      VALUES (?,?,?,'claude',?,NULL,?,'chat',?,?,?,'idle','user',?,?)`)
-      .run(id, projectId, s.name, s.model ?? null, s.parentSessionId ?? null,
-        s.devMode ? "dev" : "chat", s.devMode ? 1 : 0, path.resolve(s.cwd), t, t);
+      permission_profile, dev_mode, cwd, status, created_by, created_at, updated_at, node_id)
+      VALUES (?,?,?,?,?,NULL,?,?,?,?,?,'idle','user',?,?,'local')`)
+      .run(id, projectId, s.name, s.agent ?? "claude", s.model ?? null, s.parentSessionId ?? null, role,
+        profile, devMode ? 1 : 0, path.resolve(s.cwd), t, t);
     return this.getSession(id)!;
   }
 
@@ -165,7 +118,7 @@ export class Store {
   /** On daemon start: no process survives, so every live session becomes dormant (design §8.4). */
   markAllDormant() {
     this.db.prepare(`UPDATE session SET status = 'dormant', updated_at = ?
-      WHERE status IN ('running','queued','idle','awaiting_input')`).run(now());
+      WHERE status IN ('running','queued','waking','idle','awaiting_input')`).run(now());
   }
 
   appendEvent(e: { session_id: string; kind: EventKind; trigger?: string | null; parent_tool_use_id?: string | null;
@@ -187,7 +140,25 @@ export class Store {
     return this.db.prepare("SELECT * FROM event WHERE seq > ? ORDER BY seq LIMIT ?").all(afterSeq, limit) as unknown as EventRow[];
   }
 
-  latestEvent(kind: EventKind): EventRow | undefined {
+  latestEvent(kind: EventKind, agent?: AgentKind): EventRow | undefined {
+    if (agent) {
+      return this.db.prepare(`SELECT e.* FROM event e JOIN session s ON s.id = e.session_id
+        WHERE e.kind = ? AND s.agent = ? ORDER BY e.seq DESC LIMIT 1`).get(kind, agent) as EventRow | undefined;
+    }
     return this.db.prepare("SELECT * FROM event WHERE kind = ? ORDER BY seq DESC LIMIT 1").get(kind) as EventRow | undefined;
+  }
+
+  /** FTS5 search over extracted event text (design §5.2 shape: short snippets, never whole transcripts). */
+  search(query: string, o: { sessionId?: string; limit?: number } = {}) {
+    const limit = Math.min(Math.max(o.limit ?? 10, 1), 20);
+    // quote every term so user input cannot inject FTS syntax
+    const q = query.split(/\s+/).filter(Boolean).map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
+    if (!q) return [];
+    const rows = this.db.prepare(`SELECT e.seq, e.session_id, e.ts, e.kind, s.name AS session_name, s.agent,
+        snippet(event_fts, 0, '[', ']', '...', 24) AS snippet
+      FROM event_fts JOIN event e ON e.seq = event_fts.rowid JOIN session s ON s.id = e.session_id
+      WHERE event_fts MATCH ? ${o.sessionId ? "AND e.session_id = ?" : ""}
+      ORDER BY e.seq DESC LIMIT ?`).all(...(o.sessionId ? [q, o.sessionId, limit] : [q, limit])) as any[];
+    return rows.map((r) => ({ ...r, snippet: String(r.snippet ?? "").slice(0, 500) }));
   }
 }
