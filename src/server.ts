@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { COOKIE_NAME } from "./config.ts";
 import { tokenEquals } from "./net.ts";
+import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
 import type { Store } from "./db.ts";
 import type { LiveMessage, SessionManager } from "./session-manager.ts";
 
@@ -48,8 +49,9 @@ async function readJson(req: http.IncomingMessage): Promise<any> {
   catch { throw new HttpError(400, "invalid JSON"); }
 }
 
-export function createHandler(deps: { store: Store; manager: SessionManager; token: string }) {
+export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[] }) {
   const { store, manager, token } = deps;
+  const fsRoots = deps.fsRoots ?? resolveRoots(process.env.MAESTRO_FS_ROOTS);
 
   const authed = (req: http.IncomingMessage) => {
     const h = req.headers.authorization;
@@ -116,6 +118,15 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           sessions: store.listSessions().map((s) => ({ ...sessionView(s.id), project_name: s.project_name })),
           approvals: manager.listApprovals(), rateLimit: manager.rateLimit,
         });
+      }
+
+      if (req.method === "GET" && p === "/api/fs/dirs") {
+        try {
+          return send(res, 200, listDirs(url.searchParams.get("path") ?? undefined, fsRoots, url.searchParams.get("hidden") === "1"));
+        } catch (e: any) {
+          if (e instanceof FsError) throw new HttpError(e.status, e.message);
+          throw e;
+        }
       }
 
       if (req.method === "POST" && p === "/api/sessions") {

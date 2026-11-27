@@ -34,6 +34,7 @@
       <summary>New Claude session</summary>
       <form id="new-form">
         <label>Project directory<input id="new-cwd" required placeholder="/home/you/projects/foo" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <button type="button" id="browse" class="browse">Browse&hellip;</button>
         <label>Name<input id="new-name" placeholder="(directory name)" autocapitalize="off"></label>
         <label>Model<input id="new-model" placeholder="(CLI default) e.g. haiku, sonnet" autocapitalize="off" autocorrect="off"></label>
         <label class="row"><input id="new-dev" type="checkbox"> Dev mode (Read/Edit/Write/Bash, each write/command needs approval)</label>
@@ -61,6 +62,16 @@
     </form>
   </section>
 </main>
+<div id="fsb" class="fsb" hidden role="dialog" aria-label="Choose folder">
+  <div class="fsb-bar">
+    <button type="button" id="fsb-close" class="icon" aria-label="Close">&times;</button>
+    <div id="fsb-crumbs" class="crumbs"></div>
+  </div>
+  <label class="row fsb-hid"><input id="fsb-hidden" type="checkbox"> Show hidden</label>
+  <p id="fsb-err" class="err"></p>
+  <ul id="fsb-list" class="fsb-list"></ul>
+  <div class="fsb-foot"><button type="button" id="fsb-pick" class="primary">Select this folder</button></div>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -74,6 +74,51 @@ $("new-form").onsubmit = async (ev) => {
   } catch (e) { $("new-err").textContent = e.message; }
 };
 
+// ---- directory browser ----
+const fsb = { cur: null };
+function fsbLoad(p) {
+  const hid = $("fsb-hidden").checked ? "1" : "";
+  const q = new URLSearchParams(); if (p) q.set("path", p); if (hid) q.set("hidden", "1");
+  return api("GET", "/api/fs/dirs?" + q).then((d) => {
+    fsb.cur = d; $("fsb-err").textContent = "";
+    const crumbs = $("fsb-crumbs"); crumbs.textContent = "";
+    const rel = d.path.slice(d.root.length).split("/").filter(Boolean);
+    const crumbTo = (label, target, last) => {
+      const b = el("button", "crumb" + (last ? " cur" : ""), label); b.type = "button";
+      b.onclick = () => fsbGo(target); crumbs.append(b);
+    };
+    let acc = d.root;
+    crumbTo(d.root === "/" ? "/" : d.root.split("/").pop(), d.root, rel.length === 0);
+    rel.forEach((seg, i) => { acc = (acc === "/" ? "" : acc) + "/" + seg; crumbTo(seg, acc, i === rel.length - 1); });
+    const ul = $("fsb-list"); ul.textContent = "";
+    if (d.parent) {
+      const li = el("li", "up", ".. (up)"); li.onclick = () => fsbGo(d.parent); ul.append(li);
+    }
+    for (const e of d.entries) {
+      const li = el("li", null, ""); li.append(el("span", "nm", e.name));
+      if (e.isGitRepo) li.append(el("span", "git", "git"));
+      li.onclick = () => fsbGo(e.path); ul.append(li);
+    }
+    if (!d.entries.length) ul.append(el("li", "empty", "No subfolders"));
+    if (d.truncated) ul.append(el("li", "empty", "List truncated (first 500)"));
+  });
+}
+function fsbGo(p) { fsbLoad(p).catch((e) => { $("fsb-err").textContent = e.message; }); }
+$("browse").onclick = () => {
+  let start = $("new-cwd").value.trim(), last = "";
+  try { last = localStorage.getItem("lastBrowse") || ""; } catch {}
+  $("fsb").hidden = false; document.body.style.overflow = "hidden";
+  fsbLoad(start.startsWith("/") ? start : last).catch(() => fsbLoad("").catch((e) => { $("fsb-err").textContent = e.message; }));
+};
+$("fsb-close").onclick = () => { $("fsb").hidden = true; document.body.style.overflow = ""; };
+$("fsb-hidden").onchange = () => fsbGo(fsb.cur && fsb.cur.path);
+$("fsb-pick").onclick = () => {
+  if (!fsb.cur) return;
+  $("new-cwd").value = fsb.cur.path;
+  try { localStorage.setItem("lastBrowse", fsb.cur.path); } catch {}
+  $("fsb-close").onclick();
+};
+
 // ---- chat ----
 function renderHead() {
   const s = state.sessions.get(state.current); if (!s) return;

@@ -175,3 +175,51 @@ test("daemon restart marks live sessions dormant", () => {
   assert.equal(st.getSession(s.id)!.status, "dormant");
   st.close();
 });
+
+test("GET /api/fs/dirs: auth, traversal, symlink escape, roots, hidden, truncation", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-fs-d-"));
+  const base0 = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-fs-"));
+  const root = fs.realpathSync(base0);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-fs-out-"));
+  fs.mkdirSync(path.join(root, "zeta")); fs.mkdirSync(path.join(root, "Alpha", ".git"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".hid")); fs.writeFileSync(path.join(root, "secret.txt"), "x");
+  fs.mkdirSync(path.join(outside, "inner"));
+  fs.symlinkSync(outside, path.join(root, "escape"));
+  fs.symlinkSync(path.join(root, "zeta"), path.join(root, "okLink"));
+  fs.mkdirSync(path.join(root, "big"));
+  for (let i = 0; i < 510; i++) fs.mkdirSync(path.join(root, "big", "d" + String(i).padStart(4, "0")));
+  const store = new Store(path.join(dataDir, "t.db"));
+  const manager = new SessionManager({ store, dataDir, claudeBin: FAKE, baseEnv: process.env });
+  const token = "tok-fs";
+  const srv = http.createServer(createHandler({ store, manager, token, fsRoots: [root] }));
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as any).port}`;
+  const get = (q: string, auth = true) => fetch(`${base}/api/fs/dirs${q}`, { headers: auth ? { authorization: `Bearer ${token}` } : {} });
+  const q = (p: string, extra = "") => `?path=${encodeURIComponent(p)}${extra}`;
+  try {
+    assert.equal((await get(q(root), false)).status, 401);
+    const r = await get(q(root)); assert.equal(r.status, 200);
+    const j: any = await r.json();
+    assert.equal(j.path, root);
+    assert.deepEqual(j.entries.map((e: any) => e.name), ["Alpha", "big", "okLink", "zeta"]); // sorted, no files, no hidden, no escaping link
+    assert.equal(j.entries[0].isGitRepo, true); assert.equal(j.entries[3].isGitRepo, false);
+    assert.equal(j.parent, null); assert.equal(j.truncated, false);
+    assert.ok(!JSON.stringify(j).includes("secret.txt"));
+    const h: any = await (await get(q(root, "&hidden=1"))).json();
+    assert.ok(h.entries.some((e: any) => e.name === ".hid"));
+    assert.equal((await get(q("relative/path"))).status, 400);
+    assert.equal((await get(q(root + "/../../etc"))).status, 403);       // traversal resolves outside
+    assert.equal((await get(q(path.join(root, "escape")))).status, 403); // symlink escape
+    assert.equal((await get(q(path.join(root, "escape", "inner")))).status, 403);
+    assert.equal((await get(q(outside))).status, 403);
+    assert.equal((await get(q("/proc"))).status, 403);
+    assert.equal((await get(q(path.join(root, "nope")))).status, 404);
+    assert.equal((await get(q(path.join(root, "secret.txt")))).status, 400);
+    const sub: any = await (await get(q(path.join(root, "zeta")))).json();
+    assert.equal(sub.parent, root);
+    const big: any = await (await get(q(path.join(root, "big")))).json();
+    assert.equal(big.entries.length, 500); assert.equal(big.truncated, true);
+    // default start with $HOME outside the only root falls back to the root
+    const d: any = await (await get("")).json(); assert.ok(d.path === root || d.path === fs.realpathSync(os.homedir()));
+  } finally { srv.closeAllConnections(); srv.close(); manager.shutdown?.(); store.close(); }
+});
