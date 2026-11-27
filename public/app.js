@@ -3,7 +3,9 @@
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
-const state = { sessions: new Map(), approvals: [], rateLimit: null, current: null, lastSeq: 0, streamEl: null, es: null };
+const state = { sessions: new Map(), approvals: [], quota: {}, current: null, lastSeq: 0, streamEl: null, es: null };
+const AGENT_LABEL = { claude: "Claude", codex: "Codex" };
+const agentBadge = (a) => el("span", "agent " + (a || "claude"), AGENT_LABEL[a] || a || "Claude");
 
 async function api(method, path, body) {
   const r = await fetch(path, { method, credentials: "same-origin",
@@ -29,18 +31,26 @@ async function login(token) {
 
 // ---- top bar ----
 function pct(x) { return x == null ? "--" : Math.round(x * 100) + "%"; }
+// Quota icon: whichever agents have reported windows; the label names the agent with the highest use.
 function renderQuota() {
-  const w = state.rateLimit && state.rateLimit.unifiedWindows || {};
-  const f = w.five_hour && w.five_hour.utilization, s = w.seven_day && w.seven_day.utilization;
-  const max = Math.max(f ?? 0, s ?? 0);
+  const agents = Object.keys(state.quota || {}).filter((a) => state.quota[a] && state.quota[a].windows && state.quota[a].windows.length);
+  let top = null;
+  for (const a of agents) for (const w of state.quota[a].windows) if (!top || w.used > top.used) top = { agent: a, used: w.used };
   const b = $("quota");
-  b.textContent = state.rateLimit ? pct(max) : "--";
-  b.className = "quota" + (max >= 0.95 ? " red" : max >= 0.8 ? " yellow" : "");
+  b.textContent = top ? `${AGENT_LABEL[top.agent] || top.agent} ${pct(top.used)}` : "--";
+  b.className = "quota" + (top && top.used >= 0.95 ? " red" : top && top.used >= 0.8 ? " yellow" : "");
   const pop = $("quota-pop");
   pop.textContent = "";
-  if (!state.rateLimit) { pop.append(el("div", null, "No rate_limit_event received yet.")); return; }
-  pop.append(el("div", null, `five_hour: ${pct(f)}`), el("div", null, `seven_day: ${pct(s)}`),
-    el("div", "note", `status: ${state.rateLimit.status || "?"}`));
+  if (!agents.length) { pop.append(el("div", null, "No usage-limit data received yet.")); return; }
+  for (const a of agents) {
+    const q = state.quota[a];
+    pop.append(el("div", null, AGENT_LABEL[a] || a));
+    for (const w of q.windows) {
+      const reset = w.resetsAt ? ` (resets ${new Date((typeof w.resetsAt === "number" && w.resetsAt < 1e12 ? w.resetsAt * 1000 : w.resetsAt)).toLocaleString()})` : "";
+      pop.append(el("div", "note", `${w.name}: ${pct(w.used)}${reset}`));
+    }
+    if (q.status || q.reached) pop.append(el("div", "note", `status: ${q.reached || q.status}`));
+  }
 }
 $("quota").onclick = () => { $("quota-pop").hidden = !$("quota-pop").hidden; };
 function renderAwaiting() {
@@ -57,21 +67,55 @@ function renderSessions() {
     (waiting.has(b.id) - waiting.has(a.id)) || (b.updated_at > a.updated_at ? 1 : -1));
   for (const s of list) {
     const li = el("li", waiting.has(s.id) ? "awaiting" : "");
-    const top = el("div"); top.append(el("b", null, s.name + " "), el("span", "status " + s.status, s.status));
-    li.append(top, el("div", "meta", `${s.cwd} - ${s.model || "default model"} - ${s.dev_mode ? "dev" : "chat"} - ctx ${s.context_tokens ?? "-"} tok`));
+    const top = el("div"); top.append(el("b", null, s.name + " "), agentBadge(s.agent), " ", el("span", "status " + s.status, statusLabel(s)));
+    li.append(top, el("div", "meta", `${s.cwd} - ${s.model || "default model"} - ${s.role === "worker" ? "worker" : s.dev_mode ? "dev" : "chat"} - ctx ${s.context_tokens ?? "-"} tok`));
     li.onclick = () => openSession(s.id);
     ul.append(li);
   }
   if (!list.length) ul.append(el("li", "meta", "No sessions yet."));
 }
+function statusLabel(s) {
+  const r = s.runtime || {};
+  if (s.status === "queued" && r.queue_position) return `queued #${r.queue_position}`;
+  return s.status;
+}
+// Codex: worker only (no verified hard tool block, design §6.0/§13.2); the daemon refuses chat as well.
+function syncNewForm() {
+  const codex = $("new-agent").value === "codex";
+  const chatOpt = $("new-role").querySelector('option[value="chat"]');
+  chatOpt.disabled = codex;
+  if (codex) $("new-role").value = "worker";
+  $("new-role-note").hidden = !codex;
+  $("new-dev-row").hidden = $("new-role").value !== "chat";
+  $("new-model").placeholder = codex ? "(CLI default) e.g. gpt-5.4-mini" : "(CLI default) e.g. haiku, sonnet";
+}
+$("new-agent").onchange = syncNewForm; $("new-role").onchange = syncNewForm;
 $("new-form").onsubmit = async (ev) => {
   ev.preventDefault();
   try {
+    const role = $("new-role").value;
     const s = await api("POST", "/api/sessions", { cwd: $("new-cwd").value.trim(), name: $("new-name").value.trim() || undefined,
-      model: $("new-model").value.trim() || undefined, devMode: $("new-dev").checked });
+      model: $("new-model").value.trim() || undefined, agent: $("new-agent").value, role, devMode: role === "chat" && $("new-dev").checked });
     try { localStorage.setItem("lastCwd", $("new-cwd").value.trim()); } catch {}
     state.sessions.set(s.id, s); $("new-err").textContent = ""; openSession(s.id);
   } catch (e) { $("new-err").textContent = e.message; }
+};
+
+// ---- history search (FTS) ----
+$("search-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const q = $("search-q").value.trim(); const ul = $("search-results");
+  if (!q) { ul.hidden = true; return; }
+  try {
+    const rows = await api("GET", "/api/search?q=" + encodeURIComponent(q) + "&limit=20");
+    ul.textContent = ""; ul.hidden = false;
+    if (!rows.length) ul.append(el("li", "meta", "No matches."));
+    for (const r of rows) {
+      const li = el("li"); li.append(el("div", "meta", `${r.session_name} (${AGENT_LABEL[r.agent] || r.agent}) - ${r.kind} - ${new Date(r.ts).toLocaleString()}`), el("div", null, r.snippet));
+      li.onclick = () => { if (state.sessions.has(r.session_id)) openSession(r.session_id); };
+      ul.append(li);
+    }
+  } catch (e) { ul.hidden = false; ul.textContent = e.message; }
 };
 
 // ---- directory browser ----
@@ -124,18 +168,22 @@ function renderHead() {
   const s = state.sessions.get(state.current); if (!s) return;
   $("title").textContent = s.name;
   const t = s.toolset || {};
-  const tools = t.init_tools ? (t.init_tools.length ? t.init_tools.join(", ") : "none") : `${(t.configured_tools || []).join(", ") || "none"} (configured; not started yet)`;
+  const tools = t.init_tools ? (t.init_tools.length ? t.init_tools.join(", ") : "none") : `${(t.configured_tools || []).join(", ") || "none"}${s.agent === "codex" ? "" : " (configured; not started yet)"}`;
   const ts = $("toolset"); ts.textContent = "";
-  ts.append("role ", el("b", null, t.role || "chat"), " - profile ", el("b", null, t.profile || "chat"),
-    " - dev mode ", el("b", null, t.dev_mode ? "on" : "off"), " - tools: ", el("b", null, tools), " - MCP: none");
+  ts.append("role ", el("b", null, t.role || "chat"), " - profile ", el("b", null, t.profile || "chat"));
+  if (t.role === "chat") ts.append(" - dev mode ", el("b", null, t.dev_mode ? "on" : "off"));
+  if (t.sandbox) ts.append(" - sandbox ", el("b", null, t.sandbox), " - approvals ", el("b", null, t.approval_policy || "?"));
+  ts.append(" - tools: ", el("b", null, tools), " - MCP: ", el("b", null, (t.mcp_servers || []).join(", ") || "none"));
   const u = s.total_usage;
   $("usage").textContent = u ? `context ${s.context_tokens ?? "-"} tok - total in ${u.input_tokens} / out ${u.output_tokens} / cache read ${u.cache_read_input_tokens} / cache write ${u.cache_creation_input_tokens} - ${u.turns} turns - list-price est $${(u.est_cost_usd_list || 0).toFixed(4)}` : "no usage yet";
   $("dev-toggle").textContent = s.dev_mode ? "Disable dev mode" : "Enable dev mode";
-  $("sess-status").textContent = s.status; $("sess-status").className = "status " + s.status;
+  $("dev-toggle").hidden = s.role !== "chat";
+  const ab = $("sess-agent"); ab.className = "agent " + (s.agent || "claude"); ab.textContent = AGENT_LABEL[s.agent] || "Claude";
+  $("sess-status").textContent = statusLabel(s); $("sess-status").className = "status " + s.status;
 }
 $("dev-toggle").onclick = async () => {
   const s = state.sessions.get(state.current);
-  if (!confirm(`${s.dev_mode ? "Disable" : "Enable"} dev mode? The claude process restarts with --resume on the next message.`)) return;
+  if (!confirm(`${s.dev_mode ? "Disable" : "Enable"} dev mode? The process restarts and resumes on the next message.`)) return;
   try { state.sessions.set(s.id, await api("POST", `/api/sessions/${s.id}/dev-mode`, { enabled: !s.dev_mode })); renderHead(); }
   catch (e) { alert(e.message); }
 };
@@ -189,17 +237,25 @@ function renderEvent(e, live) {
     }
     case "usage": {
       const u = p.usage || {};
+      if (p.codex_token_usage) {
+        log.append(el("div", "note", `turn done (${p.subtype}) - in ${u.input_tokens ?? 0}, out ${u.output_tokens ?? 0}, cached ${u.cache_read_input_tokens ?? 0}`));
+        break;
+      }
       log.append(el("div", "note", `turn done (${p.subtype}) - in ${u.input_tokens ?? 0}, out ${u.output_tokens ?? 0}, cache read ${u.cache_read_input_tokens ?? 0}, cache write ${u.cache_creation_input_tokens ?? 0}` +
         (p.permission_denials && p.permission_denials.length ? ` - ${p.permission_denials.length} denied` : "")));
       for (const d of p.permission_denials || []) addDenial(`${d.tool_name} ${JSON.stringify(d.tool_input || {})}`);
       break;
     }
     case "status":
-      if (p.init) log.append(el("div", "note", `claude init - model ${p.model} - tools: ${(p.tools || []).join(", ") || "none"} - MCP servers: ${(p.mcp_servers || []).length}`));
-      else if (p.process) log.append(el("div", "note", `process ${p.process}${p.code != null ? " (code " + p.code + ")" : ""}${p.args && p.args.includes("--resume") ? " with --resume" : ""}`));
+      if (p.init && p.agent === "codex") log.append(el("div", "note", `codex thread ${p.resumed ? "resumed" : "started"} - model ${p.model || "?"} - sandbox ${p.sandbox && p.sandbox.type || JSON.stringify(p.sandbox)} - approvals ${p.approvalPolicy || "?"}`));
+      else if (p.init) log.append(el("div", "note", `claude init - model ${p.model} - tools: ${(p.tools || []).join(", ") || "none"} - MCP servers: ${(p.mcp_servers || []).length}`));
+      else if (p.lifecycle) log.append(el("div", "note", `${p.lifecycle}${p.reason ? " (" + p.reason + ")" : ""}${p.lifecycle === "waking" && p.context_tokens ? " - context " + p.context_tokens + " tok" : ""}${p.position ? " - position " + p.position : ""}`));
+      else if (p.process) log.append(el("div", "note", `process ${p.process}${p.code != null ? " (code " + p.code + ")" : ""}${p.args && p.args.includes("--resume") ? " with --resume" : ""}${p.reason ? " - " + p.reason : ""}`));
+      else if (p.thread) log.append(el("div", "note", `codex thread ${p.thread}${p.reason ? " - " + p.reason : ""}`));
+      else if (p.appserver) log.append(el("div", "note", `codex app-server ${p.appserver}${p.thread ? " - thread " + p.thread : ""}`));
       else if (p.dev_mode != null) log.append(el("div", "note", `dev mode ${p.dev_mode ? "on" : "off"} - ${p.note}`));
       break;
-    case "error": log.append(el("div", "note error", p.stderr || p.parse_error || JSON.stringify(p))); break;
+    case "error": log.append(el("div", "note error", p.stderr || p.parse_error || (p.codex_error && (p.codex_error.message || JSON.stringify(p.codex_error))) || JSON.stringify(p))); break;
     default: break; // rate_limit etc. shown in the top bar only
   }
 }
@@ -236,7 +292,7 @@ function connect() {
   es.onopen = () => $("conn").classList.add("on");
   es.onerror = () => $("conn").classList.remove("on"); // EventSource reconnects itself, sending Last-Event-ID
   es.addEventListener("hello", (m) => {
-    const d = JSON.parse(m.data); state.approvals = d.approvals; state.rateLimit = d.rateLimit;
+    const d = JSON.parse(m.data); state.approvals = d.approvals; state.quota = d.quota || {};
     renderQuota(); renderAwaiting(); if (!state.current) renderSessions();
   });
   es.addEventListener("event", (m) => {
@@ -262,21 +318,25 @@ function connect() {
       if (!isPending(state.current, card.dataset.req)) { card.classList.add("done"); const row = card.querySelector(".row"); if (row) row.remove(); }
     }
   });
-  es.addEventListener("rate_limit", (m) => { state.rateLimit = JSON.parse(m.data).info; renderQuota(); });
+  es.addEventListener("rate_limit", (m) => { const d = JSON.parse(m.data); if (d.agent && d.quota) state.quota[d.agent] = d.quota; renderQuota(); });
 }
 
 async function boot() {
   const st = await api("GET", "/api/state");
   state.sessions = new Map(st.sessions.map((s) => [s.id, s]));
-  state.approvals = st.approvals; state.rateLimit = st.rateLimit;
+  state.approvals = st.approvals; state.quota = st.quota || {};
   try { const c = localStorage.getItem("lastCwd"); if (c && !$("new-cwd").value) $("new-cwd").value = c; } catch {}
-  renderQuota(); renderAwaiting(); connect();
+  syncNewForm(); renderQuota(); renderAwaiting(); connect();
   const m = /s=([0-9a-f-]{36})/.exec(location.hash);
   if (m && state.sessions.has(m[1])) openSession(m[1]); else { show("home"); renderSessions(); }
 }
 
 (async () => {
   const m = /token=([^&]+)/.exec(location.hash);
-  if (m) { history.replaceState(null, "", location.pathname); await login(decodeURIComponent(m[1])); return; }
+  if (m) {
+    const sm = /s=([0-9a-f-]{36})/.exec(location.hash); // keep a session deep link, drop the token
+    history.replaceState(null, "", location.pathname + (sm ? "#s=" + sm[1] : ""));
+    await login(decodeURIComponent(m[1])); return;
+  }
   boot().catch(() => {});
 })();

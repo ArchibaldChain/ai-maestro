@@ -7,6 +7,7 @@
     --accent: #6d9bff; --user: #263752; }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 body { display: flex; flex-direction: column; }
@@ -14,6 +15,8 @@ button { font: inherit; border: 1px solid var(--line); background: var(--card); 
   border-radius: 8px; padding: 8px 14px; cursor: pointer; }
 button[type=submit], button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 button.small { padding: 4px 10px; font-size: 13px; }
+select { font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; width: 100%; margin-top: 4px; min-height: 40px; }
 input, textarea { font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--line);
   border-radius: 8px; padding: 8px 10px; width: 100%; }
 label { display: block; margin: 8px 0; color: var(--muted); font-size: 13px; }
@@ -45,6 +48,17 @@ section { padding: 12px 16px; }
 .status { font-size: 12px; color: var(--muted); }
 .status.awaiting_input, .status.error { color: var(--bad); font-weight: 600; }
 .status.running { color: var(--accent); }
+.status { border-radius: 8px; padding: 0 6px; }
+.status.dormant { background: var(--line); color: var(--muted); }
+.status.waking { background: var(--accent); color: #fff; }
+.status.queued { background: var(--warn); color: #000; }
+.agent { font-size: 11px; font-weight: 600; border-radius: 6px; padding: 1px 6px; color: #fff; background: #b4693c; }
+.agent.codex { background: #2f7d6d; }
+.search { display: flex; gap: 8px; margin: 0 0 8px; }
+.search button { flex: none; }
+.results { list-style: none; margin: 0 0 12px; padding: 0; font-size: 13px; }
+.results li { border-left: 3px solid var(--accent); padding: 4px 8px; margin-bottom: 6px; cursor: pointer; overflow-wrap: anywhere; }
+.results .meta { color: var(--muted); font-size: 11px; }
 
 #sess-head { padding: 8px 16px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted); }
 #sess-head .row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }

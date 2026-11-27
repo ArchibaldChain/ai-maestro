@@ -125,7 +125,7 @@ test("codex worker: refuses chat/maestro roles, streams, approvals allow/deny, a
     assert.deepEqual(decisions[3], { action: "accept", content: {} });
     assert.deepEqual(decisions[4], { action: "decline" });
     const kinds = new Set(t.store.eventsAfter(0, s.id).map((e) => e.kind));
-    for (const k of ["user_msg", "assistant_msg", "tool_use", "tool_result", "approval_req", "approval_resp", "usage", "rate_limit", "status"]) assert.ok(kinds.has(k), k);
+    for (const k of ["user_msg", "assistant_msg", "tool_use", "tool_result", "approval_req", "approval_resp", "usage", "rate_limit", "status"] as const) assert.ok(kinds.has(k), k);
     assert.ok(fs.readFileSync(path.join(t.dir, "sessions", s.id, "raw.jsonl"), "utf8").includes("item/agentMessage/delta"));
     assert.equal(t.store.search("declined")[0].session_id, s.id); // history searchable
   } finally { await t.manager.shutdown(); t.store.close(); }

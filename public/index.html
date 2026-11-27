@@ -13,7 +13,7 @@
   <div id="title">Maestro</div>
   <span id="conn" class="dot" title="connection"></span>
   <span id="awaiting" class="badge" hidden title="awaiting input">0</span>
-  <button id="quota" class="quota" title="Claude usage limits">--</button>
+  <button id="quota" class="quota" title="usage limits">--</button>
 </header>
 <div id="quota-pop" class="pop" hidden></div>
 
@@ -30,14 +30,29 @@
 
   <section id="home" hidden>
     <ul id="sessions" class="list"></ul>
+    <form id="search-form" class="search">
+      <input id="search-q" type="search" placeholder="Search history" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <button type="submit" class="small">Search</button>
+    </form>
+    <ul id="search-results" class="results" hidden></ul>
     <details id="new" open>
-      <summary>New Claude session</summary>
+      <summary>New session</summary>
       <form id="new-form">
+        <label>Agent (fixed after creation)
+          <select id="new-agent"><option value="claude">Claude</option><option value="codex">Codex</option></select>
+        </label>
+        <label>Role
+          <select id="new-role">
+            <option value="chat">Chat - no built-in tools (dev mode optional)</option>
+            <option value="worker">Worker - read/write + commands, approvals in UI</option>
+          </select>
+        </label>
+        <p id="new-role-note" class="note" hidden>Codex runs as worker only: its tools cannot be hard-blocked while user MCP servers load outside the sandbox (S5b).</p>
         <label>Project directory<input id="new-cwd" required placeholder="/home/you/projects/foo" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
         <button type="button" id="browse" class="browse">Browse&hellip;</button>
         <label>Name<input id="new-name" placeholder="(directory name)" autocapitalize="off"></label>
-        <label>Model<input id="new-model" placeholder="(CLI default) e.g. haiku, sonnet" autocapitalize="off" autocorrect="off"></label>
-        <label class="row"><input id="new-dev" type="checkbox"> Dev mode (Read/Edit/Write/Bash, each write/command needs approval)</label>
+        <label>Model<input id="new-model" placeholder="(CLI default) e.g. haiku, sonnet" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <label class="row" id="new-dev-row"><input id="new-dev" type="checkbox"> Dev mode (Read/Edit/Write/Bash, each write/command needs approval)</label>
         <button type="submit">Create</button>
         <p id="new-err" class="err"></p>
       </form>
@@ -51,6 +66,7 @@
       <div class="row">
         <button id="dev-toggle" class="small"></button>
         <button id="stop" class="small">Stop process</button>
+        <span id="sess-agent" class="agent"></span>
         <span id="sess-status" class="status"></span>
       </div>
       <details id="denials-box" hidden><summary>Denied requests (<span id="denials-n">0</span>)</summary><ul id="denials"></ul></details>
