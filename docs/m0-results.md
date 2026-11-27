@@ -2,7 +2,7 @@
 
 > 日期：2026-11-26。目的：记录到目前为止所有实验结论，避免重跑。
 > 证据位置：原始材料在 session scratchpad（`<SCRATCH>` = `/tmp/claude-1000/-home-archibald-projects-ai-orchestrator/a91a0965-b5b7-4586-8a17-0a57c2fb2c76/scratchpad`，重启可能被清掉）。精简、脱敏后的样例在 `docs/m0-samples/`。
-> 标记：**已验证** = 本机实测；**文档** = 只来自 `--help`/官方说明；**待验证** = 未测。
+> 标记：**已验证** = 本机实测；**文档** = 只来自 `--help`/官方说明；**待验证** = 未测。2026-11-27（七）起另用四级标签：**OBSERVED**（自己跑出来的）、**DOCUMENTED**（schema/二进制/官方文档）、**REPORTED**（网上说法，未验证）、**GUESS**（推测）。
 
 样例文件：
 
@@ -167,7 +167,7 @@
 | glob | 可用 |
 | 模型行为 | 模型能看到 policy，直接拒绝，不尝试 |
 
-缺口（待验证）：除 deny 外其余路径仍可读（包括 `$HOME`）；非 shell 读取途径（`view_image`、MCP 工具、code_mode exec）未测；`--disable shell_tool` 未测；execpolicy 规则未测（它只匹配命令，不管文件）。
+缺口：除 deny 外其余路径仍可读（包括 `$HOME`）；execpolicy 规则未测（它只匹配命令，不管文件）。非 shell 读取途径已在 S5b 测完（见 C.8）：内置途径全部被挡，**唯一泄漏是任何被加载的 MCP server（在沙箱外运行）**；`--disable shell_tool` 仍未测。
 
 ### C.6 S4：app-server approval 往返 + MCP 工具 —— 结论：**可用**（已验证）
 
@@ -218,6 +218,35 @@ turn/start{threadId, input:[{type:"text", text}]}
 
 ---
 
+### C.8 S5b：deny profile 下的非 shell 读取途径 —— 结论：**内置途径全挡住；MCP server 是唯一泄漏**（OBSERVED，codex 0.154.0）
+
+证据：`<SCRATCH>/s5b/`（`*.jsonl` 为 `codex exec --json` 输出，`run.sh`、`probe.sh`、`mcp_read.py`、`as.py`/`as.log` 为脚本与 app-server 日志；`denied/` 内放 canary 文件，`allowed/` 内放指向 denied 的符号链接）。
+
+配置：真实 `CODEX_HOME`，`-c default_permissions=chat -c 'permissions.chat.filesystem={":root"="read","<denied 目录>"="deny"}'`，不传 `-s`。
+
+| 途径 | 结果（OBSERVED） |
+|---|---|
+| shell：`cat`/`python open`/`head`/`grep -r`/`sed`/`dd`/`find -exec cat`/`ls`/`cd` | 全部 `Permission denied`（`allowed/probe.sh` 汇总在 `p1.jsonl`） |
+| 符号链接（指向文件、指向目录）经 allowed 路径访问 | 被挡（shell 内） |
+| 硬链接 / `cp` / `mv` 出 denied | 被挡（`ln`/`cp`/`mv` 在 stat 源文件时即 EACCES） |
+| `apply_patch` update（需读上下文）| 被挡：`Failed to read file to update ...: Permission denied`（`ap1`） |
+| `apply_patch` add（写入）| 被拒，但原因是整个文件系统只读（`writing is blocked by read-only sandbox`），不是 deny 本身；**此项不能算作 deny 的证据**（`ap2`/`ap3`） |
+| `view_image` 读 denied 的 png | 被挡：`unable to locate image ...: Permission denied`（`v1`） |
+| JS code-mode（`functions.exec`） | 无 `require`/`fetch`/`import`/`Deno`/`Bun`；其中 `exec_command` 同样被挡（`js1`）。`j1` 里 canary 字符串命中只是模型 `cat probe.js` 时回显了脚本文本，不是泄漏 |
+| `list_mcp_resources` / `read_mcp_resource`（内置） | 无资源可读（`mcp1`，返回空列表） |
+| app-server `thread/start` + `approvalPolicy:"never"` | 同样被挡（`as.py`/`as.log`，只出现 Permission denied） |
+| **用户配置的 stdio MCP server**（桩 server 带 `read_file` 工具，经 `-c mcp_servers.rd=...` 加载） | **泄漏**：经 `allowed/notes`（指向 denied 目录的符号链接）路径读到 denied 里的 canary（`mcp3`）。MCP server 作为 Codex 的子进程在沙箱之外运行，deny profile 管不到它 |
+
+暴露的工具（OBSERVED，`tools.jsonl` 中模型自述，非 schema）：`exec_command`、`write_stdin`、`apply_patch`、`view_image`、`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`、goals、`request_plugin_install`、`web__run`、`image_gen`、`clock`、`collaboration.*`（`spawn_agent` 等）。**没有**内置 `read_file` / `list_dir` / `grep`。
+
+其他：
+- 模型有时在 prompt 点名被拒路径时自己就拒绝执行（`cat`/`p1`/`py`/`t0` 等多个 run 没有真正执行命令）。这**不是**控制手段；能下结论的是实际执行并被 EACCES 的那几项（`probe.sh` 汇总、`ap1`、`v1`、`js1`、`as.log`）。
+- 真实 `CODEX_HOME` 下用户已配置的 MCP server 照常加载（`codex_apps`、notion 等出现在 `mcpServer/startupStatus/updated`，notion 因未登录 failed）。
+
+**未测**：`--disable shell_tool`；`enabled_tools` / `mcp_servers` 覆盖；`web__run`；multi_agent 子 agent 在此 profile 下是否继承 deny。
+
+**设计后果**：Codex chat / Maestro 角色 session 必须按 thread 关掉所有用户配置的 MCP server，只留我们自己的 maestro-ai MCP（且该 server 不提供任何读文件工具）。具体机制（`thread/start.config.mcp_servers` 覆盖、`enabled_tools`、`--ignore-user-config` 等）**UNVERIFIED**，作为 follow-up **S5c**。
+
 ## D. Claude Desktop app（参考，会话内观察，无原始文件）
 
 | 项 | 结论 |
@@ -261,14 +290,71 @@ turn/start{threadId, input:[{type:"text", text}]}
 
 | # | 项 |
 |---|---|
-| S6 | Claude 额度耗尽 / rate limit 的事件与错误形态 |
-| S7 | Codex 额度耗尽形态（rollout、app-server 错误、`rateLimitReachedType`） |
-| S8 | Claude 接 Anthropic-compatible / 本地 endpoint |
-| S9 | Codex custom model provider |
-| S5b | deny profile 下 Codex 非 shell 读取途径：`view_image`、MCP 工具、code_mode exec；`--disable shell_tool` |
+| S5c | Codex：按 thread 关掉用户配置的 MCP server 的机制；multi_agent 子 agent 是否继承 deny profile；`--disable shell_tool`、`web__run` |
+| S6/S7 | 真实额度耗尽事件（从未发生过，只有 G 节的文档/传闻形态） |
+| S8/S9 | 真实模型兼容性（Claude→本地模型 tool use；Codex function-call 往返；OpenRouter/DeepSeek；交互模式下的后台 haiku 调用） |
 | — | app-server 事件中 Codex subagent（multi_agent）的可见性 |
 | — | Claude：非只读 subagent Bash 是否走 stdio 提示；`allow` + updatedInput；`--permission-prompts` 行为 |
 | — | `claude --bg` 在接受 trust 之后的行为；后台 job state 文件 |
 | — | 唤醒长旧 session 的实际 cache 成本 |
 | — | S10 对照组；`baseInstructions` 等其他 instructions 方式 |
 | — | 每 session 独立 CODEX_HOME 是否丢失登录（已规避，不打算用） |
+
+---
+
+## G. S6 / S7：额度耗尽与 rate limit 形态 —— 状态：**部分验证（形态有文档，从未见过真实耗尽）**
+
+用户历史中从未发生真实额度耗尽，所以“耗尽时长什么样”全部是 DOCUMENTED / REPORTED / GUESS。证据：`<SCRATCH>/s67/`（只含 `codex app-server generate-json-schema` 的产物）；Claude 样例在 `docs/m0-samples/claude-stream-events.jsonl`；Codex 样例直接来自 `~/.codex/sessions` rollout。
+
+### G.1 Claude Code 2.1.329
+
+- **OBSERVED**：`rate_limit_event`：`rate_limit_info{status:"allowed", rateLimitType:"five_hour", resetsAt, overageStatus, overageResetsAt, isUsingOverage:false, unifiedWindows{five_hour:{utilization(0..1), resetsAt, status}, seven_day:{...}}}`（样例文件中有）。
+- **DOCUMENTED**（二进制/文档）：`status` ∈ `allowed | allowed_warning | rejected`；`rateLimitType` ∈ `five_hour | seven_day | seven_day_opus | seven_day_sonnet`；另有 `surpassedThreshold`、`overageDisabledReason`；UI 文案 "You've hit your session limit"。
+- **REPORTED**（社区 GitHub issue 79500、38673、49640，未验证）：耗尽时 `claude -p` 可能 exit 0，但 `result` 为 `is_error:true`、`subtype:"success"`；`rate_limit_event` 可能被插进一行 NDJSON 的中间（解析器须容错）；`overageStatus:"rejected"` 时 result 为空；transcript 中 API 错误以 synthetic assistant 消息出现，带 error code 与 `isApiErrorMessage:true`（本机只在 `authentication_failed` 上 OBSERVED 过）。
+- **检测规则（GUESS）**：
+  - near = `status=="allowed_warning"` 或任一 window `utilization>=0.8`。
+  - exhausted = 最终 `result.is_error==true` 且文本匹配 `/hit your .*limit|usage limit|rate.?limit|out of extra usage/i`，或最新 `rate_limit_event.status=="rejected"` 且 overage 不可用。
+  - 不信 exit code 和 `subtype`；`authentication_failed` 单独处理，不当作额度问题。
+
+### G.2 Codex 0.154.0
+
+- **OBSERVED**：rollout 中 `token_count` 事件带 `rate_limits{limit_id:"codex", primary{used_percent, window_minutes:10080, resets_at}, secondary:null, credits{has_credits,unlimited,balance}, plan_type, rate_limit_reached_type:null}`。本机当前 85 个快照全部 `rate_limit_reached_type:null`、`secondary:null`（任务说明里写的是 56 个，是较早的数量；之后又有新 session）。本订阅只有**每周窗口**（10080 分钟），没有 5 小时窗口。app-server 通知 `account/rateLimits/updated` 之前已观察到。
+- **DOCUMENTED**（生成的 app-server schema，`s67/v2/`）：
+  - `RateLimitReachedType` ∈ `rate_limit_reached | workspace_owner_credits_depleted | workspace_member_credits_depleted | workspace_owner_usage_limit_reached | workspace_member_usage_limit_reached`。
+  - `CodexErrorInfo` 含 `usageLimitExceeded`、`rateLimitExceeded`、`sessionBudgetExceeded`、`serverOverloaded`、`contextWindowExceeded`、`unauthorized` 等；`error` 通知为 `{error, threadId, turnId, willRetry}`。
+  - `account/rateLimits/read` 返回 `ordinaryUsageAllowed`（boolean|null）；schema 明说 null 表示不可用，**不要从百分比或重置时间推断恢复**。
+- **REPORTED**：`codex exec --json` 耗尽时发 `error` / `turn.failed`，文本 "You've hit your usage limit ... try again after"；有误报的报告；`codex exec` 在耗尽时的退出码 **UNKNOWN**。
+- **检测规则（GUESS）**：`error` / turn failed 带 `usageLimitExceeded` 且 `willRetry:false` → exhausted，再用 `account/rateLimits/read` 确认（`ordinaryUsageAllowed==false` 或 `rateLimitReachedType` 非 null）；`rateLimitExceeded` 多半是暂时的，不当耗尽。
+
+### G.3 计划
+
+daemon 在任何真实耗尽发生时**必须把原始事件完整记入日志**，据此修正上面的规则。S6/S7 保持“部分验证（形态有文档，从未观察到）”。
+
+---
+
+## H. S8 / S9：本地 / 兼容 endpoint —— 状态：**机制已对桩 server 验证；真实模型兼容性未验证**
+
+全部对本地桩 server 实测（无真实模型，API key 环境变量未设置）。证据：`<SCRATCH>/s89/`（`stub.js` 桩；`cc.log`/`cc2.log`/`cc3.log` Claude 请求日志；`cx.log` Codex 请求日志；`cx/config.toml`）。本机没有安装 ollama / llama-server / vllm。
+
+### H.1 Claude Code（OBSERVED，2.1.329）
+
+配方：`CLAUDE_CONFIG_DIR=<tmp> ANTHROPIC_BASE_URL=http://127.0.0.1:PORT ANTHROPIC_AUTH_TOKEN=dummy claude -p ... --model <name> </dev/null`。
+
+- 先 `HEAD /api/hello`，再 `POST /v1/messages?beta=true`，**总是 `stream:true` 的 SSE**；认证头是 `Authorization: Bearer ...`（用 AUTH_TOKEN 时没有 `x-api-key`）。
+- 请求体约 50KB（`cc2/cc3` 为 49.8KB，有的 run 为 87KB——`cc.log` 中 `my-sonnet`/`my-haiku` 两次为 87KB，原因未查），含 12 个工具（Agent、Bash、Edit、ListAgents、Read、ReportFindings、ScheduleWakeup、Skill、ToolSearch、Workflow、DeferredToolPlaceholder、Write），多个 `anthropic-beta` 值，以及 `thinking`（adaptive）、`context_management`、`output_config` 字段 → 兼容 endpoint 必须容忍未知 beta 与字段。
+- tool_use 循环可用：桩返回 `tool_use`，claude 执行了工具并发出第二个请求（`cc2`/`cc3` 各两条 POST）。
+- `-p` 模式下没有 `count_tokens` 请求，也没有后台 haiku 调用（交互模式未验证）。
+- 模型名原样发送（未知名字只警告）；`ANTHROPIC_DEFAULT_{SONNET,OPUS,HAIKU}_MODEL` 映射有效；不传 `--model` 也不设 `ANTHROPIC_MODEL` 时发默认 `claude-opus-5-5` → **一律显式传 `--model`**。`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 被接受。
+- 注意：日志里 user-agent 为 `claude-cli/2.1.329 (external, claude-desktop, agent-sdk/...)`，即这些 run 是从 Claude Desktop 环境里启动的；从普通终端启动的请求头/行为可能略有不同（未对比）。
+- **隐私（OBSERVED）**：请求上下文（第一条 user 消息的 `userEmail`）**包含用户邮箱**，即使用了隔离的 `CLAUDE_CONFIG_DIR`。发往任何第三方 endpoint 都会泄漏；本地 endpoint 没问题。（本文不记录邮箱内容。）
+- 环境变量只设在被拉起的子进程上，不要全局设置（全局 `ANTHROPIC_AUTH_TOKEN` 可能覆盖订阅登录）。
+- **REPORTED**：llama.cpp 的 Anthropic 兼容是部分的（`count_tokens` 404）；vLLM 原生提供 Anthropic Messages（需 `--enable-auto-tool-choice` 与 `--tool-call-parser`）；小模型很难处理 12+ 个工具；`CLAUDE_CODE_ATTRIBUTION_HEADER=0` 可避免每请求变化的 hash 破坏前缀缓存。
+
+### H.2 Codex（OBSERVED，0.154.0）
+
+配方：临时 `CODEX_HOME/config.toml`：`model`、`model_provider`、`[model_providers.NAME]`（`name`、`base_url`（以 `/v1` 结尾）、`wire_api="responses"`、`env_key`）。
+
+- 请求为 `POST {base_url}/responses`，`stream:true`（SSE）；认证头 `Authorization: Bearer <env_key 的值>`；本次桩 run 中 9 个工具（`exec_command`、`write_stdin`、`request_user_input`、`view_image`、`multi_agent_v1`、`get_goal`、`create_goal`、`update_goal`、`web_search`）。
+- `wire_api="chat"` 在 0.154.0 配置加载时就被拒绝（只接受 `responses`）→ 只有 Chat-Completions 的后端（Ollama / vLLM / DeepSeek 等）需要翻译代理（如 LiteLLM），或后端自带 `/v1/responses`。
+- `env_key` 未设置 → codex 在发请求前报错；`http_headers`、`query_params` 被接受（日志中见 `/responses?api-version=v1`）；未知模型名只警告；保留的 provider id `openai` / `ollama` / `lmstudio` 不能复用。
+- **未验证**：真实模型行为、Codex function-call 往返、OpenRouter / DeepSeek。
