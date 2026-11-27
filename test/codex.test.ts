@@ -1,0 +1,246 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Store } from "../src/db.ts";
+import { SessionManager, type LiveMessage } from "../src/session-manager.ts";
+import { createAdapterRegistry } from "../src/agents/registry.ts";
+import { assertSafeCodexParams, codexThreadSettings, normalizeCodexQuota } from "../src/agents/codex.ts";
+import { createHandler } from "../src/server.ts";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const FAKE_CODEX = path.join(here, "fake-codex.mjs");
+const FAKE_CLAUDE = path.join(here, "fake-claude.mjs");
+
+function setup(o: { idleMs?: number; maxRunning?: number } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-cx-"));
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-cxp-"));
+  const codexLog = path.join(dir, "codex.log"), claudeLog = path.join(dir, "claude.log");
+  const baseEnv = { ...process.env, FAKE_CODEX_LOG: codexLog, FAKE_CODEX_STATE: path.join(dir, "codex-state.json"),
+    FAKE_CLAUDE_LOG: claudeLog, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak" };
+  const store = new Store(path.join(dir, "t.db"));
+  const mk = () => new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE, idleMs: o.idleMs, maxRunning: o.maxRunning,
+    adapters: createAdapterRegistry({ dataDir: dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, baseEnv, codexRestartDelayMs: 50 }) });
+  const manager = mk();
+  const msgs: LiveMessage[] = [];
+  const waiters: [(m: LiveMessage) => boolean, (m: LiveMessage) => void][] = [];
+  const attach = (m: SessionManager) => m.on("live", (x: LiveMessage) => {
+    msgs.push(x);
+    for (const w of [...waiters]) if (w[0](x)) { waiters.splice(waiters.indexOf(w), 1); w[1](x); }
+  });
+  attach(manager);
+  const next = (pred: (m: any) => boolean, ms = 5000) => new Promise<any>((resolve, reject) => {
+    const err = new Error("timeout waiting for live message"); const t = setTimeout(() => reject(err), ms);
+    waiters.push([pred, (m) => { clearTimeout(t); resolve(m); }]);
+  });
+  const reply = (id: string, text: string) => next((m) => m.kind === "event" && m.event.session_id === id && m.event.kind === "assistant_msg" && m.event.text === text);
+  const approval = (id: string) => next((m) => m.kind === "approvals" && m.approvals.some((a: any) => a.sessionId === id));
+  const status = (id: string, st: string, ms?: number) => store.getSession(id)?.status === st ? Promise.resolve() : next((m) => m.kind === "session" && m.session.id === id && m.session.status === st, ms);
+  const codexCalls = () => fs.existsSync(codexLog) ? fs.readFileSync(codexLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+  const claudeSpawns = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.argv) : [];
+  return { dir, proj, store, manager, mk, attach, msgs, next, reply, approval, status, codexCalls, claudeSpawns };
+}
+
+test("codex profile settings and safety guards", () => {
+  const w = codexThreadSettings({ profile: "worker", cwd: "/p", model: "m", instructions: "hi" }) as any;
+  assert.equal(w.sandbox, "workspace-write");
+  assert.equal(w.approvalPolicy, "untrusted");
+  assert.equal(w.developerInstructions, "hi");
+  const c = codexThreadSettings({ profile: "chat", cwd: "/p" }) as any;
+  assert.equal(c.sandbox, undefined); // S5: never together with the named permission profile
+  assert.equal(c.config.default_permissions, "chat");
+  assert.deepEqual(c.config.permissions.chat.filesystem, { ":root": "read", "/p": "deny" });
+  assert.throws(() => assertSafeCodexParams({ sandbox: "danger-full-access" }), /forbidden/);
+  assert.throws(() => assertSafeCodexParams({ approvalPolicy: "never" }), /never/);
+  const q = normalizeCodexQuota({ rateLimits: { primary: { usedPercent: 24, windowDurationMins: 10080, resetsAt: 1 }, secondary: null, rateLimitReachedType: null } })!;
+  assert.deepEqual(q.windows, [{ name: "weekly", used: 0.24, resetsAt: 1, windowMins: 10080 }]);
+});
+
+test("codex worker: refuses chat/maestro roles, streams, approvals allow/deny, auto-accepts own MCP elicitation only", async () => {
+  const t = setup();
+  try {
+    assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" }), /only be workers/);
+    assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "codex", role: "maestro" }), /M4/);
+    assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "gemini" }), /unknown agent/);
+    const s = t.manager.createSession({ cwd: t.proj, agent: "codex", model: "gpt-mini" });
+    assert.equal(s.role, "worker"); assert.equal(s.permission_profile, "worker"); assert.equal(s.agent, "codex");
+    assert.equal(t.manager.toolInfo(s).capabilities!.supportsHardToolBlock, false);
+
+    t.manager.sendMessage(s.id, "hello");
+    await t.reply(s.id, "echo: hello");
+    assert.ok(t.msgs.some((m) => m.kind === "delta" && m.sessionId === s.id));
+    const rl: any = t.msgs.find((m) => m.kind === "rate_limit");
+    assert.equal(rl.agent, "codex"); assert.equal(rl.quota.windows[0].used, 0.24);
+    await t.status(s.id, "idle");
+    const v = t.store.getSession(s.id)!;
+    assert.ok(v.native_id);
+    assert.equal(v.context_tokens, 1050);
+    assert.deepEqual(JSON.parse(v.total_usage!), { input_tokens: 200, output_tokens: 50, cache_read_input_tokens: 800, cache_creation_input_tokens: 0, turns: 1, est_cost_usd_list: 0 });
+
+    // command approval: allow
+    t.manager.sendMessage(s.id, "CMD please");
+    let ap = await t.approval(s.id);
+    assert.equal(t.store.getSession(s.id)!.status, "awaiting_input");
+    const a1 = ap.approvals[0];
+    assert.equal(a1.toolName, "command"); assert.equal(a1.agent, "codex"); assert.match(a1.input.command, /touch x.txt/);
+    t.manager.respondApproval(s.id, a1.requestId, true);
+    await t.reply(s.id, "cmd: accepted");
+    assert.throws(() => t.manager.respondApproval(s.id, a1.requestId, true), /no such pending/);
+    // command approval: deny
+    t.manager.sendMessage(s.id, "CMD again");
+    ap = await t.approval(s.id);
+    t.manager.respondApproval(s.id, ap.approvals[0].requestId, false, "no");
+    await t.reply(s.id, "cmd: declined");
+    // file change approval carries the diff from item/started
+    t.manager.sendMessage(s.id, "PATCH");
+    ap = await t.approval(s.id);
+    assert.equal(ap.approvals[0].toolName, "file_change");
+    assert.equal(ap.approvals[0].input.changes[0].path, "hello.txt");
+    t.manager.respondApproval(s.id, ap.approvals[0].requestId, false);
+    await t.reply(s.id, "patch: declined");
+    // elicitation: our own server auto-accepted, any other server goes to the UI
+    t.manager.sendMessage(s.id, "MCP:maestro-ai");
+    await t.reply(s.id, "mcp maestro-ai: accept");
+    t.manager.sendMessage(s.id, "MCP:notion");
+    ap = await t.approval(s.id);
+    assert.equal(ap.approvals[0].toolName, "mcp__notion");
+    t.manager.respondApproval(s.id, ap.approvals[0].requestId, false);
+    await t.reply(s.id, "mcp notion: decline");
+    await t.status(s.id, "idle");
+
+    const calls = t.codexCalls();
+    assert.equal(calls.filter((c) => c.spawn).length, 1); // one shared app-server
+    assert.ok(calls.filter((c) => c.spawn).every((c) => !c.envHas.ANTHROPIC_API_KEY && !c.envHas.OPENAI_API_KEY));
+    const start = calls.find((c) => c.method === "thread/start");
+    assert.equal(start.params.sandbox, "workspace-write");
+    assert.equal(start.params.approvalPolicy, "untrusted");
+    assert.equal(start.params.model, "gpt-mini");
+    assert.match(start.params.developerInstructions, /Maestro session/);
+    assert.ok(!JSON.stringify(calls).includes("danger-full-access"));
+    const decisions = calls.filter((c) => c.response != null).map((c) => c.result);
+    assert.deepEqual(decisions.slice(0, 3), [{ decision: "accept" }, { decision: "decline" }, { decision: "decline" }]);
+    assert.deepEqual(decisions[3], { action: "accept", content: {} });
+    assert.deepEqual(decisions[4], { action: "decline" });
+    const kinds = new Set(t.store.eventsAfter(0, s.id).map((e) => e.kind));
+    for (const k of ["user_msg", "assistant_msg", "tool_use", "tool_result", "approval_req", "approval_resp", "usage", "rate_limit", "status"]) assert.ok(kinds.has(k), k);
+    assert.ok(fs.readFileSync(path.join(t.dir, "sessions", s.id, "raw.jsonl"), "utf8").includes("item/agentMessage/delta"));
+    assert.equal(t.store.search("declined")[0].session_id, s.id); // history searchable
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex app-server dies mid-turn: turn marked failed, server restarted, thread resumed with context", async () => {
+  const t = setup();
+  try {
+    const s = t.manager.createSession({ cwd: t.proj, agent: "codex" });
+    t.manager.sendMessage(s.id, "the word is OSPREY");
+    await t.reply(s.id, "echo: the word is OSPREY");
+    t.manager.sendMessage(s.id, "DIE now");
+    await t.status(s.id, "error");
+    await t.next((m) => m.kind === "event" && m.event.session_id === s.id && m.event.kind === "status" && JSON.parse(m.event.payload).appserver === "restarted");
+    t.manager.sendMessage(s.id, "RECALL");
+    await t.reply(s.id, "first: the word is OSPREY");
+    const calls = t.codexCalls();
+    assert.equal(calls.filter((c) => c.spawn).length, 2);
+    const resume = calls.find((c) => c.method === "thread/resume");
+    assert.equal(resume.params.threadId, t.store.getSession(s.id)!.native_id);
+    assert.equal(resume.params.sandbox, "workspace-write");
+    assert.ok(t.store.eventsAfter(0, s.id).some((e) => e.kind === "error" && e.payload.includes("turn lost")));
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("idle -> dormant -> wake (codex thread/resume and claude --resume), context kept, daemon restart -> wake", async () => {
+  const t = setup({ idleMs: 150 });
+  try {
+    const cx = t.manager.createSession({ cwd: t.proj, agent: "codex" });
+    const cl = t.manager.createSession({ cwd: t.proj, agent: "claude", name: "cl" });
+    t.manager.sendMessage(cx.id, "remember HERON");
+    t.manager.sendMessage(cl.id, "hi");
+    await t.reply(cx.id, "echo: remember HERON");
+    await t.reply(cl.id, "echo: hi");
+    await t.status(cx.id, "dormant", 3000);
+    await t.status(cl.id, "dormant", 3000);
+    assert.ok(t.codexCalls().some((c) => c.method === "thread/unsubscribe"));
+    assert.ok(t.store.eventsAfter(0, cx.id).some((e) => e.kind === "status" && JSON.parse(e.payload).reason === "idle"));
+    assert.equal(t.manager.runtimeInfo(cx.id).live, false);
+
+    const waking = t.status(cx.id, "waking");
+    t.manager.sendMessage(cx.id, "RECALL");
+    await waking;
+    await t.reply(cx.id, "first: remember HERON");
+    const clWaking = t.status(cl.id, "waking");
+    t.manager.sendMessage(cl.id, "again");
+    await clWaking;
+    await t.reply(cl.id, "echo: again");
+    const spawns = t.claudeSpawns();
+    assert.equal(spawns.length, 2);
+    assert.equal(spawns[1].argv[spawns[1].argv.indexOf("--resume") + 1], t.store.getSession(cl.id)!.native_id);
+    assert.ok(spawns[0].argv.includes("--append-system-prompt"));
+
+    // daemon restart: everything dormant, next message wakes via thread/resume
+    await t.manager.shutdown();
+    t.store.updateSession(cx.id, { status: "running" });
+    const m2 = t.mk(); t.attach(m2);
+    assert.equal(t.store.getSession(cx.id)!.status, "dormant");
+    assert.equal(m2.quota.codex?.windows[0].used, 0.24); // quota restored from the event log
+    m2.sendMessage(cx.id, "RECALL");
+    await t.reply(cx.id, "first: remember HERON");
+    assert.equal(t.codexCalls().filter((c) => c.method === "thread/resume").length, 2);
+    await m2.shutdown();
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("concurrency cap: overflow queued FIFO, idle LRU session evicted to dormant, busy sessions never evicted", async () => {
+  const t = setup({ maxRunning: 1 });
+  try {
+    const a = t.manager.createSession({ cwd: t.proj, agent: "codex", name: "a" });
+    const b = t.manager.createSession({ cwd: t.proj, agent: "codex", name: "b" });
+    const c = t.manager.createSession({ cwd: t.proj, agent: "claude", name: "c" });
+    t.manager.sendMessage(a.id, "SLOW one");
+    await t.status(a.id, "running");
+    const bq = t.status(b.id, "queued"), cq = t.status(c.id, "queued");
+    t.manager.sendMessage(b.id, "from b");
+    t.manager.sendMessage(c.id, "from c");
+    await bq; await cq;
+    assert.equal(t.manager.runtimeInfo(b.id).queue_position, 1);
+    assert.equal(t.manager.runtimeInfo(c.id).queue_position, 2);
+    assert.equal(t.store.getSession(a.id)!.status, "running"); // busy: not evicted
+    await t.reply(a.id, "echo: SLOW one");
+    // a goes idle -> evicted (dormant) -> b starts, then b idle -> evicted -> c starts
+    await t.reply(b.id, "echo: from b");
+    await t.reply(c.id, "echo: from c");
+    assert.equal(t.store.getSession(a.id)!.status, "dormant");
+    const order = t.msgs.filter((m: any) => m.kind === "event" && m.event.kind === "user_msg").map((m: any) => m.event.session_id);
+    assert.deepEqual(order, [a.id, b.id, c.id]);
+    assert.ok(t.store.eventsAfter(0, a.id).some((e) => e.kind === "status" && JSON.parse(e.payload).reason === "evicted"));
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("HTTP: agent + role on create, codex chat refused with 400, state exposes quota per agent and capabilities", async () => {
+  const t = setup();
+  const srv = http.createServer(createHandler({ store: t.store, manager: t.manager, token: "tk" }));
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as any).port}`;
+  const h = { authorization: "Bearer tk", "content-type": "application/json" };
+  try {
+    const bad = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "chat" }) });
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).error, /only be workers/);
+    const ok = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "worker", model: "x" }) });
+    assert.equal(ok.status, 201);
+    const s = await ok.json();
+    assert.equal(s.agent, "codex"); assert.equal(s.toolset.sandbox, "workspace-write"); assert.equal(s.node_id, "local");
+    const done = t.next((m) => m.kind === "event" && m.event.session_id === s.id && m.event.kind === "usage");
+    await fetch(base + `/api/sessions/${s.id}/messages`, { method: "POST", headers: h, body: JSON.stringify({ text: "find FALCON" }) });
+    await done;
+    const st = await (await fetch(base + "/api/state", { headers: h })).json();
+    assert.equal(st.quota.codex.windows[0].name, "weekly");
+    assert.equal(st.agents.codex.capabilities.supportsHardToolBlock, false);
+    assert.equal(st.agents.claude.capabilities.supportsHardToolBlock, true);
+    const found = await (await fetch(base + "/api/search?q=FALCON", { headers: h })).json();
+    assert.ok(found.length >= 1 && found.every((f: any) => f.session_id === s.id && f.snippet.length <= 500));
+    assert.equal((await fetch(base + "/api/search", { headers: h })).status, 400);
+  } finally { srv.closeAllConnections(); srv.close(); await t.manager.shutdown(); t.store.close(); }
+});

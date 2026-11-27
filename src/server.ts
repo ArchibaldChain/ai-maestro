@@ -64,7 +64,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
     const s = store.getSession(id);
     if (!s) throw new HttpError(404, "no such session");
     return { ...s, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
-      toolset: manager.toolInfo(s) };
+      toolset: manager.toolInfo(s), runtime: manager.runtimeInfo(s.id) };
   };
 
   const sse = (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
@@ -74,7 +74,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       res.write(`${id != null ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
     const lastId = Number(req.headers["last-event-id"] ?? url.searchParams.get("after") ?? NaN);
-    write("hello", { approvals: manager.listApprovals(), rateLimit: manager.rateLimit,
+    write("hello", { approvals: manager.listApprovals(), rateLimit: manager.rateLimit, quota: manager.quota,
       maxSeq: (store.db.prepare("SELECT COALESCE(MAX(seq),0) AS m FROM event").get() as any).m });
     if (Number.isFinite(lastId)) for (const e of store.eventsAfter(lastId)) write("event", e, e.seq);
     const onLive = (m: LiveMessage) => {
@@ -116,8 +116,17 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       if (req.method === "GET" && p === "/api/state") {
         return send(res, 200, {
           sessions: store.listSessions().map((s) => ({ ...sessionView(s.id), project_name: s.project_name })),
-          approvals: manager.listApprovals(), rateLimit: manager.rateLimit,
+          approvals: manager.listApprovals(), rateLimit: manager.rateLimit, quota: manager.quota,
+          agents: Object.fromEntries([...manager.adapters].map(([k, a]) => [k, { capabilities: a.capabilities }])),
+          limits: { max_running: manager.maxRunning, idle_minutes: manager.idleMs / 60_000 },
         });
+      }
+
+      if (req.method === "GET" && p === "/api/search") {
+        const q = url.searchParams.get("q") ?? "";
+        if (!q.trim()) throw new HttpError(400, "q required");
+        return send(res, 200, store.search(q, { sessionId: url.searchParams.get("session") ?? undefined,
+          limit: Number(url.searchParams.get("limit") ?? 10) }));
       }
 
       if (req.method === "GET" && p === "/api/fs/dirs") {
@@ -133,7 +142,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         const b = await readJson(req);
         if (typeof b.cwd !== "string" || !b.cwd) throw new HttpError(400, "cwd required");
         let s;
-        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: b.model, devMode: !!b.devMode }); }
+        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: b.model, devMode: !!b.devMode, agent: b.agent, role: b.role }); }
         catch (e: any) { throw new HttpError(400, e.message); }
         return send(res, 201, sessionView(s.id));
       }
@@ -149,7 +158,8 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         if (req.method === "POST" && sub === "/messages") {
           const b = await readJson(req);
           if (typeof b.text !== "string" || !b.text.trim()) throw new HttpError(400, "text required");
-          manager.sendMessage(id, b.text);
+          try { manager.sendMessage(id, b.text); }
+          catch (e: any) { throw new HttpError(409, e.message); }
           return send(res, 202, { ok: true });
         }
         const pm = /^\/permissions\/([^/]+)$/.exec(sub);
