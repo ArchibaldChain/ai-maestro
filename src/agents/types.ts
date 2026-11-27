@@ -1,0 +1,114 @@
+import type { AgentKind, EventKind, PermissionProfile, Role } from "../db.ts";
+
+/**
+ * AgentAdapter contract (design §13.2). SessionManager only sees this interface and the
+ * normalized events below; every agent-native format (Claude stream-json, Codex app-server
+ * JSON-RPC) is parsed inside its adapter.
+ */
+
+export interface Capabilities {
+  supportsResume: boolean;
+  supportsMidTurnInput: boolean;
+  supportsApprovals: boolean;
+  emitsSubagentEvents: boolean;
+  reportsQuota: boolean;
+  supportsMcp: boolean;
+  /** Tool restrictions are hard-enforced by the agent. Without it: sandboxed worker sessions only (§6.0, §13.2). */
+  supportsHardToolBlock: boolean;
+}
+
+export interface McpServerSpec { name: string; command: string; args?: string[]; env?: Record<string, string> }
+
+export interface SessionSpec {
+  sessionId: string;
+  cwd: string;
+  role: Role;
+  profile: PermissionProfile;
+  model?: string | null;
+  /** Native session/thread id to resume (Claude session_id / Codex thread_id); null = fresh start. */
+  nativeId?: string | null;
+  /** MCP servers to inject for this session only (M3+: our own maestro-ai server). */
+  mcpServers?: McpServerSpec[];
+  /** Short per-session instructions incl. memory pointer (§7.2; G5: <= 2K chars). */
+  instructions?: string;
+}
+
+export interface UsageDelta {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+}
+
+/** Normalized quota window: fraction used 0..1. */
+export interface QuotaWindow { name: string; used: number; resetsAt?: number | string | null; windowMins?: number | null }
+export interface Quota { agent: AgentKind; windows: QuotaWindow[]; status?: string | null; reached?: string | null }
+
+export interface ApprovalRequest {
+  requestId: string;
+  toolName: string;
+  input: unknown;
+  description?: string;
+  agentId?: string;
+  /** Payload persisted in the approval_req event. Shape: {request_id, request:{tool_name, input, description?, agent_id?}, ...}. */
+  payload: unknown;
+}
+
+export interface ApprovalDecision { allow: boolean; message?: string; updatedInput?: unknown }
+
+/** Normalized adapter output. `event` maps 1:1 onto a persisted event row (§3.1 kinds). */
+export type AdapterEvent =
+  | { type: "event"; kind: EventKind; payload: unknown; text?: string | null; parentToolUseId?: string | null; agentId?: string | null }
+  | { type: "delta"; text: string; parentToolUseId: string | null }
+  /** Raw native line/message, appended to sessions/<id>/raw.jsonl only. */
+  | { type: "raw"; line: string }
+  /** Agent reported its native id (and actual tool list when known); persisted to the session row + a status event. */
+  | { type: "native_id"; nativeId: string; tools?: string[] | null; info?: Record<string, unknown> }
+  | { type: "approval_req"; request: ApprovalRequest }
+  /** Pending approvals that can no longer be answered (process exit, app-server restart). */
+  | { type: "approvals_dropped"; requestIds: string[] }
+  | { type: "quota"; quota: Quota; raw: unknown }
+  /** One user turn finished. */
+  | { type: "turn_done"; usage: UsageDelta; costDeltaUsd: number; contextTokens: number | null; isError: boolean; payload: unknown; error?: unknown }
+  /** Session handle is gone (process exited / thread unloaded). crashed = died mid-turn unexpectedly. */
+  | { type: "exit"; crashed: boolean; payload: unknown };
+
+export type Sink = (e: AdapterEvent) => void;
+
+/** One live session (a Claude process, or a loaded Codex thread on the shared app-server). */
+export interface AgentSession {
+  readonly alive: boolean;
+  /** Info recorded in the process-started status event (pid, args, thread id...). */
+  describe(): Record<string, unknown>;
+  /** Begin a user turn. */
+  send(text: string): void;
+  respondApproval(requestId: string, d: ApprovalDecision): void;
+  /** Stop the process / unload the thread. Emits `exit` once done. */
+  stop(): Promise<void>;
+}
+
+export interface ToolsetInfo {
+  profile: PermissionProfile;
+  configured_tools: string[];
+  mcp_servers: string[];
+  sandbox?: string;
+  approval_policy?: string;
+  notes?: string;
+}
+
+export interface AgentAdapter {
+  readonly agent: AgentKind;
+  readonly capabilities: Capabilities;
+  /** Throws a user-facing Error if this agent cannot run the requested role/profile. */
+  validate(spec: Pick<SessionSpec, "role" | "profile">): void;
+  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo;
+  /** Fresh session. Resolves once the handle can accept send(). */
+  start(spec: SessionSpec, sink: Sink): Promise<AgentSession>;
+  /** Resume an existing native session (wake from dormant). */
+  resume(spec: SessionSpec & { nativeId: string }, sink: Sink): Promise<AgentSession>;
+  /** Re-normalize a persisted rate_limit payload (restoring the top-bar quota after restart). */
+  normalizeQuota(raw: unknown): Quota | null;
+  shutdown(): Promise<void>;
+}
+
+export type AdapterRegistry = Map<AgentKind, AgentAdapter>;

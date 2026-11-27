@@ -1,0 +1,402 @@
+import fs from "node:fs";
+import path from "node:path";
+import { MCP_SERVER_NAME } from "../config.ts";
+import { CodexAppServer, type ThreadHandler } from "./codex-appserver.ts";
+import type {
+  AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
+} from "./types.ts";
+
+/**
+ * S5/S5b: the `chat` deny profile hard-blocks every built-in read path, but any MCP server Codex
+ * loads runs outside the sandbox (leak). S5c (turning user MCP servers off per thread) is not
+ * verified, so Codex has no hard tool block: worker sessions only. Flip only after S5c passes.
+ */
+export const CODEX_HARD_TOOL_BLOCK_VERIFIED = false;
+
+const WORKER_SANDBOX = "workspace-write";
+/** "untrusted": everything except known-safe reads asks; each ask becomes a UI approval card. */
+const WORKER_APPROVAL = "untrusted";
+
+/** Never pass bypass settings (design §1, G10). */
+export function assertSafeCodexParams(params: unknown) {
+  const s = JSON.stringify(params ?? null);
+  if (/danger-full-access|dangerously|bypass/i.test(s)) throw new Error("forbidden Codex setting (bypass/danger-full-access)");
+  const p = params as any;
+  if (p?.approvalPolicy === "never") throw new Error("approvalPolicy 'never' is not allowed for Maestro sessions");
+}
+
+/** Thread settings for a profile. `chat` is the S5 deny profile (kept for when S5c passes; currently refused by validate()). */
+export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers">) {
+  const config: Record<string, unknown> = {};
+  if (spec.mcpServers?.length) {
+    config.mcp_servers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { command: m.command, args: m.args ?? [], ...(m.env ? { env: m.env } : {}) }]));
+  }
+  const base: Record<string, unknown> = { cwd: spec.cwd, model: spec.model || null, developerInstructions: spec.instructions || null };
+  if (spec.profile === "chat") {
+    // S5: named permission profile; do NOT also pass sandbox (conflicts).
+    config.default_permissions = "chat";
+    config.permissions = { chat: { filesystem: { ":root": "read", [spec.cwd]: "deny" } } };
+    return { ...base, approvalPolicy: WORKER_APPROVAL, config };
+  }
+  return { ...base, approvalPolicy: WORKER_APPROVAL, sandbox: WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
+}
+
+export function normalizeCodexQuota(raw: any): Quota | null {
+  const rl = raw?.rateLimits ?? raw;
+  if (!rl || typeof rl !== "object") return null;
+  const windows = [] as Quota["windows"];
+  for (const name of ["primary", "secondary"]) {
+    const w = rl[name];
+    if (w && typeof w.usedPercent === "number") {
+      const mins = w.windowDurationMins ?? null;
+      windows.push({ name: mins === 10080 ? "weekly" : mins === 300 ? "five_hour" : mins ? `${mins}min` : name,
+        used: w.usedPercent / 100, resetsAt: w.resetsAt ?? null, windowMins: mins });
+    }
+  }
+  return { agent: "codex", windows, status: rl.rateLimitReachedType ? "rejected" : "allowed", reached: rl.rateLimitReachedType ?? null };
+}
+
+interface PendingReq { rpcId: number | string; method: string; params: any; generation: number }
+
+const trunc = (s: unknown, n: number) => { const t = typeof s === "string" ? s : JSON.stringify(s ?? ""); return t.length > n ? t.slice(0, n) + "..." : t; };
+
+class CodexSession implements AgentSession, ThreadHandler {
+  threadId = "";
+  private loaded = false;
+  private down = false;
+  private turnId: string | null = null;
+  private turnActive = false;
+  private pending = new Map<string, PendingReq>();
+  private items = new Map<string, any>(); // itemId -> item from item/started (fileChange approvals carry no diff)
+  private totalAtTurnStart: any = null;
+  private lastTokenUsage: any = null;
+  private readonly server: CodexAppServer;
+  private readonly sink: Sink;
+  private readonly adapter: CodexAdapter;
+  private readonly settings: Record<string, unknown>;
+
+  constructor(adapter: CodexAdapter, server: CodexAppServer, settings: Record<string, unknown>, sink: Sink) {
+    this.adapter = adapter; this.server = server; this.settings = settings; this.sink = sink;
+  }
+
+  get alive() { return this.loaded && !this.down; }
+  get isTurnActive() { return this.turnActive; }
+  describe() { return { thread: "loaded", thread_id: this.threadId, appserver_pid: this.server.pid, generation: this.server.generation,
+    sandbox: this.settings.sandbox ?? null, approvalPolicy: this.settings.approvalPolicy, model: this.settings.model ?? null }; }
+
+  private ev(kind: Extract<AdapterEvent, { type: "event" }>["kind"], payload: unknown, text?: string | null, agentId?: string | null) {
+    this.sink({ type: "event", kind, payload, text: text ?? null, agentId: agentId ?? null });
+  }
+
+  async open(resumeId: string | null) {
+    await this.server.ensure();
+    const params = resumeId ? { ...this.settings, threadId: resumeId } : { ...this.settings };
+    assertSafeCodexParams(params);
+    const method = resumeId ? "thread/resume" : "thread/start";
+    const r = await this.server.request(method, params);
+    this.threadId = r?.thread?.id ?? resumeId;
+    if (!this.threadId) throw new Error(`${method}: no thread id in response`);
+    this.server.register(this.threadId, this);
+    this.loaded = true; this.down = false;
+    this.sink({ type: "raw", line: JSON.stringify({ maestro: method, response: { ...r, thread: { id: r?.thread?.id, status: r?.thread?.status } } }) });
+    this.sink({ type: "native_id", nativeId: this.threadId, tools: null,
+      info: { model: r?.model, modelProvider: r?.modelProvider, sandbox: r?.sandbox, approvalPolicy: r?.approvalPolicy,
+        cwd: r?.cwd, reasoningEffort: r?.reasoningEffort, resumed: !!resumeId } });
+  }
+
+  send(text: string) {
+    if (!this.alive) throw new Error("codex thread is not loaded");
+    this.turnActive = true;
+    this.totalAtTurnStart = this.lastTokenUsage?.total ?? null;
+    this.adapter.noteActive(this);
+    this.server.request("turn/start", { threadId: this.threadId, input: [{ type: "text", text, text_elements: [] }] })
+      .then((r) => { if (r?.turn?.id) this.turnId = r.turn.id; })
+      .catch((e) => {
+        if (!this.turnActive) return;
+        this.finishTurn(true, { status: "failed", error: `turn/start: ${e.message}` });
+      });
+  }
+
+  respondApproval(requestId: string, d: ApprovalDecision) {
+    const p = this.pending.get(requestId);
+    if (!p) throw new Error(`no pending approval ${requestId}`);
+    if (p.generation !== this.server.generation) { this.pending.delete(requestId); throw new Error("codex app-server restarted; request expired"); }
+    this.pending.delete(requestId);
+    this.server.respond(p.rpcId, approvalResponse(p, d.allow));
+  }
+
+  private finishTurn(isError: boolean, turn: any) {
+    this.turnActive = false;
+    this.turnId = null;
+    const total = this.lastTokenUsage?.total, before = this.totalAtTurnStart;
+    const d = (k: string) => Math.max(0, (total?.[k] ?? 0) - (before?.[k] ?? 0));
+    const cached = d("cachedInputTokens");
+    const usage = { input_tokens: Math.max(0, d("inputTokens") - cached), output_tokens: d("outputTokens"),
+      cache_read_input_tokens: cached, cache_creation_input_tokens: d("cacheWriteInputTokens") };
+    const last = this.lastTokenUsage?.last;
+    this.sink({ type: "turn_done", usage, costDeltaUsd: 0, isError, contextTokens: last?.totalTokens ?? null,
+      payload: { subtype: turn?.status ?? (isError ? "failed" : "completed"), is_error: isError, usage,
+        codex_token_usage: this.lastTokenUsage, duration_ms: turn?.durationMs, turn_id: turn?.id },
+      error: isError ? { turn_status: turn?.status, error: turn?.error ?? null } : undefined });
+  }
+
+  onNotification(method: string, p: any, raw: string) {
+    this.sink({ type: "raw", line: raw });
+    switch (method) {
+      case "item/agentMessage/delta":
+        if (p.delta) this.sink({ type: "delta", text: p.delta, parentToolUseId: null });
+        return;
+      case "item/started": return this.itemStarted(p.item ?? {});
+      case "item/completed": return this.itemCompleted(p.item ?? {});
+      case "thread/tokenUsage/updated": this.lastTokenUsage = p.tokenUsage; return;
+      case "turn/started": if (p.turn?.id) this.turnId = p.turn.id; return;
+      case "turn/completed": {
+        const t = p.turn ?? {};
+        this.finishTurn(t.status === "failed", t);
+        return;
+      }
+      case "error":
+        // keep the full raw error (quota exhaustion shapes are unverified, design §7.4)
+        this.ev("error", { codex_error: p.error, willRetry: p.willRetry, turnId: p.turnId }, trunc(p.error?.message ?? p.error, 500));
+        return;
+      case "serverRequest/resolved": {
+        // resolved elsewhere (e.g. turn interrupted): drop the card
+        for (const [rid, q] of this.pending) if (q.rpcId === p.requestId && q.generation === this.server.generation) {
+          this.pending.delete(rid);
+          this.sink({ type: "approvals_dropped", requestIds: [rid] });
+        }
+        return;
+      }
+      default: return; // thread/status/changed, reasoning deltas, etc.: raw only
+    }
+  }
+
+  private itemStarted(it: any) {
+    if (it.id) this.items.set(it.id, it);
+    switch (it.type) {
+      case "commandExecution":
+        this.sink({ type: "event", kind: "tool_use", payload: { id: it.id, name: "command", input: { command: it.command, cwd: it.cwd } },
+          text: `command ${trunc(it.command, 1900)}` });
+        return;
+      case "fileChange": {
+        const input = { changes: (it.changes ?? []).map((c: any) => ({ path: c.path, kind: c.kind?.type ?? c.kind, diff: trunc(c.diff, 1500) })) };
+        this.sink({ type: "event", kind: "tool_use", payload: { id: it.id, name: "file_change", input },
+          text: `file_change ${input.changes.map((c: any) => c.path).join(" ")}`.slice(0, 2000) });
+        return;
+      }
+      case "mcpToolCall":
+        this.sink({ type: "event", kind: "tool_use", payload: { id: it.id, name: `mcp__${it.server}__${it.tool}`, input: it.arguments },
+          text: `mcp__${it.server}__${it.tool} ${trunc(it.arguments, 1800)}` });
+        return;
+      case "dynamicToolCall": case "webSearch": case "imageView":
+        this.sink({ type: "event", kind: "tool_use", payload: { id: it.id, name: it.tool ?? it.type, input: it.arguments ?? it.query ?? it.path ?? null },
+          text: `${it.tool ?? it.type} ${trunc(it.arguments ?? it.query ?? it.path, 1800)}` });
+        return;
+      case "collabAgentToolCall":
+        this.ev("subagent", { subtype: "collab_started", tool: it.tool, description: trunc(it.prompt, 400), receiverThreadIds: it.receiverThreadIds }, null, it.id);
+        return;
+    }
+  }
+
+  private itemCompleted(it: any) {
+    switch (it.type) {
+      case "agentMessage":
+        if (it.text) this.sink({ type: "event", kind: "assistant_msg", payload: { text: it.text, id: it.id, phase: it.phase ?? null }, text: it.text });
+        return;
+      case "commandExecution": {
+        const out = String(it.aggregatedOutput ?? "");
+        this.sink({ type: "event", kind: "tool_result", payload: { tool_use_id: it.id, is_error: it.status !== "completed" || (it.exitCode ?? 0) !== 0,
+          status: it.status, exit_code: it.exitCode ?? null, content: out.slice(0, 4000) }, text: out.slice(0, 2000) || null });
+        return;
+      }
+      case "fileChange": {
+        const paths = (it.changes ?? []).map((c: any) => `${c.kind?.type ?? c.kind ?? "?"} ${c.path}`).join("\n");
+        this.sink({ type: "event", kind: "tool_result", payload: { tool_use_id: it.id, is_error: it.status !== "completed", status: it.status,
+          content: `${it.status}: ${paths}` }, text: paths.slice(0, 2000) || null });
+        this.items.delete(it.id);
+        return;
+      }
+      case "mcpToolCall": case "dynamicToolCall": case "webSearch": case "imageView": {
+        const content = trunc(it.error ?? it.result ?? it.contentItems ?? it.results ?? "", 4000);
+        this.sink({ type: "event", kind: "tool_result", payload: { tool_use_id: it.id, is_error: !!it.error || it.status === "failed" || it.success === false,
+          status: it.status ?? null, content }, text: content.slice(0, 2000) });
+        return;
+      }
+      case "collabAgentToolCall": case "subAgentActivity":
+        this.ev("subagent", { subtype: it.type, tool: it.tool, kind: it.kind, status: it.status, agentPath: it.agentPath,
+          description: trunc(it.prompt ?? "", 400) }, null, it.agentThreadId ?? it.id);
+        return;
+    }
+    if (it.id) this.items.delete(it.id);
+  }
+
+  onServerRequest(id: number | string, method: string, p: any, raw: string) {
+    this.sink({ type: "raw", line: raw });
+    // S4: MCP tool calls ask via elicitation; auto-accept only for our own server.
+    if (method === "mcpServer/elicitation/request" && p.serverName === MCP_SERVER_NAME && p._meta?.codex_approval_kind === "mcp_tool_call") {
+      this.server.respond(id, { action: "accept", content: {} });
+      this.ev("approval_resp", { request_id: `auto-${id}`, tool_name: `mcp__${p.serverName}`, behavior: "allow", auto: true, method });
+      return;
+    }
+    const known = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval",
+      "mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval"];
+    if (!known.includes(method)) {
+      if (method === "item/tool/requestUserInput") {
+        this.server.respond(id, { answers: {} }); // ask_user arrives in M4
+        this.ev("error", { unsupported_request: method, note: "answered with empty answers (M4: ask_user)" });
+      } else {
+        this.server.respondError(id, -32601, `maestro-ai: unsupported request ${method}`);
+        this.ev("error", { unsupported_request: method });
+      }
+      return;
+    }
+    const requestId = `${this.server.generation}-${id}`;
+    this.pending.set(requestId, { rpcId: id, method, params: p, generation: this.server.generation });
+    let toolName = "command", input: any = {}, description: string | undefined = p.reason ?? undefined;
+    if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") {
+      toolName = "command"; input = { command: p.command, cwd: p.cwd };
+    } else if (method === "item/fileChange/requestApproval" || method === "applyPatchApproval") {
+      toolName = "file_change";
+      const it = this.items.get(p.itemId);
+      input = { changes: (it?.changes ?? []).map((c: any) => ({ path: c.path, kind: c.kind?.type ?? c.kind, diff: trunc(c.diff, 1500) })),
+        grantRoot: p.grantRoot ?? undefined };
+    } else if (method === "item/permissions/requestApproval") {
+      toolName = "permissions"; input = { permissions: p.permissions, cwd: p.cwd };
+    } else if (method === "mcpServer/elicitation/request") {
+      toolName = `mcp__${p.serverName}`; input = { message: p.message, tool_params: p._meta?.tool_params };
+      description = p._meta?.tool_description ?? description;
+    }
+    this.sink({ type: "approval_req", request: { requestId, toolName, input, description,
+      payload: { request_id: requestId, request: { subtype: method, tool_name: toolName, input, description }, codex: { method, params: p } } } });
+  }
+
+  onServerDown(willRestart: boolean) {
+    this.down = true;
+    const dropped = [...this.pending.keys()];
+    this.pending.clear();
+    if (dropped.length) this.sink({ type: "approvals_dropped", requestIds: dropped });
+    const wasActive = this.turnActive;
+    if (wasActive) this.finishTurn(true, { status: "failed", error: "turn lost: codex app-server exited mid-turn" });
+    if (!willRestart) {
+      this.loaded = false;
+      this.sink({ type: "exit", crashed: wasActive, payload: { thread: "lost", note: "codex app-server exited and was not restarted" } });
+    } else {
+      this.ev("status", { appserver: "exited", restarting: true });
+    }
+  }
+
+  async onServerUp() {
+    try {
+      await this.open(this.threadId);
+      this.ev("status", { appserver: "restarted", thread: "resumed", thread_id: this.threadId, generation: this.server.generation });
+    } catch (e: any) {
+      this.loaded = false;
+      this.server.unregister(this.threadId);
+      this.ev("error", { appserver: "restarted", thread_resume_failed: e.message });
+      this.sink({ type: "exit", crashed: false, payload: { thread: "lost", error: e.message } });
+    }
+  }
+
+  async stop() {
+    if (!this.loaded) return;
+    const dropped = [...this.pending.keys()];
+    this.pending.clear();
+    if (dropped.length) this.sink({ type: "approvals_dropped", requestIds: dropped });
+    if (this.turnActive && this.turnId && this.server.alive) {
+      await this.server.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId }, 10_000).catch(() => {});
+    }
+    if (this.server.alive) await this.server.request("thread/unsubscribe", { threadId: this.threadId }, 10_000).catch(() => {});
+    this.server.unregister(this.threadId);
+    this.loaded = false;
+    const wasActive = this.turnActive;
+    this.turnActive = false;
+    this.adapter.forget(this);
+    this.sink({ type: "exit", crashed: false, payload: { thread: "unloaded", thread_id: this.threadId, interrupted: wasActive } });
+  }
+
+  pushQuota(q: Quota, raw: unknown) { this.sink({ type: "quota", quota: q, raw }); }
+}
+
+function approvalResponse(p: PendingReq, allow: boolean): unknown {
+  switch (p.method) {
+    case "item/commandExecution/requestApproval":
+    case "item/fileChange/requestApproval":
+      return { decision: allow ? "accept" : "decline" };
+    case "item/permissions/requestApproval": // UNVERIFIED shape: grant what was asked for this turn, or nothing
+      return allow ? { permissions: p.params.permissions ?? {}, scope: "turn" } : { permissions: {} };
+    case "mcpServer/elicitation/request":
+      return allow ? { action: "accept", content: {} } : { action: "decline" };
+    default: // legacy v1 ReviewDecision
+      return { decision: allow ? "approved" : "denied" };
+  }
+}
+
+export interface CodexAdapterOptions {
+  codexBin: string;
+  dataDir: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  restartDelayMs?: number;
+}
+
+export class CodexAdapter implements AgentAdapter {
+  readonly agent = "codex" as const;
+  readonly capabilities: Capabilities = {
+    supportsResume: true,
+    supportsMidTurnInput: false, // turn/steer exists but is not used in M2: messages queue
+    supportsApprovals: true,
+    emitsSubagentEvents: false, // app-server visibility of multi_agent children unverified (§6.4)
+    reportsQuota: true,
+    supportsMcp: true,
+    supportsHardToolBlock: CODEX_HARD_TOOL_BLOCK_VERIFIED,
+  };
+  readonly server: CodexAppServer;
+  private sessions = new Set<CodexSession>();
+  private lastActive: CodexSession | null = null;
+  latestQuota: { quota: Quota; raw: unknown } | null = null;
+
+  constructor(o: CodexAdapterOptions) {
+    this.server = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs });
+    const errLog = path.join(o.dataDir, "codex-app-server.err");
+    this.server.on("stderr", (d: string) => { try { fs.mkdirSync(o.dataDir, { recursive: true }); fs.appendFileSync(errLog, d); } catch {} });
+    this.server.on("notification", (method: string, params: any) => {
+      if (method !== "account/rateLimits/updated") return;
+      const q = normalizeCodexQuota(params);
+      if (!q) return;
+      this.latestQuota = { quota: q, raw: params };
+      // account-level: attribute to the session whose turn started last
+      const target = this.lastActive && this.sessions.has(this.lastActive) ? this.lastActive : [...this.sessions].at(-1);
+      target?.pushQuota(q, params);
+    });
+  }
+
+  noteActive(s: CodexSession) { this.lastActive = s; }
+  forget(s: CodexSession) { this.sessions.delete(s); if (this.lastActive === s) this.lastActive = null; }
+
+  validate(spec: Pick<SessionSpec, "role" | "profile">) {
+    if (!this.capabilities.supportsHardToolBlock && (spec.role === "chat" || spec.role === "maestro" || spec.profile === "chat" || spec.profile === "dev")) {
+      throw new Error(`Codex sessions can only be workers: role '${spec.role}' needs a hard tool block, and Codex loads user MCP servers outside its sandbox (S5b; S5c unverified). Create a Codex session with role "worker", or use Claude for chat.`);
+    }
+  }
+
+  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
+    const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
+    return { profile: spec.profile, configured_tools: ["shell (exec_command)", "apply_patch", "built-in Codex tools"],
+      mcp_servers: ["(user-configured Codex MCP servers load; they run outside the sandbox)"],
+      sandbox: (s as any).sandbox ?? "permission profile 'chat'", approval_policy: String(s.approvalPolicy),
+      notes: "workspace-write sandbox; commands/file changes outside the safe set ask for approval in the UI" };
+  }
+
+  private async open(spec: SessionSpec, resumeId: string | null, sink: Sink) {
+    this.validate(spec);
+    const settings = codexThreadSettings(spec);
+    const s = new CodexSession(this, this.server, settings, sink);
+    await s.open(resumeId);
+    this.sessions.add(s);
+    return s;
+  }
+
+  start(spec: SessionSpec, sink: Sink): Promise<AgentSession> { return this.open(spec, null, sink); }
+  resume(spec: SessionSpec & { nativeId: string }, sink: Sink): Promise<AgentSession> { return this.open(spec, spec.nativeId, sink); }
+  normalizeQuota(raw: unknown) { return normalizeCodexQuota(raw); }
+  async shutdown() { await this.server.stop(); }
+}

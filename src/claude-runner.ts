@@ -5,12 +5,13 @@ import readline from "node:readline";
 /**
  * Built-in tool sets per permission profile (design §6, §6.1, §6.3).
  * chat: no built-in tools at all (M1 has no MCP server, so the session has zero tools).
- * dev:  Read/Edit/Write/Bash; anything not auto-allowed by the CLI goes through
- *       --permission-prompt-tool stdio and must be approved in the UI.
+ * dev / worker: Read/Edit/Write/Bash; anything not auto-allowed by the CLI goes through
+ *       --permission-prompt-tool stdio and must be approved in the UI (M2: user approval only).
  */
 export const PROFILE_TOOLS = {
   chat: [] as string[],
   dev: ["Read", "Edit", "Write", "Bash"],
+  worker: ["Read", "Edit", "Write", "Bash"],
 } as const;
 
 export type Profile = keyof typeof PROFILE_TOOLS;
@@ -32,9 +33,13 @@ export interface RunnerOptions {
   model?: string | null;
   resumeId?: string | null;
   baseEnv?: NodeJS.ProcessEnv;
+  /** --append-system-prompt text (role + memory pointer, design §7.2). Omitted when empty. */
+  appendSystemPrompt?: string | null;
+  /** --mcp-config file (always together with --strict-mcp-config). */
+  mcpConfigPath?: string | null;
 }
 
-export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "resumeId">): string[] {
+export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath">): string[] {
   const args = [
     "-p",
     "--input-format", "stream-json",
@@ -46,6 +51,8 @@ export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "re
   ];
   if (o.model) args.push("--model", o.model);
   if (o.resumeId) args.push("--resume", o.resumeId);
+  if (o.mcpConfigPath) args.push("--mcp-config", o.mcpConfigPath);
+  if (o.appendSystemPrompt) args.push("--append-system-prompt", o.appendSystemPrompt);
   // --tools is variadic: keep it last and pass one comma-joined value. The prompt goes over
   // stdin (stream-json), so nothing positional follows that could be swallowed.
   args.push("--tools", PROFILE_TOOLS[o.profile].join(","));

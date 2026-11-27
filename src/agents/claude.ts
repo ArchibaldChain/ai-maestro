@@ -1,0 +1,172 @@
+import fs from "node:fs";
+import path from "node:path";
+import { ClaudeRunner, PROFILE_TOOLS, type RunnerEvent } from "../claude-runner.ts";
+import type {
+  AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
+} from "./types.ts";
+
+function textOf(content: any): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((b: any) => (b?.type === "text" ? b.text : "")).filter(Boolean).join("\n");
+}
+
+export function normalizeClaudeQuota(info: any): Quota | null {
+  if (!info || typeof info !== "object") return null;
+  const w = info.unifiedWindows ?? {};
+  const windows = Object.entries(w).filter(([, v]: any) => typeof v?.utilization === "number")
+    .map(([name, v]: any) => ({ name, used: v.utilization, resetsAt: v.resetsAt ?? null }));
+  return { agent: "claude", windows, status: info.status ?? null, reached: info.status === "rejected" ? info.rateLimitType ?? "rejected" : null };
+}
+
+export interface ClaudeAdapterOptions {
+  claudeBin: string;
+  dataDir: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+/** One `claude -p` stream-json process per live session (wraps ClaudeRunner; parses its stream into normalized events). */
+class ClaudeSession implements AgentSession {
+  private readonly runner: ClaudeRunner;
+  private readonly sink: Sink;
+  private turnActive = false;
+  private lastCost = 0; // result.total_cost_usd is cumulative per process
+
+  constructor(runner: ClaudeRunner, sink: Sink) {
+    this.runner = runner;
+    this.sink = sink;
+    runner.on("raw", (line: string) => sink({ type: "raw", line }));
+    runner.on("event", (e: RunnerEvent) => this.onRunnerEvent(e));
+  }
+
+  get alive() { return this.runner.alive; }
+  describe() { return { process: "started", pid: this.runner.pid, args: this.runner.args }; }
+  send(text: string) { this.turnActive = true; this.runner.sendUserMessage(text); }
+  respondApproval(requestId: string, d: ApprovalDecision) { this.runner.respondPermission(requestId, d); }
+  stop() { return this.runner.stop(); }
+
+  private ev(kind: Extract<AdapterEvent, { type: "event" }>["kind"], payload: unknown, extra: { text?: string | null; parentToolUseId?: string | null; agentId?: string | null } = {}) {
+    this.sink({ type: "event", kind, payload, ...extra });
+  }
+
+  private onRunnerEvent(e: RunnerEvent) {
+    switch (e.type) {
+      case "init":
+        this.sink({ type: "native_id", nativeId: e.sessionId, tools: e.tools,
+          info: { model: e.model, mcp_servers: e.raw.mcp_servers, permissionMode: e.raw.permissionMode, apiKeySource: e.raw.apiKeySource } });
+        return;
+      case "text_delta":
+        this.sink({ type: "delta", text: e.text, parentToolUseId: e.parentToolUseId });
+        return;
+      case "assistant": {
+        const m = e.raw;
+        const common = { parentToolUseId: m.parent_tool_use_id ?? null, agentId: m.agent_id ?? null };
+        for (const b of m.message?.content ?? []) {
+          if (b.type === "text" && b.text) {
+            this.ev(m.agent_id ? "subagent" : "assistant_msg", { text: b.text, id: m.message.id }, { ...common, text: b.text });
+          } else if (b.type === "tool_use") {
+            this.ev("tool_use", { id: b.id, name: b.name, input: b.input }, { ...common, text: `${b.name} ${JSON.stringify(b.input)}`.slice(0, 2000) });
+          }
+        }
+        return;
+      }
+      case "user": {
+        const m = e.raw;
+        for (const b of Array.isArray(m.message?.content) ? m.message.content : []) {
+          if (b.type === "tool_result") {
+            const t = textOf(b.content);
+            this.ev("tool_result", { tool_use_id: b.tool_use_id, is_error: !!b.is_error, content: t.slice(0, 4000) },
+              { parentToolUseId: m.parent_tool_use_id ?? null, agentId: m.agent_id ?? null, text: t.slice(0, 2000) });
+          }
+        }
+        return;
+      }
+      case "permission_request":
+        this.sink({ type: "approval_req", request: { requestId: e.requestId, toolName: e.toolName, input: e.input,
+          description: e.description, agentId: e.agentId, payload: e.raw } });
+        return;
+      case "rate_limit": {
+        const q = normalizeClaudeQuota(e.info);
+        if (q) this.sink({ type: "quota", quota: q, raw: e.info });
+        return;
+      }
+      case "result": {
+        const r = e.raw;
+        const u = r.usage ?? {};
+        const context = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
+        const cost = typeof r.total_cost_usd === "number" ? r.total_cost_usd : this.lastCost;
+        const costDelta = Math.max(0, cost - this.lastCost);
+        this.lastCost = cost;
+        this.turnActive = false;
+        this.sink({ type: "turn_done", contextTokens: context, costDeltaUsd: costDelta, isError: !!r.is_error,
+          usage: { input_tokens: u.input_tokens ?? 0, output_tokens: u.output_tokens ?? 0,
+            cache_read_input_tokens: u.cache_read_input_tokens ?? 0, cache_creation_input_tokens: u.cache_creation_input_tokens ?? 0 },
+          payload: { subtype: r.subtype, is_error: r.is_error, usage: u, modelUsage: r.modelUsage,
+            total_cost_usd: r.total_cost_usd, permission_denials: r.permission_denials, num_turns: r.num_turns,
+            terminal_reason: r.terminal_reason, stop_reason: r.stop_reason, result: typeof r.result === "string" ? r.result.slice(0, 2000) : undefined },
+          error: r.is_error ? { subtype: r.subtype, result: r.result, errors: r.errors } : undefined });
+        return;
+      }
+      case "system": {
+        const sub = e.subtype;
+        if (sub.startsWith("task_") || sub === "background_tasks_changed") this.ev("subagent", e.raw, { agentId: e.raw.task_id ?? null });
+        return; // other system events only go to raw.jsonl
+      }
+      case "stderr":
+        this.ev("error", { stderr: e.text.slice(0, 4000) });
+        return;
+      case "parse_error":
+        this.ev("error", { parse_error: e.line.slice(0, 2000) });
+        return;
+      case "exit": {
+        if (e.pendingRequestIds.length) this.sink({ type: "approvals_dropped", requestIds: e.pendingRequestIds });
+        const crashed = this.turnActive && e.signal == null && e.code !== 0;
+        this.turnActive = false;
+        this.sink({ type: "exit", crashed, payload: { process: "exited", code: e.code, signal: e.signal } });
+        return;
+      }
+    }
+  }
+}
+
+export class ClaudeAdapter implements AgentAdapter {
+  readonly agent = "claude" as const;
+  readonly capabilities: Capabilities = {
+    supportsResume: true,
+    supportsMidTurnInput: false, // messages queue until the turn's result
+    supportsApprovals: true,
+    emitsSubagentEvents: true,
+    reportsQuota: true,
+    supportsMcp: true,
+    supportsHardToolBlock: true, // --tools allowlist + --strict-mcp-config (S1/S3)
+  };
+  private readonly o: ClaudeAdapterOptions;
+  constructor(o: ClaudeAdapterOptions) { this.o = o; }
+
+  validate(_spec: Pick<SessionSpec, "role" | "profile">) { /* all roles supported */ }
+
+  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
+    return { profile: spec.profile, configured_tools: [...PROFILE_TOOLS[spec.profile]], mcp_servers: [] };
+  }
+
+  private open(spec: SessionSpec, resumeId: string | null, sink: Sink): AgentSession {
+    let mcpConfigPath: string | null = null;
+    if (spec.mcpServers?.length) {
+      const dir = path.join(this.o.dataDir, "run");
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      mcpConfigPath = path.join(dir, `mcp-${spec.sessionId}.json`);
+      const mcpServers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { command: m.command, args: m.args ?? [], env: m.env ?? {} }]));
+      fs.writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers }), { mode: 0o600 });
+    }
+    const runner = new ClaudeRunner({ claudeBin: this.o.claudeBin, cwd: spec.cwd, profile: spec.profile, model: spec.model,
+      resumeId, baseEnv: this.o.baseEnv, appendSystemPrompt: spec.instructions || null, mcpConfigPath });
+    const s = new ClaudeSession(runner, sink);
+    runner.start();
+    return s;
+  }
+
+  async start(spec: SessionSpec, sink: Sink) { return this.open(spec, null, sink); }
+  async resume(spec: SessionSpec & { nativeId: string }, sink: Sink) { return this.open(spec, spec.nativeId, sink); }
+  normalizeQuota(raw: unknown) { return normalizeClaudeQuota(raw); }
+  async shutdown() {}
+}
