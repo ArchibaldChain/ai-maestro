@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-27（九）：M2 实现（§11 M2 状态）：`PRAGMA user_version` 迁移（v1 = M1 基线，v2 = `node_id` + session 表重建，启动时自动备份到 `<数据目录>/backups/`）；`AgentAdapter` 接口 + registry（`src/agents/`），`ClaudeAdapter`、`CodexAdapter`（共享 `codex app-server`）；dormant / waking / queued 生命周期；FTS 搜索 API。偏差：Codex 暂只能做 worker（`supportsHardToolBlock=false`，待 S5c）；新增 `waking` 状态；排队时把最久未用的空闲 session 转 dormant 腾位；Codex worker 用 `approvalPolicy:"untrusted"`（allowlist 留到 M3）。§4、§6.2、§11、§12、§13.3 同步更新。
 > 变更记录：2026-11-27（八）：Web UI 新增目录浏览器（§8.2、§9）：新建 session 表单的 "Browse…" 经 `GET /api/fs/dirs` 选择项目目录，仅返回目录名，受允许根目录限制。
 > 变更记录：2026-11-27（七）：并入最后几个 M0 spike（S5b、S6/S7、S8/S9，详见 m0-results.md C.8、G、H）：Codex chat 的硬阻止在内置途径上成立，但任何被加载的 MCP server 在沙箱外运行会泄漏，故 chat/Maestro 角色须按 thread 关掉用户 MCP（机制待 S5c）；额度耗尽形态仅有文档/传闻、规则为 GUESS 且须记原始事件；本地模型 endpoint 机制已对桩验证，Codex 本地模型需 Responses API 或翻译代理，且 Claude 请求会带用户邮箱。更新 §6.1、§6.2、§7.4、§11、§12。
 > 变更记录：2026-11-27（六）：跨 project 管理角色由 Dispatch 更名为 Maestro 角色（代码值 `maestro`：role / created_by / trigger 枚举、特殊 project `_maestro`；UI 标签 "Maestro"）。产品名 maestro-ai 不变；Claude Code / Claude Desktop 自身的 Dispatch 功能及 m0-results.md 实测记录不变。
@@ -104,10 +105,11 @@
 | permission_profile | `chat` \| `worker` \| `dev` |
 | dev_mode | bool，默认 false；仅 chat/project session 可切换（见 §6.3），切换需重启进程 |
 | cwd, worktree | 实际工作目录 |
-| status | `running` \| `queued`（并发满时排队） \| `idle` \| `awaiting_input` \| `dormant` \| `error` \| `archived` |
+| status | `running` \| `queued`（并发满时排队） \| `waking`（M2：resume 进行中） \| `idle` \| `awaiting_input` \| `dormant` \| `error` \| `archived` |
 | wake_when_done | bool（子 session 用） |
 | context_tokens, total_usage | 最近一次 usage 汇总 |
 | created_by | `user` \| `maestro` \| `session:<id>` |
+| node_id | M2 起存在（schema v2），恒为 `local`（§13.1）；`project` 表同样有 `node_id` |
 
 **Session 树的归属**：父子关系（parent_session_id）、所属 project、agent、native session id、status、name 全部由我们自己的 SQLite `session` 表持有；UI 的 session 树视图只是对该表的查询（按 project 分组、沿 parent_session_id 递归）。树不从 Claude / Codex 的原生文件（`~/.claude/`、`~/.codex/`）推导，原生数据只用于按 native_id resume 与只读解析。内置 subagent 不是 session，不进此表（见 §6.4）。
 
@@ -164,7 +166,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | awaiting_input | 收到 `control_request{subtype:"can_use_tool"}`（已验证） | `thread/status/changed` 中 activeFlags 含 `waitingOnApproval`（已验证）/`waitingOnUserInput`（待验证）；server request `item/commandExecution/requestApproval`（已验证）、`item/fileChange/requestApproval`、`item/tool/requestUserInput`；`mcpServer/elicitation/request` 对 maestro-ai 工具自动 accept，不算 awaiting |
 | idle | 收到 `result` 事件（注意：后台 subagent 可能让同一 `-p` 进程输出多个 init/result） | `turn/completed`（已验证），随后/之前 `thread/status/changed{type:"idle"}` |
 | dormant | 空闲超过 60 分钟（可配置）后关闭进程；保留 native_id | 同左（关 thread；app-server 进程可共享） |
-| wake | `claude -p --resume <session_id>`（已验证保持同一 session_id 和上下文） | `thread/resume`（app-server，待验证）或 `codex exec resume <thread_id>`（已验证）；multi_agent 子 thread 不能直接 resume，须先 resume 父或用 `thread/read`（已验证） |
+| wake | `claude -p --resume <session_id>`（已验证保持同一 session_id 和上下文） | `thread/resume`（app-server，M2 实测：thread 经 `thread/unsubscribe` 卸载后在同一 app-server 进程内 resume，上下文保留；新 app-server 进程内 resume 仅对 fake 测试）或 `codex exec resume <thread_id>`（已验证）；multi_agent 子 thread 不能直接 resume，须先 resume 父或用 `thread/read`（已验证） |
 | fork | Claude 原生 fork 参数待验证；默认走 handoff brief | `thread/fork` |
 | archive | 标记 archived，日志保留 | 同左 |
 
@@ -174,6 +176,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 - 唤醒的 token 成本只取决于服务端 prompt cache 是否已过期（属推断，待实测），与本地是否进入 dormant 无关；dormant 只释放本机资源。UI 唤醒前显示上下文 token 数，上下文很长时提示“建议新 session + handoff”。
 - 一个 session 同时只允许一个 turn。新消息在 running 时排队（Codex 可选 `turn/steer`）。
 - 并发满（运行中进程数默认上限 6，可配置）时，create / wake 的 session 进入 `queued` 排队，不拒绝。
+- M2 实现细节：“运行中”= Claude 进程或已加载的 Codex thread（`MAESTRO_MAX_RUNNING`，默认 6）；排队 FIFO；有排队时，把最久未用、无 turn、无待审批的空闲 session 转为 dormant 腾出名额（偏差：设计原文只说排队；否则空闲 session 会占位最多 60 分钟）。空闲时长 `MAESTRO_IDLE_MINUTES`（默认 60，可为小数）。唤醒时状态为 `waking`，UI 显示徽章与上下文 token 数。daemon 重启时全部置 dormant（含 waking/queued），不自动唤醒。
 
 ---
 
@@ -299,6 +302,8 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - `result.total_cost_usd` 是按标价估算（costBasis "list"），订阅下只做参考。
 
 ### 6.2 Codex 实施（S2、S4、S5、S5b、S10 已验证；MCP 关闭机制待 S5c）
+
+**M2 实际状态**：`CodexAdapter` 只接受 worker（`supportsHardToolBlock=false`，`CODEX_HARD_TOOL_BLOCK_VERIFIED` 常量）；daemon 对 Codex 的 chat / maestro 角色返回 400 并在 UI 禁用。worker = `sandbox:"workspace-write"` + `approvalPolicy:"untrusted"`（非安全命令/文件改动都进 UI 审批卡，allowlist 自动放行留到 M3），从不传 `danger-full-access`，`approvalPolicy:"never"` 也被拒。chat 的 S5 deny 配置已写好（`codexThreadSettings(profile:"chat")`），S5c 通过前不使用。`item/permissions/requestApproval` 的应答形态（allow = 原样授予本 turn，deny = 空授权）**UNVERIFIED**；`item/tool/requestUserInput` 暂回空答案（ask_user 在 M4）。
 
 - 全部经 `app-server`（stdio JSON-RPC）；每个 thread 在 `thread/start` 里带 `config.mcp_servers`（按 thread 注入 maestro-ai，已验证，不改全局 config、不用独立 CODEX_HOME）和 `developerInstructions`。
 - chat profile：用 named permission profile 硬阻止读项目：`default_permissions=chat`，`permissions.chat.filesystem={":root"="read","<project 绝对路径>"="deny"}`（已验证 `cat`/`ls` 被拦；glob 可用；不要同时传 sandbox/`-s`，会冲突）。approval policy 设为需审批，daemon 对 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval` 自动回 `{"decision":"decline"}`。
@@ -473,6 +478,13 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 | **M0 验证 spike** | 见下表 | 每项有书面结论（是/否/形态样例） |
 | **M1** | 单 agent（Claude）单 session 聊天：daemon + SSE + 最小 UI + approval 往返 | 手机经 Tailscale 发消息、看到流式回复、能 allow/deny 一次工具请求 |
 | **M2** | 加 CodexRunner（app-server）+ registry + event log + dormant/wake | 两种 agent 各建一个 session；重启 daemon 后可 resume 并继续对话；search 能查到历史 |
+
+**M2 状态（2026-11-27，已实现）**：
+- 迁移：`src/migrations.ts`，`PRAGMA user_version`；每个迁移一个事务且版本号在同一事务内更新；迁移已有 DB 前用 `VACUUM INTO` 备份到 `<数据目录>/backups/<db>.v<旧版本>.<时间>.bak`。v1 = M1 schema（基线，`IF NOT EXISTS`，所以无版本号的 M1 DB 直接采纳）；v2 = `project.node_id`、重建 `session` 表（加 `node_id`，role CHECK 为 chat/worker/maestro，旧值 `dispatch` 映射为 `maestro`），并重建 event 表的索引与 append-only / FTS 触发器。
+- `src/agents/`：`types.ts`（§13.2 契约、归一化事件、能力标志）、`registry.ts`（唯一引用具体 adapter 的地方）、`claude.ts`（stream-json 解析从 session-manager 移入）、`codex.ts` + `codex-appserver.ts`（一个共享 `codex app-server`：懒启动、意外退出后有限次重启并对已加载 thread `thread/resume`；`thread/start`/`thread/resume` 带 cwd、model、sandbox、approvalPolicy、`developerInstructions`、per-thread `config`；`turn/start`、`turn/interrupt`、`thread/unsubscribe`；item/turn 通知归一化；`thread/tokenUsage/updated` → usage，`account/rateLimits/updated` → 顶栏额度；approval → UI 卡片 → `{"decision":"accept"|"decline"}`；maestro-ai 自己的 MCP elicitation 自动 accept，其他 server 进 UI）。
+- 生命周期见 §4 M2 实现细节；`GET /api/search?q=` 走 FTS5（每条 ≤500 字符片段）。
+- 验证：单元测试 19 个（迁移、fake codex app-server 的审批 allow/deny、崩溃重启 + resume、dormant/wake、排队、daemon 重启后唤醒、HTTP）；真实 e2e：`scripts/e2e-codex-real.ts`（gpt-5.6-luna）与 `scripts/e2e-real.ts`（haiku）均 PASS。
+- 未验证：真实 Codex 在**新** app-server 进程（崩溃重启 / daemon 重启后）中 `thread/resume`；真实 fileChange 审批；`item/permissions/requestApproval` 应答形态；Codex dev mode（不适用，Codex 无 chat）；手机端实际操作。
 | **M3** | maestro-ai MCP server + `spawn_subsession` + `list_children` / `read_session` / `send_to_session` / `stop_session`（§5.4）+ session 树 + wake_when_done | chat session 派出 worker 子 session 改代码；树上可见；完成通知只在 opt-in 时出现且 ≤500 字符 |
 | **M4** | Maestro 角色 session + 专用工具 + awaiting 提示（Web UI 内置顶/标红，tab 标题计数） | 从手机让 Maestro 角色 在指定 project 开 session 并取回结果；Maestro 角色 上下文中不出现 awaiting 事件 |
 | **M5** | memory 层 + task record + handoff + 额度监控/切换 | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 Codex session，新 session 能凭 brief 继续任务 |
@@ -514,7 +526,7 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 - Claude 2.1.329 工具参数：`--tools`（白名单）、`--disallowedTools`、`--allowedTools`（免提示）语义已验证，且对 subagent 生效；仍待验证：MCP 工具名通配写法、`--permission-prompts host|none`、`allow` + updatedInput、非只读 subagent Bash 是否走 stdio 提示。
 - Claude 原生 fork 支持（否则一律用 handoff brief）。
 - Claude/Codex compaction 阈值是否可按 session 配置。
-- ~~Codex turn 完成 notification 名~~：`turn/completed`（已验证）。~~`thread/start` 按 thread 覆盖 mcp_servers / instructions~~：`config.mcp_servers`、`developerInstructions` 均已验证。仍待验证：`thread/resume` 行为、能否按 thread 关掉用户已有的 MCP server、app-server 中 multi_agent 子 thread 的事件可见性。
+- ~~Codex turn 完成 notification 名~~：`turn/completed`（已验证）。~~`thread/start` 按 thread 覆盖 mcp_servers / instructions~~：`config.mcp_servers`、`developerInstructions` 均已验证。~~`thread/resume` 行为~~：M2 实测同一 app-server 进程内卸载后 resume 保留上下文（新进程内未实测）。仍待验证：能否按 thread 关掉用户已有的 MCP server、app-server 中 multi_agent 子 thread 的事件可见性。
 - 每 session 独立 CODEX_HOME 是否会丢失订阅登录：仍未测；已改用 thread/start 注入，不再需要。
 - **S5c**：Codex 按 thread 关掉用户配置的 MCP server（`config.mcp_servers` 覆盖 / `enabled_tools` / 其他）的机制，并验证关掉后桩读文件 MCP 不再被加载；multi_agent 子 agent 在 deny profile 下是否继承；`--disable shell_tool`、`web__run`。（S5b 已完成：内置途径全拦，MCP 泄漏。）
 - **隐私**：Claude Code 的请求上下文含用户邮箱（S8，OBSERVED，隔离 `CLAUDE_CONFIG_DIR` 下仍有）；发往任何第三方 / 非本地 Anthropic-compatible endpoint 都会泄漏。需决定：只允许本地 endpoint，或接受/脱敏（是否有关闭开关未查）。endpoint 环境变量只设在被拉起的子进程上。
@@ -574,8 +586,8 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 **规则**：没有 `supportsHardToolBlock`（工具限制无法由 agent 侧硬挡）的 agent，**只能**做沙箱内的 worker session，**不能**做 chat / Maestro 角色 session（这两类的安全靠硬挡，见 §6.0）。
 
 **计划中的 adapter**
-- `ClaudeAdapter`：M1 已完成（目前以 `ClaudeRunner` 形式存在）。
-- `CodexAdapter`：M2（app-server JSON-RPC，§6.2）。
+- `ClaudeAdapter`：M2 完成（`src/agents/claude.ts`，包装 `ClaudeRunner`）。
+- `CodexAdapter`：M2 完成（`src/agents/codex.ts`，app-server JSON-RPC，§6.2；仅 worker）。
 
 **可能的通用 adapter（均未实现）**
 1. **ACP（Agent Client Protocol）adapter** — **未验证**。若可行，一个 adapter 可覆盖许多开源 agent。需要先做 spike：ACP 是否足够好地暴露审批（permission request）、usage / quota、工具限制（能否硬挡）。结论不明之前，按 `supportsHardToolBlock = false` 处理。
@@ -584,7 +596,7 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
    - 输出（agent → daemon）：`{"type":"text_delta","text":...}`、`{"type":"tool_call","id":...,"name":...,"input":...}`、`{"type":"permission_request","id":...,"tool":...,"input":...}`、`{"type":"usage","input":n,"output":n}`、`{"type":"done"}`。
    - 启动参数 / 环境变量传入 cwd、MCP 地址、memory 指针；能力标志由首行 `{"type":"hello","capabilities":{...}}` 声明。默认视为无硬挡，仅限沙箱 worker。
 
-### 13.3 代码现状（M1）
+### 13.3 代码现状（M1；M2 已消除下列差距 1–4 与 (a)–(e)：session-manager 只经 registry 取 adapter，只处理归一化事件，`node_id` 已入表）
 
 对照 `src/claude-runner.ts`、`src/session-manager.ts`、`src/db.ts`：
 
