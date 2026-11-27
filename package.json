@@ -3,13 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "M1: single-process Maestro daemon for Claude Code sessions (web UI over Tailscale)",
-  "engines": { "node": ">=24" },
+  "description": "Maestro daemon: Claude Code and Codex sessions behind a web UI over Tailscale (M2)",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "start": "node src/main.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "e2e:real": "node scripts/e2e-real.ts"
+    "e2e:real": "node scripts/e2e-real.ts",
+    "e2e:codex": "node scripts/e2e-codex-real.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
