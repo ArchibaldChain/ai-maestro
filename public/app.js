@@ -1,7 +1,7 @@
 "use strict";
 // Maestro web client: REST for actions, one SSE stream for live events. Plain JS, no framework, no build step.
 // One file on purpose: the daemon serves a fixed set of static paths (src/server.ts STATIC).
-// Sections: 1. DOM helpers + icons  2. Markdown  3. Conversation view  4. App (layout, sidebar, new session, chat, stream)
+// Sections: 1. DOM helpers + icons  2. Markdown  3. Conversation view  4. App (layout, sidebar session tree, new session, chat, stream)
 (() => {
 // ==== 1. DOM helpers + icons ====
 // Small DOM helpers and inline SVG icons (trusted constants only; no untrusted text goes through innerHTML here).
@@ -36,6 +36,8 @@ const P = {
   shield: '<path d="M12 3.5 5 6.5v5c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9v-5z"/>',
   spark: '<path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  branch: '<circle cx="7" cy="6" r="2"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="8" r="2"/><path d="M7 8v8M17 10c0 4-4 4-8 6"/>',
+  corner: '<path d="M9 5v8a3 3 0 0 0 3 3h7M15 12l4 4-4 4"/>',
 };
 
 function icon(name, cls) {
@@ -268,6 +270,8 @@ function describeTool(name, input) {
     case "TodoWrite": return { kind: "todo", label: "Todos", desc: `${(i.todos || []).length} items` };
     default: {
       const m = /^mcp__(.+?)__(.+)$/.exec(n);
+      if (m && m[2] === "spawn_subsession") return { kind: "agent", label: "Spawn sub-session", desc: (i.name ? i.name + ": " : "") + firstLine(i.task), tool: m[2] };
+      if (m && m[2] === "report_result") return { kind: "mcp", label: "Report result", desc: `${i.status || ""}: ${firstLine(i.summary)}`, tool: m[2] };
       if (m) return { kind: "mcp", label: m[2], desc: short(input), tool: m[2] };
       return { kind: "other", label: n, desc: short(input), tool: n };
     }
@@ -292,7 +296,7 @@ function summarize(descs, errors = 0) {
       case "read": return fs.length === 1 ? `Read ${base(fs[0])}` : `Read ${fs.length || a.length} files`;
       case "search": return plural(a.length, "Searched code", "Searched code N times");
       case "web": return plural(a.length, "Searched the web", "Made N web requests");
-      case "agent": return plural(a.length, "Ran a subagent", "Ran N subagents");
+      case "agent": return a.every((x) => x.tool === "spawn_subsession") ? plural(a.length, "Spawned a sub-session", "Spawned N sub-sessions") : plural(a.length, "Ran a subagent", "Ran N subagents");
       case "todo": return "Updated todos";
       default: { const names = [...new Set(a.map((d) => d.tool))]; return names.length === 1 ? `Used ${names[0]}` : `Used ${a.length} tools`; }
     }
@@ -465,6 +469,8 @@ function createConversation(root, opts) {
     if (p.thread) return { q: `Codex thread ${p.thread}${p.reason ? " · " + p.reason : ""}` };
     if (p.appserver) return { q: `Codex app-server ${p.appserver}${p.thread ? " · thread " + p.thread : ""}` };
     if (p.dev_mode != null) return { l: `Dev mode ${p.dev_mode ? "on" : "off"} · ${p.note}` };
+    if (p.spawned) return { l: `Started sub-session ${p.spawned.name} (${p.spawned.agent}${p.spawned.branch ? " · " + p.spawned.branch : ""}${p.spawned.wake_when_done ? " · wakes this session when done" : ""})` };
+    if (p.report) return { l: `Reported ${p.report.status}: ${short(p.report.summary, 200)}` };
     return {};
   }
 
@@ -474,7 +480,12 @@ function createConversation(root, opts) {
     switch (e.kind) {
       case "user_msg": {
         closeGroup();
-        const w = el("div", "msg-user"); w.append(el("div", "bubble", p.text)); put(w); break;
+        // who sent it: the user, the parent session (task / send_to_session) or a sub-session notice (wake)
+        const ORIGIN = { "tool:spawn_subsession": "Task from parent session", "tool:send_to_session": "Message from parent session", wake: "Sub-session notice" };
+        const origin = ORIGIN[e.trigger];
+        const w = el("div", "msg-user" + (origin ? " from-session" : ""));
+        if (origin) w.append(el("div", "msg-origin", origin));
+        w.append(el("div", "bubble", p.text)); put(w); break;
       }
       case "assistant_msg": assistant(p.text || ""); break;
       case "subagent": {
@@ -664,9 +675,13 @@ document.addEventListener("click", (ev) => {
 });
 
 function sessionActions(s) {
+  const live = tree.desc(s.id).filter((x) => LIVE_ST.includes(x.status)).length;
+  const parent = s.parent_session_id && state.sessions.get(s.parent_session_id);
   return [
-    s.role === "chat" && { label: s.dev_mode ? "Disable dev mode" : "Enable dev mode", run: () => toggleDev(s.id) },
-    { label: "Stop process", run: () => stopSession(s.id) },
+    s.role === "chat" && s.agent !== "codex" && { label: s.dev_mode ? "Disable dev mode" : "Enable dev mode", run: () => toggleDev(s.id) },
+    { label: live ? "Stop process (sub-sessions keep running)" : "Stop process", run: () => stopSession(s.id) },
+    live && { label: `Stop with ${live} sub-session${live === 1 ? "" : "s"}`, danger: true, run: () => stopSession(s.id, true) },
+    parent && { label: `Open parent: ${parent.name}`, run: () => { location.hash = "s=" + parent.id; } },
     s.id === state.current && { label: "Session info", run: () => setPanel(true) },
     { label: "Copy session id", run: () => copyText(s.id).then((ok) => toast(ok ? "Session id copied" : "Copy failed")) },
   ];
@@ -677,7 +692,7 @@ async function toggleDev(id) {
   try { const n = await api("POST", `/api/sessions/${id}/dev-mode`, { enabled: !s.dev_mode }); state.sessions.set(id, { ...s, ...n }); renderHead(); renderSessions(); }
   catch (e) { toast(e.message); }
 }
-function stopSession(id) { api("POST", `/api/sessions/${id}/stop`).catch((e) => toast(e.message)); }
+function stopSession(id, cascade) { api("POST", `/api/sessions/${id}/stop`, cascade ? { cascade: true } : undefined).catch((e) => toast(e.message)); }
 $("title-btn").onclick = () => { const s = state.sessions.get(state.current); if (s && state.view === "chat") openMenu($("title-btn"), sessionActions(s)); };
 $("plus").onclick = () => { const s = state.sessions.get(state.current); if (s) openMenu($("plus"), sessionActions(s)); };
 $("dev-toggle").onclick = () => toggleDev(state.current);
@@ -743,13 +758,38 @@ function statusIcon(status, waiting) {
   const i = el("span", "st st-" + st); i.title = STATUS_LABEL[st] || st;
   return i;
 }
-function sessionRow(s, waiting) {
-  const li = el("li", "sb-row" + (s.id === state.current ? " active" : "") + (waiting ? " awaiting" : ""));
+// Session tree (design §9): sub-sessions nested under their parent (parent_session_id), collapsible; a collapsed
+// parent shows a "needs input" rollup when any descendant waits for an approval.
+const tree = {
+  kids(id) { return [...state.sessions.values()].filter((x) => x.parent_session_id === id).sort((a, b) => (a.created_at > b.created_at ? 1 : -1)); },
+  desc(id) { const out = []; const walk = (p) => { for (const k of tree.kids(p)) { out.push(k); walk(k.id); } }; walk(id); return out; },
+  collapsed(id) { return store.get("tree:c:" + id) === "1"; },
+  toggle(id) { store.set("tree:c:" + id, tree.collapsed(id) ? "" : "1"); renderSessions(); },
+};
+const isWaiting = (s, waiting) => waiting.has(s.id) || s.status === "awaiting_input";
+const LIVE_ST = ["running", "waking", "queued", "awaiting_input", "idle"];
+function sessionRow(s, waiting, o = {}) {
+  const li = el("li", "sb-row" + (s.id === state.current ? " active" : "") + (waiting ? " awaiting" : "") + (o.depth ? " child" : ""));
+  if (o.depth) li.style.setProperty("--depth", String(o.depth));
+  if (o.kids && o.kids.length) {
+    const tw = el("button", "sb-twist" + (o.collapsed ? "" : " open")); tw.type = "button";
+    tw.setAttribute("aria-label", (o.collapsed ? "Expand" : "Collapse") + ` ${o.kids.length} sub-session${o.kids.length === 1 ? "" : "s"}`);
+    tw.setAttribute("aria-expanded", String(!o.collapsed));
+    tw.append(icon("chevRight"));
+    tw.onclick = (ev) => { ev.stopPropagation(); tree.toggle(s.id); };
+    li.append(tw);
+  } else if (o.depth) li.append(el("span", "sb-twist-pad"));
   const b = el("button", "sb-open"); b.type = "button";
   b.title = `${s.name}\n${s.cwd}\n${AGENT_LABEL[s.agent] || s.agent} · ${s.model || "default model"} · ${roleLabel(s)} · ${statusLabel(s)}`;
   const t = el("span", "sb-title", s.name);
   b.append(t);
   if (s.agent === "codex") b.append(el("span", "sb-tag", "codex"));
+  if (o.collapsed && o.kids && o.kids.length) {
+    const rollWait = o.rollup > 0;
+    const chip = el("span", "sb-roll" + (rollWait ? " wait" : ""), rollWait ? `${o.rollup} need input` : String(o.descCount));
+    chip.title = rollWait ? "A sub-session needs input" : `${o.descCount} sub-session${o.descCount === 1 ? "" : "s"}`;
+    b.append(chip);
+  }
   b.append(statusIcon(s.status, waiting));
   b.onclick = () => { location.hash = "s=" + s.id; if (isNarrow()) setDrawer(false); };
   const more = el("button", "sb-more"); more.type = "button"; more.setAttribute("aria-label", "Session actions"); more.append(icon("more"));
@@ -760,14 +800,25 @@ function sessionRow(s, waiting) {
 function roleLabel(s) { return s.role === "worker" ? "worker" : s.role === "maestro" ? "maestro" : s.dev_mode ? "chat · dev" : "chat"; }
 function renderSessions() {
   const waiting = new Set(state.approvals.map((a) => a.sessionId));
-  const list = [...state.sessions.values()].sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1));
-  const aw = list.filter((s) => waiting.has(s.id) || s.status === "awaiting_input");
+  const all = [...state.sessions.values()];
+  const byRecent = (a, b) => (b.updated_at > a.updated_at ? 1 : -1);
+  const aw = all.filter((s) => isWaiting(s, waiting)).sort(byRecent);
   const ulA = $("sessions-await"), ul = $("sessions");
   ulA.textContent = ""; ul.textContent = "";
   for (const s of aw) ulA.append(sessionRow(s, true));
   $("grp-await").hidden = aw.length === 0; $("await-n").textContent = String(aw.length);
-  for (const s of list) if (!aw.includes(s)) ul.append(sessionRow(s, false));
-  if (!list.length) ul.append(el("li", "sb-empty", "No sessions yet."));
+  // roots = no parent, or parent not loaded (archived); a root's position follows its most recent descendant
+  const roots = all.filter((s) => !s.parent_session_id || !state.sessions.has(s.parent_session_id));
+  const recency = (s) => [s, ...tree.desc(s.id)].reduce((m, x) => (x.updated_at > m ? x.updated_at : m), "");
+  roots.sort((a, b) => (recency(b) > recency(a) ? 1 : -1));
+  const put = (s, depth) => {
+    const kids = tree.kids(s.id), collapsed = tree.collapsed(s.id);
+    const d = collapsed ? tree.desc(s.id) : [];
+    ul.append(sessionRow(s, isWaiting(s, waiting), { depth, kids, collapsed, descCount: d.length, rollup: d.filter((x) => isWaiting(x, waiting)).length }));
+    if (!collapsed) for (const k of kids) put(k, depth + 1);
+  };
+  for (const r of roots) put(r, 0);
+  if (!all.length) ul.append(el("li", "sb-empty", "No sessions yet."));
 }
 for (const gh of document.querySelectorAll(".sb-gh")) gh.onclick = () => {
   const open = gh.getAttribute("aria-expanded") !== "true";
@@ -809,7 +860,6 @@ let modelsReq = 0;
 function selText(sel) { const o = sel.options[sel.selectedIndex]; return o ? (o.dataset.short || o.textContent) : ""; }
 function syncChips() {
   $("agent-val").textContent = selText($("new-agent"));
-  $("role-val").textContent = $("new-role").value === "worker" ? "Worker" : "Chat";
   $("model-val").textContent = $("new-model").value === OTHER ? ($("new-model-other").value.trim() || "Custom model") : selText($("new-model"));
   const cwd = $("new-cwd").value.trim();
   $("chip-cwd-val").textContent = cwd ? (cwd.split("/").filter(Boolean).pop() || "/") : "Choose folder";
@@ -820,14 +870,12 @@ function syncChips() {
   $("chip-name").classList.toggle("set", !!nm);
   $("new-dev-row").classList.toggle("on", $("new-dev").checked);
 }
-// Codex: worker only (no verified hard tool block, design §6.0/§13.2); the daemon refuses chat as well.
+// New sessions are always chat sessions (workers are started by a chat session via spawn_subsession).
+// Codex chat runs isolated (S5c) and has no dev mode.
 function syncNewForm() {
   const codex = $("new-agent").value === "codex";
-  const chatOpt = $("new-role").querySelector('option[value="chat"]');
-  chatOpt.disabled = codex;
-  if (codex) $("new-role").value = "worker";
-  $("new-role-note").hidden = !codex;
-  $("new-dev-row").hidden = $("new-role").value !== "chat";
+  if (codex) $("new-dev").checked = false;
+  $("new-dev-row").hidden = codex;
   syncChips();
   loadModels($("new-agent").value);
 }
@@ -853,7 +901,7 @@ async function loadModels(agent) {
 }
 $("new-model").onchange = syncOther;
 $("new-model-other").addEventListener("input", syncChips);
-$("new-agent").onchange = syncNewForm; $("new-role").onchange = syncNewForm;
+$("new-agent").onchange = syncNewForm;
 $("new-dev").onchange = syncChips;
 $("new-name").addEventListener("input", syncChips);
 $("new-cwd").addEventListener("input", syncChips);
@@ -893,9 +941,9 @@ $("new-form").onsubmit = async (ev) => {
   if (!cwd) { $("new-err").textContent = "Choose a project directory first."; togglePop("pop-cwd", "new-cwd"); return; }
   const btn = $("new-send"); btn.disabled = true;
   try {
-    const role = $("new-role").value, agent = $("new-agent").value;
+    const agent = $("new-agent").value;
     const s = await api("POST", "/api/sessions", { cwd, name: $("new-name").value.trim() || undefined,
-      model: modelValue() || undefined, agent, role, devMode: role === "chat" && $("new-dev").checked });
+      model: modelValue() || undefined, agent, devMode: agent !== "codex" && $("new-dev").checked });
     store.set("lastCwd", cwd); store.set("model:" + agent, modelValue());
     state.sessions.set(s.id, s); $("new-err").textContent = "";
     const text = $("new-msg").value;
@@ -990,22 +1038,59 @@ function renderHead() {
   if ((t.role || s.role) === "chat") kv(env, "Dev mode", t.dev_mode ? "on" : "off");
   if (t.sandbox) { kv(env, "Sandbox", t.sandbox); kv(env, "Approvals", t.approval_policy || "?"); }
   kv(env, "Status", statusLabel(s));
+  const par = s.parent_session_id && state.sessions.get(s.parent_session_id);
+  if (s.parent_session_id) kv(env, "Parent", par ? par.name : s.parent_session_id);
+  if (s.branch) kv(env, "Branch", s.branch, true);
+  if (s.worktree) kv(env, "Worktree", s.worktree, true);
+  if (s.parent_session_id) kv(env, "Wakes parent", s.wake_when_done ? "yes, when done" : "no (parent polls)");
+  if (s.report) kv(env, "Report", `${s.report.status}: ${s.report.summary}`);
   kv(env, "Session", s.id, true);
   const ctx = $("pn-ctx"); ctx.textContent = "";
   ctx.append(el("div", "big-num", s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"), el("div", "muted small", "tokens in context (last turn)"));
   const tools = t.init_tools ? (t.init_tools.length ? t.init_tools.join(", ") : "none") : `${(t.configured_tools || []).join(", ") || "none"}${s.agent === "codex" ? "" : " (configured; not started yet)"}`;
   const pt = $("pn-tools"); pt.textContent = "";
   pt.append(el("div", null, tools), el("div", "muted small", "MCP: " + ((t.mcp_servers || []).join(", ") || "none")));
+  if ((t.mcp_tools || []).length) pt.append(el("div", "muted small", "Maestro tools: " + t.mcp_tools.map((x) => x.split(".").pop()).join(", ")));
+  renderTreeBar(s);
   const u = s.total_usage;
   $("usage").textContent = u ? `in ${u.input_tokens} / out ${u.output_tokens} / cache read ${u.cache_read_input_tokens} / cache write ${u.cache_creation_input_tokens} · ${u.turns} turns · list-price est $${(u.est_cost_usd_list || 0).toFixed(4)}` : "No usage yet.";
   $("dev-toggle").textContent = s.dev_mode ? "Disable dev mode" : "Enable dev mode";
-  $("dev-toggle").hidden = s.role !== "chat";
+  $("dev-toggle").hidden = s.role !== "chat" || s.agent === "codex";
   // working indicator + send/stop button
   const r = s.runtime || {};
   const label = s.status === "waking" ? "Waking…" : s.status === "queued" ? `Queued${r.queue_position ? " #" + r.queue_position : ""}…` : "Working…";
   conv.setWorking(["running", "waking", "queued"].includes(s.status), label);
   if (!busy(s)) conv.settle();
   syncSend();
+}
+// Child view: link back to the parent. Parent view: compact strip of child cards (name, agent, status, last report line).
+function renderTreeBar(s) {
+  const bar = $("tree-bar"); bar.textContent = "";
+  const waiting = new Set(state.approvals.map((a) => a.sessionId));
+  const par = s.parent_session_id && state.sessions.get(s.parent_session_id);
+  if (s.parent_session_id) {
+    const a = el("a", "tb-parent"); a.href = "#s=" + s.parent_session_id;
+    a.append(icon("up"), el("span", "muted", "Sub-session of"), el("span", "tb-pname", par ? par.name : "parent (archived)"));
+    if (s.branch) { const br = el("span", "tb-branch"); br.append(icon("branch"), el("span", null, s.branch)); a.append(br); }
+    bar.append(a);
+  }
+  const kids = tree.kids(s.id);
+  if (kids.length) {
+    const strip = el("div", "kids"); strip.setAttribute("role", "list");
+    for (const k of kids) {
+      const w = isWaiting(k, waiting);
+      const c = el("a", "kid" + (w ? " awaiting" : "")); c.href = "#s=" + k.id; c.setAttribute("role", "listitem");
+      const top = el("div", "kid-top"); top.append(statusIcon(k.status, w), el("span", "kid-name", k.name), el("span", "kid-agent", AGENT_LABEL[k.agent] || k.agent));
+      const n = tree.desc(k.id).length;
+      if (n) top.append(el("span", "kid-n", `+${n}`));
+      const line = w ? "Needs input" : k.report ? `${k.report.status}: ${firstLine(k.report.summary)}` : statusLabel(k);
+      c.title = `${k.name} · ${statusLabel(k)}${k.report ? "\n" + k.report.summary : ""}`;
+      c.append(top, el("div", "kid-line" + (w ? " wait" : k.report && k.report.status !== "done" ? " bad" : ""), line));
+      strip.append(c);
+    }
+    bar.append(strip);
+  }
+  bar.hidden = !bar.childElementCount;
 }
 function syncSend() {
   const s = state.sessions.get(state.current);
@@ -1096,12 +1181,14 @@ function connect() {
     api("GET", `/api/sessions/${session.id}`).then((s) => {
       state.sessions.set(s.id, { ...prev, ...s });
       if (state.current === s.id) renderHead();
+      else { const cur = state.sessions.get(state.current); if (cur && state.view === "chat" && (cur.id === s.parent_session_id || cur.parent_session_id === s.id)) renderTreeBar(cur); }
       renderSessions();
     }).catch(() => {});
   });
   es.addEventListener("approvals", (m) => {
     state.approvals = JSON.parse(m.data).approvals; renderAwaiting(); renderSessions();
     conv.syncApprovals(state.current);
+    const cur = state.sessions.get(state.current); if (cur && state.view === "chat") renderTreeBar(cur);
   });
   es.addEventListener("rate_limit", (m) => { const d = JSON.parse(m.data); if (d.agent && d.quota) state.quota[d.agent] = d.quota; renderQuota(); });
 }

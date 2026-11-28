@@ -1,16 +1,15 @@
 // One real end-to-end run against the installed `codex` CLI (real CODEX_HOME, subscription login)
 // through the daemon's HTTP/SSE API.
 // Usage: node scripts/e2e-codex-real.ts <scratch-dir> [model]   (model default: cheapest from model/list)
-// Starts the daemon (loopback only, data dir inside scratch, MAESTRO_IDLE_MINUTES=0.15), then:
-//   T0 maestro role refused for Codex       T1 remember a codeword, streamed reply
+// Runs the daemon in-process (scripts/inproc-daemon.ts: loopback only, data dir inside scratch, MAESTRO_IDLE_MINUTES=0.15)
+// because the worker is created through the internal manager path (POST /api/sessions accepts chat only since M3), then:
+//   T0 maestro/worker roles refused by the API (400)   T1 remember a codeword, streamed reply
 //   T2 `touch allowed.txt` => ALLOW        T3 `touch denied.txt` => DENY (every request in the turn)
 //   idle -> dormant (thread unloaded)      T4 recall codeword => waking -> thread/resume, context kept
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { tcpProbe } from "../src/net.ts";
 import { CodexAppServer } from "../src/agents/codex-appserver.ts";
+import { startDaemon } from "./inproc-daemon.ts";
 
 const scratch = path.resolve(process.argv[2] ?? "");
 if (!process.argv[2]) { console.error("usage: e2e-codex-real.ts <scratch-dir> [model]"); process.exit(2); }
@@ -34,15 +33,8 @@ let model = process.argv[3];
 }
 log("using model", model);
 
-const port = 18000 + Math.floor(Math.random() * 1000);
-const appDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const daemon = spawn(process.execPath, ["src/main.ts"], { cwd: appDir, stdio: ["ignore", "pipe", "pipe"],
-  env: { ...process.env, MAESTRO_DATA_DIR: dataDir, MAESTRO_PORT: String(port), MAESTRO_NO_TAILSCALE: "1", MAESTRO_IDLE_MINUTES: "0.15" } });
-daemon.stdout.pipe(fs.createWriteStream(path.join(scratch, "daemon.out")));
-daemon.stderr.pipe(fs.createWriteStream(path.join(scratch, "daemon.err")));
-for (let i = 0; i < 40 && !(await tcpProbe("127.0.0.1", port, 300)); i++) await new Promise((r) => setTimeout(r, 250));
-const token = fs.readFileSync(path.join(dataDir, "token"), "utf8").trim();
-const base = `http://127.0.0.1:${port}`, auth = { authorization: `Bearer ${token}` };
+const daemon = await startDaemon({ dataDir, env: { MAESTRO_IDLE_MINUTES: "0.15" } });
+const base = daemon.base, auth = { authorization: `Bearer ${daemon.token}` };
 const get = async (p: string) => (await fetch(base + p, { headers: auth })).json();
 const postRaw = (p: string, b: unknown) => fetch(base + p, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(b) });
 const post = async (p: string, b: unknown) => { const r = await postRaw(p, b); const j = await r.json(); if (!r.ok) throw new Error(`${p}: ${r.status} ${JSON.stringify(j)}`); return j; };
@@ -94,10 +86,13 @@ const check = (name: string, cond: boolean) => { log(cond ? "PASS" : "FAIL", nam
 try {
   const refused = await postRaw("/api/sessions", { cwd: proj, agent: "codex", role: "maestro" });
   const rj = await refused.json();
-  check("T0 Codex maestro role refused (400)", refused.status === 400 && /M4/.test(rj.error));
+  check("T0 Codex maestro role refused (400)", refused.status === 400);
   log("T0", refused.status, rj.error);
+  const wr = await postRaw("/api/sessions", { cwd: proj, agent: "codex", role: "worker" });
+  check("T0 worker role refused by the API (400)", wr.status === 400);
 
-  const s = await post("/api/sessions", { cwd: proj, name: "e2e-codex", agent: "codex", role: "worker", model });
+  // internal path (what spawn_subsession uses): a top-level Codex worker row
+  const s = await get(`/api/sessions/${daemon.manager.createSession({ cwd: proj, name: "e2e-codex", agent: "codex", role: "worker", model }).id}`);
   log("session", s.id, "toolset", JSON.stringify(s.toolset));
 
   const t1 = await turn(s.id, "Remember this codeword: KESTREL-7. Reply with just OK. Do not run any commands.", () => null);
@@ -140,8 +135,7 @@ try {
   ok = false; console.error(e);
 } finally {
   ac.abort();
-  daemon.kill("SIGTERM");
-  await new Promise((r) => daemon.once("close", r));
+  await daemon.stop();
   log(ok ? "E2E PASS" : "E2E FAIL");
   process.exit(ok ? 0 : 1);
 }

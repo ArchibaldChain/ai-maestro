@@ -75,11 +75,6 @@
                 <select id="new-agent" aria-label="Agent"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
               <label class="chip sel" title="Model"><span class="chip-val" id="model-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
                 <select id="new-model" aria-label="Model"><option value="">Default</option></select></label>
-              <label class="chip sel" title="Role"><span class="chip-val" id="role-val">Chat</span><i data-icon="chevDown" class="chip-chev"></i>
-                <select id="new-role" aria-label="Role">
-                  <option value="chat">Chat - no built-in tools (dev mode optional)</option>
-                  <option value="worker">Worker - read/write + commands, approvals in UI</option>
-                </select></label>
               <label class="chip toggle" id="new-dev-row" title="Dev mode: Read/Edit/Write/Bash, each write/command needs approval"><input id="new-dev" type="checkbox"><span class="tg"></span><span>Dev mode</span></label>
               <button type="button" class="chip" id="chip-name" aria-haspopup="dialog"><span id="chip-name-val">Name</span></button>
             </div>
@@ -102,13 +97,13 @@
           <label id="new-model-other-row" class="fld" hidden>Custom model id (advanced)
             <input id="new-model-other" placeholder="exact model id" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
           <p id="new-model-note" class="note" hidden></p>
-          <p id="new-role-note" class="note" hidden>Codex runs as worker only: its tools cannot be hard-blocked while user MCP servers load outside the sandbox (S5b).</p>
           <p id="new-err" class="err"></p>
         </div>
       </div>
     </section>
 
     <section id="chat" class="view chat" hidden>
+      <nav id="tree-bar" class="tree-bar col" aria-label="Session tree" hidden></nav>
       <div id="log" class="log"><div id="log-inner" class="col conv"></div></div>
       <div class="composer-wrap">
         <form id="send-form" class="composer col">

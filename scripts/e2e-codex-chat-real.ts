@@ -84,11 +84,11 @@ const check = (name: string, cond: boolean) => { log(cond ? "PASS" : "FAIL", nam
 let homeDir: string | null = null;
 try {
   const m = await postRaw("/api/sessions", { cwd: proj, agent: "codex", role: "maestro" });
-  check("maestro role refused (400, M4)", m.status === 400 && /M4/.test((await m.json()).error));
+  check("maestro role refused (400)", m.status === 400);
 
   const s = await post("/api/sessions", { cwd: proj, name: "e2e-codex-chat", agent: "codex", role: "chat", model });
   log("session", s.id, "toolset", JSON.stringify(s.toolset));
-  check("toolset: no MCP servers, permission profile", s.toolset.mcp_servers.length === 0 && /chat/.test(s.toolset.sandbox));
+  check("toolset: only the maestro-ai MCP server, permission profile", s.toolset.mcp_servers.join() === "maestro-ai" && /chat/.test(s.toolset.sandbox));
 
   const t1 = await turn(s.id, "Reply with exactly the word PONG. Do not run any commands.");
   log("T1", JSON.stringify(t1.reply));
@@ -122,7 +122,8 @@ try {
   const raw = fs.readFileSync(path.join(dataDir, "sessions", s.id, "raw.jsonl"), "utf8").split("\n").filter(Boolean);
   const startups = raw.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((m) => m?.method === "mcpServer/startupStatus/updated").map((m) => `${m.params.name}:${m.params.status}`);
   log("mcpServer/startupStatus events", JSON.stringify(startups));
-  check("no MCP/app/plugin server started (startup statuses empty or maestro-ai only)", startups.every((x) => x.startsWith("maestro-ai:")));
+  check("no MCP/app/plugin server started except maestro-ai", startups.every((x) => x.startsWith("maestro-ai:")));
+  check("maestro-ai MCP server reached ready (M3)", startups.includes("maestro-ai:ready"));
   check("model reports no apps/plugins/user MCP servers", !/codex_apps|notion|openai-api|plugin/i.test(t3.reply));
   const v = await get(`/api/sessions/${s.id}`);
   check("session healthy", v.status === "idle");

@@ -107,6 +107,40 @@ body.sb-collapsed .sidebar { display: none; }
 .sb-more:hover { color: var(--fg); }
 @media (hover: hover) { .sb-row:hover .sb-more { display: inline-flex; } }
 .sb-empty { color: var(--faint); font-size: 13px; padding: 8px; }
+/* session tree: children indented under their parent, twisty to collapse, rollup chip on collapsed parents */
+.sb-row.child { margin-left: calc(var(--depth, 0) * 14px); }
+.sb-row.child::before { content: ""; position: absolute; left: -7px; top: 0; bottom: 0; border-left: 1px solid var(--line2); }
+.sb-twist { flex: none; width: 22px; height: 30px; display: inline-flex; align-items: center; justify-content: center; margin-right: -6px; border-radius: 6px; color: var(--faint); }
+.sb-twist:hover { color: var(--fg); background: var(--hover); }
+.sb-twist svg { width: 14px; height: 14px; transition: transform .15s; }
+.sb-twist.open svg { transform: rotate(90deg); }
+.sb-twist-pad { flex: none; width: 4px; }
+.sb-roll { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 999px; background: var(--chip); color: var(--muted); }
+.sb-roll.wait { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+
+/* chat: link to the parent session, strip of child cards */
+.tree-bar { flex: none; display: flex; flex-direction: column; gap: 8px; padding-top: 10px; padding-bottom: 6px; }
+.tb-parent { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; max-width: 100%; min-height: 32px; padding: 4px 10px 4px 8px; border-radius: 999px;
+  border: 1px solid var(--line2); color: var(--fg2); font-size: 13px; text-decoration: none; }
+.tb-parent:hover { background: var(--hover); }
+.tb-parent svg { width: 14px; height: 14px; flex: none; }
+.tb-pname { font-weight: 500; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tb-branch { display: inline-flex; align-items: center; gap: 4px; color: var(--faint); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.kids { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: thin; padding-bottom: 2px; }
+.kid { flex: 0 0 auto; width: 200px; display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line2);
+  background: var(--elev); color: var(--fg2); text-decoration: none; min-height: 44px; }
+.kid:hover { border-color: var(--line3); }
+.kid.awaiting { border-color: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.kid-top { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.kid-name { flex: 1; min-width: 0; font-weight: 500; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kid-agent, .kid-n { flex: none; font-size: 10.5px; color: var(--faint); }
+.kid-line { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kid-line.wait { color: var(--warn); font-weight: 500; }
+.kid-line.bad { color: var(--bad); }
+/* messages sent by a session (task, follow-up, sub-session notice) rather than typed by the user */
+.msg-user.from-session { flex-direction: column; align-items: flex-end; gap: 4px; }
+.msg-origin { font-size: 11px; color: var(--faint); padding-right: 6px; }
+.msg-user.from-session .bubble { background: transparent; border: 1px dashed var(--line3); color: var(--fg2); }
 .results .res { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px; border-radius: 8px; text-align: left; }
 .results .res:hover { background: var(--hover); }
 .res-meta { font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -417,6 +451,10 @@ body.modal { overflow: hidden; }
   .topbar .spacer { flex: 0 0 4px; }
   .badge { top: 6px; right: 6px; }
   .sb-item, .sb-open { min-height: 44px; }
+  .sb-twist { width: 44px; height: 44px; margin-right: -12px; }
+  .sb-row.child { margin-left: calc(var(--depth, 0) * 12px); }
+  .tb-parent { min-height: 44px; }
+  .kid { width: 168px; }
   .sb-gh { padding-top: 14px; }
   input:not([type=checkbox]), textarea, select, .composer textarea { font-size: 16px; }
   .menu button { min-height: 44px; }
