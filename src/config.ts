@@ -13,6 +13,23 @@ export const MCP_SERVER_NAME = APP_NAME;
 
 export const COOKIE_NAME = `${APP_NAME}_token`;
 
+export interface ModelOption { id: string; label: string; description?: string; isDefault?: boolean }
+
+/** Claude model choices for the new-session form: the single place to edit. Aliases are accepted by `claude --model`. */
+export const CLAUDE_MODEL_ALIASES: ModelOption[] = [
+  { id: "opus", label: "Opus", description: "Latest Opus" },
+  { id: "sonnet", label: "Sonnet", description: "Latest Sonnet" },
+  { id: "haiku", label: "Haiku", description: "Latest Haiku (fast, cheap)" },
+];
+
+/** Default (no --model) first, then the aliases; MAESTRO_CLAUDE_MODELS (comma-separated ids) replaces the aliases. */
+export function claudeModelList(env: NodeJS.ProcessEnv = process.env): { source: "static" | "env"; models: ModelOption[] } {
+  const ids = (env.MAESTRO_CLAUDE_MODELS ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  const def: ModelOption = { id: "", label: "Default", description: "CLI default (no --model)", isDefault: true };
+  if (!ids.length) return { source: "static", models: [def, ...CLAUDE_MODEL_ALIASES] };
+  return { source: "env", models: [def, ...[...new Set(ids)].map((id) => ({ id, label: id }))] };
+}
+
 export interface Config {
   dataDir: string;
   dbPath: string;

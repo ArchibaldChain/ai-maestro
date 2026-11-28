@@ -237,7 +237,7 @@ test("HTTP: agent + role on create, codex chat allowed, maestro refused with 400
     const chat = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "chat" }) });
     assert.equal(chat.status, 201);
     assert.deepEqual((await chat.json()).toolset.mcp_servers, []);
-    const ok = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "worker", model: "x" }) });
+    const ok = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "worker", model: "gpt-fake" }) });
     assert.equal(ok.status, 201);
     const s = await ok.json();
     assert.equal(s.agent, "codex"); assert.equal(s.toolset.sandbox, "workspace-write"); assert.equal(s.node_id, "local");

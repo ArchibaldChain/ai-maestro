@@ -425,6 +425,24 @@ export class CodexAdapter implements AgentAdapter {
     }
   }
 
+  /** model/list (hidden=false only), all pages. The list is account-level, so the shared server serves chat sessions too. */
+  async listModels() {
+    await this.server.ensure();
+    const out: { id: string; label: string; description?: string; isDefault?: boolean }[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 20; i++) {
+      const r: any = await this.server.request("model/list", { includeHidden: false, limit: 100, ...(cursor ? { cursor } : {}) }, 20_000);
+      for (const m of r?.data ?? []) {
+        if (m.hidden) continue;
+        const id = String(m.model ?? m.id);
+        out.push({ id, label: m.displayName || id, ...(m.description ? { description: m.description } : {}), ...(m.isDefault ? { isDefault: true } : {}) });
+      }
+      cursor = r?.nextCursor ?? null;
+      if (!cursor) break;
+    }
+    return out;
+  }
+
   noteActive(s: CodexSession) { this.lastActive = s; }
   forget(s: CodexSession) { this.sessions.delete(s); if (this.lastActive === s) this.lastActive = null; }
 

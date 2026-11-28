@@ -87,16 +87,40 @@ function syncNewForm() {
   if (codex) $("new-role").value = "worker";
   $("new-role-note").hidden = !codex;
   $("new-dev-row").hidden = $("new-role").value !== "chat";
-  $("new-model").placeholder = codex ? "(CLI default) e.g. gpt-5.4-mini" : "(CLI default) e.g. haiku, sonnet";
+  loadModels($("new-agent").value);
 }
+// Model dropdown: repopulated per agent from /api/models; last choice per agent remembered; "Other..." = custom id.
+const OTHER = "__other__";
+let modelsReq = 0;
+function modelValue() { const v = $("new-model").value; return v === OTHER ? $("new-model-other").value.trim() : v; }
+function syncOther() { $("new-model-other-row").hidden = $("new-model").value !== OTHER; }
+async function loadModels(agent) {
+  const sel = $("new-model"), note = $("new-model-note"), mine = ++modelsReq;
+  let saved = ""; try { saved = localStorage.getItem("model:" + agent) || ""; } catch {}
+  let list = { models: [] };
+  try { list = await api("GET", "/api/models?agent=" + agent); } catch (e) { list = { models: [], error: e.message }; }
+  if (mine !== modelsReq) return; // agent changed meanwhile
+  sel.textContent = "";
+  const def = list.models.find((m) => m.isDefault);
+  const hasEmpty = list.models.some((m) => m.id === "");
+  if (!hasEmpty) sel.append(new Option("Default" + (def ? " (" + def.label + ")" : ""), ""));
+  for (const m of list.models) sel.append(new Option(m.label + (m.isDefault ? " (default)" : "") + (m.id && m.id !== m.label ? " - " + m.id : ""), m.id));
+  sel.append(new Option("Other\u2026 (custom id)", OTHER));
+  note.hidden = !list.error; note.textContent = list.error ? list.error + " Use Default or Other\u2026." : "";
+  const known = [...sel.options].some((o) => o.value === saved);
+  sel.value = known ? saved : "";
+  if (saved && !known && saved !== OTHER) { sel.value = OTHER; $("new-model-other").value = saved; }
+  syncOther();
+}
+$("new-model").onchange = syncOther;
 $("new-agent").onchange = syncNewForm; $("new-role").onchange = syncNewForm;
 $("new-form").onsubmit = async (ev) => {
   ev.preventDefault();
   try {
     const role = $("new-role").value;
     const s = await api("POST", "/api/sessions", { cwd: $("new-cwd").value.trim(), name: $("new-name").value.trim() || undefined,
-      model: $("new-model").value.trim() || undefined, agent: $("new-agent").value, role, devMode: role === "chat" && $("new-dev").checked });
-    try { localStorage.setItem("lastCwd", $("new-cwd").value.trim()); } catch {}
+      model: modelValue() || undefined, agent: $("new-agent").value, role, devMode: role === "chat" && $("new-dev").checked });
+    try { localStorage.setItem("lastCwd", $("new-cwd").value.trim()); localStorage.setItem("model:" + $("new-agent").value, modelValue()); } catch {}
     state.sessions.set(s.id, s); $("new-err").textContent = ""; openSession(s.id);
   } catch (e) { $("new-err").textContent = e.message; }
 };
@@ -255,7 +279,15 @@ function renderEvent(e, live) {
       else if (p.appserver) log.append(el("div", "note", `codex app-server ${p.appserver}${p.thread ? " - thread " + p.thread : ""}`));
       else if (p.dev_mode != null) log.append(el("div", "note", `dev mode ${p.dev_mode ? "on" : "off"} - ${p.note}`));
       break;
-    case "error": log.append(el("div", "note error", p.stderr || p.parse_error || (p.codex_error && (p.codex_error.message || JSON.stringify(p.codex_error))) || JSON.stringify(p))); break;
+    case "error": {
+      const f = !p.stderr && !p.parse_error && window.MaestroErr && window.MaestroErr.format(p);
+      if (f) {
+        const d = el("div", "note error", f.line);
+        const det = el("details", "err-details"); det.append(el("summary", null, "details"), el("pre", null, f.details));
+        d.append(det); log.append(d); break;
+      }
+      log.append(el("div", "note error", p.stderr || p.parse_error || (p.codex_error && (p.codex_error.message || JSON.stringify(p.codex_error))) || JSON.stringify(p))); break;
+    }
     default: break; // rate_limit etc. shown in the top bar only
   }
 }

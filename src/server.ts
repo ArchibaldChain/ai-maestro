@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { COOKIE_NAME } from "./config.ts";
 import { tokenEquals } from "./net.ts";
 import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
+import { ModelCatalog } from "./models.ts";
 import type { Store } from "./db.ts";
 import type { LiveMessage, SessionManager } from "./session-manager.ts";
 
@@ -12,6 +13,7 @@ const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..",
 const STATIC: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
+  "/errfmt.js": ["errfmt.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
 };
 
@@ -49,8 +51,9 @@ async function readJson(req: http.IncomingMessage): Promise<any> {
   catch { throw new HttpError(400, "invalid JSON"); }
 }
 
-export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[] }) {
+export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[]; models?: ModelCatalog }) {
   const { store, manager, token } = deps;
+  const models = deps.models ?? new ModelCatalog({ adapters: manager.adapters });
   const fsRoots = deps.fsRoots ?? resolveRoots(process.env.MAESTRO_FS_ROOTS);
 
   const authed = (req: http.IncomingMessage) => {
@@ -138,11 +141,20 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         }
       }
 
+      if (req.method === "GET" && p === "/api/models") {
+        const agent = url.searchParams.get("agent") ?? "";
+        if (agent !== "claude" && agent !== "codex") throw new HttpError(400, "agent must be claude or codex");
+        return send(res, 200, await models.get(agent));
+      }
+
       if (req.method === "POST" && p === "/api/sessions") {
         const b = await readJson(req);
         if (typeof b.cwd !== "string" || !b.cwd) throw new HttpError(400, "cwd required");
+        const model = typeof b.model === "string" ? b.model.trim() : undefined;
+        const bad = await models.validate(b.agent ?? "claude", model);
+        if (bad) throw new HttpError(400, bad);
         let s;
-        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: b.model, devMode: !!b.devMode, agent: b.agent, role: b.role }); }
+        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: b.role }); }
         catch (e: any) { throw new HttpError(400, e.message); }
         return send(res, 201, sessionView(s.id));
       }

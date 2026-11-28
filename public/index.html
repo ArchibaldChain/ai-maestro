@@ -51,7 +51,13 @@
         <label>Project directory<input id="new-cwd" required placeholder="/home/you/projects/foo" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
         <button type="button" id="browse" class="browse">Browse&hellip;</button>
         <label>Name<input id="new-name" placeholder="(directory name)" autocapitalize="off"></label>
-        <label>Model<input id="new-model" placeholder="(CLI default) e.g. haiku, sonnet" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <label>Model
+          <select id="new-model"><option value="">Default</option></select>
+        </label>
+        <p id="new-model-note" class="note" hidden></p>
+        <label id="new-model-other-row" class="note" hidden>Custom model id (advanced)
+          <input id="new-model-other" placeholder="exact model id" autocapitalize="off" autocorrect="off" spellcheck="false">
+        </label>
         <label class="row" id="new-dev-row"><input id="new-dev" type="checkbox"> Dev mode (Read/Edit/Write/Bash, each write/command needs approval)</label>
         <button type="submit">Create</button>
         <p id="new-err" class="err"></p>
@@ -88,6 +94,7 @@
   <ul id="fsb-list" class="fsb-list"></ul>
   <div class="fsb-foot"><button type="button" id="fsb-pick" class="primary">Select this folder</button></div>
 </div>
+<script src="/errfmt.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

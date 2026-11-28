@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-27（十一）：新建 session 表单的 model 由自由文本改为下拉（§9）：`GET /api/models?agent=claude|codex`；Codex 列表来自 app-server `model/list`（仅 hidden=false，内存缓存约 10 分钟，失败时返回空列表 + `error`，不缓存太久），Claude 为静态默认 + opus/sonnet/haiku（`src/config.ts`，`MAESTRO_CLAUDE_MODELS` 可覆盖）；创建 Codex session 时按列表校验（列表取不到则跳过），不在列表则 400 并列出有效 id。失败 turn 的 JSON 错误体在 UI 显示为一行可读消息（HTTP 状态、code，model_not_found 带提示）+ 可折叠原始 JSON（`public/errfmt.js`）。
 > 变更记录：2026-11-27（十）：M2 收尾：S5c 配方落地，Codex 现在可以做 chat 角色（Maestro 角色仍等 M4）。chat session 跑在**独立的** `codex app-server` 进程上，其 `CODEX_HOME` 是每进程临时目录（0700，位于 `<数据目录>/tmp/codex-home-<pid>-*`），只含当次复制的真实 `auth.json`（0600）和 `[features] apps=false plugins=false` 的 `config.toml`；thread 配 deny profile + `features`，不传 sandbox，不注入任何 MCP（maestro-ai 的 MCP 到 M3 才有）；启动断言：出现 maestro-ai 以外的 `mcpServer/startupStatus/updated` 即终止 thread 并置 session 为 error。worker 仍走共享的正常 home app-server。`supportsHardToolBlock=true`（仅隔离 home 模式成立）。真实 e2e 发现：不能把 thread 的 cwd 本身设为 deny（Codex 创建 session 时读 AGENTS.md 失败），所以 thread 跑在空的每 session 目录里，deny 项目目录。§6.2、§11、§12 同步更新。
 > 变更记录：2026-11-27（九）：M2 实现（§11 M2 状态）：`PRAGMA user_version` 迁移（v1 = M1 基线，v2 = `node_id` + session 表重建，启动时自动备份到 `<数据目录>/backups/`）；`AgentAdapter` 接口 + registry（`src/agents/`），`ClaudeAdapter`、`CodexAdapter`（共享 `codex app-server`）；dormant / waking / queued 生命周期；FTS 搜索 API。偏差：Codex 暂只能做 worker（`supportsHardToolBlock=false`，待 S5c）；新增 `waking` 状态；排队时把最久未用的空闲 session 转 dormant 腾位；Codex worker 用 `approvalPolicy:"untrusted"`（allowlist 留到 M3）。§4、§6.2、§11、§12、§13.3 同步更新。
 > 变更记录：2026-11-27（八）：Web UI 新增目录浏览器（§8.2、§9）：新建 session 表单的 "Browse…" 经 `GET /api/fs/dirs` 选择项目目录，仅返回目录名，受允许根目录限制。
@@ -457,6 +458,8 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 | Usage | Claude five_hour/seven_day %，Codex used_percent，每 session token，按 trigger 分类 |
 
 新建 session 表单的项目目录可点 "Browse…" 打开全屏目录选择面板（面包屑可点回上级、git 仓库有标记、"Show hidden" 开关、"Select this folder"；上次路径记在 localStorage）。
+
+Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标记，末尾 "Other…" 展开自定义 id 输入框（进阶用法）；每个 agent 的上次选择记在 localStorage。失败 turn 若带 JSON 错误体（如 Codex 400 `model_not_found`），显示为 "消息 (HTTP 400, code)" 一行，附 "details" 折叠原始 JSON；model_not_found 追加 "pick a model from the list"。
 
 移动端优先：单栏；底部输入框；顶部显示额度图标（类似 Claude Code 的 UI；黄色 ≥80%、红色 ≥95%；点击展开 five_hour / seven_day 百分比）和 awaiting 数字角标。通知仅在 Web UI 内：awaiting_input 的 session 在列表中置顶/标红，浏览器 tab 标题显示待处理数。不做主题系统、不做复杂编辑器。diff 只显示文本。
 

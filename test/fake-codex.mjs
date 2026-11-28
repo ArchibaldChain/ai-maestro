@@ -62,6 +62,18 @@ rl.on("line", async (line) => {
       return reply({ thread: { id: p.threadId, status: { type: "idle" } }, model: p.model || "gpt-fake", modelProvider: "openai", cwd: p.cwd,
         sandbox: p.sandbox ?? null, approvalPolicy: p.approvalPolicy, approvalsReviewer: "user" });
     }
+    case "model/list": {
+      // env FAKE_CODEX_MODEL_LIST_FAIL=1 -> JSON-RPC error; FAKE_CODEX_MODEL_PAGE=n -> n models per page (cursor = offset)
+      if (process.env.FAKE_CODEX_MODEL_LIST_FAIL) return out({ id: m.id, error: { code: -32603, message: "model/list unavailable" } });
+      const all = [
+        { id: "gpt-fake", model: "gpt-fake", displayName: "GPT-Fake", description: "fake default", hidden: false, isDefault: true },
+        { id: "gpt-fake-mini", model: "gpt-fake-mini", displayName: "GPT-Fake-Mini", description: "", hidden: false, isDefault: false },
+        { id: "gpt-hidden", model: "gpt-hidden", displayName: "Hidden", description: "", hidden: true, isDefault: false },
+      ].filter((x) => p.includeHidden || !x.hidden);
+      const page = Number(process.env.FAKE_CODEX_MODEL_PAGE || 100), off = Number(p.cursor || 0);
+      const data = all.slice(off, off + page);
+      return reply({ data, nextCursor: off + page < all.length ? String(off + page) : null });
+    }
     case "thread/unsubscribe": loaded.delete(p.threadId); return reply({});
     case "turn/interrupt": interrupted.add(p.turnId); return reply({});
     case "turn/start": {

@@ -108,6 +108,8 @@ export interface AgentAdapter {
   resume(spec: SessionSpec & { nativeId: string }, sink: Sink): Promise<AgentSession>;
   /** Re-normalize a persisted rate_limit payload (restoring the top-bar quota after restart). */
   normalizeQuota(raw: unknown): Quota | null;
+  /** Account-level model catalog (visible models only). Optional: agents without a live list omit it. */
+  listModels?(): Promise<{ id: string; label: string; description?: string; isDefault?: boolean }[]>;
   shutdown(): Promise<void>;
 }
 
