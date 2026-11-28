@@ -44,9 +44,9 @@ test("migrations: M1 DB (v0/v1) -> latest keeps data, adds node_id, fixes role C
     const st = new Store(file, { log: (s) => logs.push(s) });
     const db = st.db;
     assert.equal(userVersion(db), LATEST_VERSION);
-    assert.equal(LATEST_VERSION, 2);
+    assert.equal(LATEST_VERSION, 3);
     assert.equal(st.migration.from, 0);
-    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2"]);
+    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2", "v3"]);
 
     // backup taken before migrating, and it is the untouched pre-migration DB
     assert.ok(st.migration.backup && fs.existsSync(st.migration.backup));
@@ -65,6 +65,8 @@ test("migrations: M1 DB (v0/v1) -> latest keeps data, adds node_id, fixes role C
     assert.equal(s2.role, legacyDispatch ? "maestro" : "worker");
     assert.equal(s2.created_by, legacyDispatch ? "maestro" : "session:s1");
     assert.equal((db.prepare("SELECT node_id FROM project WHERE id='p1'").get() as any).node_id, "local");
+    // v3: report / branch columns exist and default to NULL on old rows (existing worker rows keep working)
+    assert.equal(s2.report, null); assert.equal(s2.branch, null);
     assert.equal((db.prepare("SELECT COUNT(*) c FROM event").get() as any).c, 3);
 
     // constraints
@@ -107,7 +109,7 @@ test("migrations: fresh DB reaches the same final schema as a migrated M1 DB, wi
   assert.equal(userVersion(b.db), LATEST_VERSION);
   assert.deepEqual(schemaOf(b.db), schemaOf(a.db));
   const names = schemaOf(b.db).map((r) => `${r.type}:${r.name}`);
-  for (const n of ["table:session", "table:project", "table:event", "index:session_parent", "index:event_session",
+  for (const n of ["table:session", "table:project", "table:event", "index:session_parent", "index:session_project_name", "index:event_session",
     "trigger:event_ai", "trigger:event_no_update", "trigger:event_no_delete"]) assert.ok(names.includes(n), n);
   assert.ok(!names.includes("table:session_new"));
   a.close(); b.close();

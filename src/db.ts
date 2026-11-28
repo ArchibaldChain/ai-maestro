@@ -39,7 +39,11 @@ export interface SessionRow {
   created_at: string;
   updated_at: string;
   node_id: string; // design §13.1: always 'local' for now
+  report: string | null; // JSON: latest report_result of a worker sub-session (schema v3)
+  branch: string | null; // git branch of the sub-session worktree (schema v3)
 }
+
+export interface ProjectRow { id: string; name: string; path: string; trusted: number; created_at: string; node_id: string }
 
 export interface EventRow {
   seq: number;
@@ -83,23 +87,72 @@ export class Store {
   }
 
   createSession(s: { cwd: string; name: string; model?: string | null; devMode: boolean; parentSessionId?: string | null;
-    agent?: AgentKind; role?: Role }): SessionRow {
+    agent?: AgentKind; role?: Role; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null;
+    createdBy?: string }): SessionRow {
     const id = crypto.randomUUID();
-    const projectId = this.ensureProject(s.cwd);
+    const projectId = s.projectId ?? this.ensureProject(s.cwd);
     const t = now();
     const role = s.role ?? "chat";
     const devMode = role === "chat" && s.devMode;
     const profile: PermissionProfile = role === "worker" ? "worker" : devMode ? "dev" : "chat";
     this.db.prepare(`INSERT INTO session (id, project_id, name, agent, model, native_id, parent_session_id, role,
-      permission_profile, dev_mode, cwd, status, created_by, created_at, updated_at, node_id)
-      VALUES (?,?,?,?,?,NULL,?,?,?,?,?,'idle','user',?,?,'local')`)
+      permission_profile, dev_mode, cwd, worktree, branch, status, wake_when_done, created_by, created_at, updated_at, node_id)
+      VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,'idle',?,?,?,?,'local')`)
       .run(id, projectId, s.name, s.agent ?? "claude", s.model ?? null, s.parentSessionId ?? null, role,
-        profile, devMode ? 1 : 0, path.resolve(s.cwd), t, t);
+        profile, devMode ? 1 : 0, path.resolve(s.cwd), s.worktree ?? null, s.branch ?? null, s.wakeWhenDone ? 1 : 0,
+        s.createdBy ?? "user", t, t);
     return this.getSession(id)!;
   }
 
   getSession(id: string): SessionRow | undefined {
     return this.db.prepare("SELECT * FROM session WHERE id = ?").get(id) as SessionRow | undefined;
+  }
+
+  getProject(id: string): ProjectRow | undefined {
+    return this.db.prepare("SELECT * FROM project WHERE id = ?").get(id) as ProjectRow | undefined;
+  }
+
+  /** Non-archived session of a project with this name (sub-session names must be unique per project). */
+  sessionByName(projectId: string, name: string): SessionRow | undefined {
+    return this.db.prepare("SELECT * FROM session WHERE project_id = ? AND name = ? AND status != 'archived' LIMIT 1")
+      .get(projectId, name) as SessionRow | undefined;
+  }
+
+  children(id: string): SessionRow[] {
+    return this.db.prepare("SELECT * FROM session WHERE parent_session_id = ? AND status != 'archived' ORDER BY created_at")
+      .all(id) as unknown as SessionRow[];
+  }
+
+  /** All descendants (any depth, archived excluded), breadth-first by creation. Cycle-safe via UNION. */
+  descendants(id: string): SessionRow[] {
+    return this.db.prepare(`WITH RECURSIVE d(id, depth) AS (
+        SELECT id, 1 FROM session WHERE parent_session_id = ?
+        UNION SELECT s.id, d.depth + 1 FROM session s JOIN d ON s.parent_session_id = d.id WHERE d.depth < 64)
+      SELECT s.* FROM session s JOIN d ON d.id = s.id WHERE s.status != 'archived' ORDER BY d.depth, s.created_at`)
+      .all(id) as unknown as SessionRow[];
+  }
+
+  /** True when `id` is a strict descendant of `ancestorId` (walks parent links up; bounded). */
+  isDescendant(id: string, ancestorId: string): boolean {
+    let cur = this.getSession(id)?.parent_session_id ?? null;
+    for (let i = 0; cur && i < 64; i++) {
+      if (cur === ancestorId) return true;
+      cur = this.getSession(cur)?.parent_session_id ?? null;
+    }
+    return false;
+  }
+
+  /** Number of ancestors (top-level session = 0). */
+  depth(id: string): number {
+    let n = 0, cur = this.getSession(id)?.parent_session_id ?? null;
+    while (cur && n < 64) { n++; cur = this.getSession(cur)?.parent_session_id ?? null; }
+    return n;
+  }
+
+  /** Latest event of one session matching a kind (e.g. last assistant_msg). */
+  lastEventOf(sessionId: string, kinds: EventKind[]): EventRow | undefined {
+    return this.db.prepare(`SELECT * FROM event WHERE session_id = ? AND kind IN (${kinds.map(() => "?").join(",")}) ORDER BY seq DESC LIMIT 1`)
+      .get(sessionId, ...kinds) as EventRow | undefined;
   }
 
   listSessions(): (SessionRow & { project_name: string })[] {
@@ -149,16 +202,18 @@ export class Store {
   }
 
   /** FTS5 search over extracted event text (design §5.2 shape: short snippets, never whole transcripts). */
-  search(query: string, o: { sessionId?: string; limit?: number } = {}) {
+  search(query: string, o: { sessionId?: string; sessionIds?: string[]; limit?: number } = {}) {
     const limit = Math.min(Math.max(o.limit ?? 10, 1), 20);
     // quote every term so user input cannot inject FTS syntax
     const q = query.split(/\s+/).filter(Boolean).map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
     if (!q) return [];
+    const ids = o.sessionIds ?? (o.sessionId ? [o.sessionId] : null);
+    if (ids && !ids.length) return [];
     const rows = this.db.prepare(`SELECT e.seq, e.session_id, e.ts, e.kind, s.name AS session_name, s.agent,
         snippet(event_fts, 0, '[', ']', '...', 24) AS snippet
       FROM event_fts JOIN event e ON e.seq = event_fts.rowid JOIN session s ON s.id = e.session_id
-      WHERE event_fts MATCH ? ${o.sessionId ? "AND e.session_id = ?" : ""}
-      ORDER BY e.seq DESC LIMIT ?`).all(...(o.sessionId ? [q, o.sessionId, limit] : [q, limit])) as any[];
+      WHERE event_fts MATCH ? ${ids ? `AND e.session_id IN (${ids.map(() => "?").join(",")})` : ""}
+      ORDER BY e.seq DESC LIMIT ?`).all(q, ...(ids ?? []), limit) as any[];
     return rows.map((r) => ({ ...r, snippet: String(r.snippet ?? "").slice(0, 500) }));
   }
 }

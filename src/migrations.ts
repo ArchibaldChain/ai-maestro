@@ -149,6 +149,18 @@ CREATE INDEX session_parent ON session(parent_session_id);
 ${EVENT_OBJECTS_V2}`);
     },
   },
+  {
+    // M3: parent_session_id, wake_when_done, worktree, created_by already exist (v1). Missing for the session tree:
+    // the worker's latest report_result (JSON), the worktree branch, and an index for per-project name checks.
+    // Plain ADD COLUMN: the event table and its append-only / FTS triggers are not touched.
+    version: 3,
+    name: "session.report + session.branch for sub-sessions (M3)",
+    up: (db) => {
+      db.exec(`ALTER TABLE session ADD COLUMN report TEXT;
+ALTER TABLE session ADD COLUMN branch TEXT;
+CREATE INDEX IF NOT EXISTS session_project_name ON session(project_id, name);`);
+    },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;
