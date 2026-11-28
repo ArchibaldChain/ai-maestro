@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-28（十二）：M3 第 1 步落地（§11 M3 状态）。产品决定：**用户手动建的 session 只能是 chat**；worker 只由 session 经 `spawn_subsession` 创建（`POST /api/sessions` 对 role≠chat 返回 400；UI 去掉 Role 选择；Codex 默认 chat，无 dev mode）。daemon 自带 MCP server `maestro-ai`：streamable HTTP `POST /mcp`（与 Web UI 同一监听地址），**每 session 一个 bearer token**（内存中，进程/thread 启动时签发、退出时作废；与 UI token 互不通用）；Claude 经 `--mcp-config` 文件里的 `${MAESTRO_MCP_TOKEN}` 占位 + 子进程 env 传入，Codex 经 thread 级 `mcp_servers.<name>.http_headers`。工具按角色分配：chat = spawn_subsession / list_children / read_session / send_to_session / stop_session / search_history；worker = report_result（worker 不能再派生，§5.5 未授权）。目标 session 一律按 parent 链校验为调用者的后代。worktree：`<project>/.maestro-ai/worktrees/<name>`，分支 `maestro/<name>`，`.maestro-ai/` 写入 `.git/info/exclude`。schema v3：`session.report`、`session.branch`。上限 `MAESTRO_MAX_DEPTH`（默认 2）、`MAESTRO_MAX_CHILDREN`（默认 8 个活子 session）。停止策略：停父默认只停父（子继续跑），UI 另有 "Stop with N sub-sessions"（`POST /stop {cascade:true}`）；`stop_session` 总是连同目标的后代一起停。分级审批（§6.6）推迟到 M3 第 2 步。§2、§3.2、§4、§5.1、§5.4、§5.5、§6.2、§6.6、§9、§11 同步更新；实跑记录见 m0-results.md I。
 > 变更记录：2026-11-27（十一）：新建 session 表单的 model 由自由文本改为下拉（§9）：`GET /api/models?agent=claude|codex`；Codex 列表来自 app-server `model/list`（仅 hidden=false，内存缓存约 10 分钟，失败时返回空列表 + `error`，不缓存太久），Claude 为静态默认 + opus/sonnet/haiku（`src/config.ts`，`MAESTRO_CLAUDE_MODELS` 可覆盖）；创建 Codex session 时按列表校验（列表取不到则跳过），不在列表则 400 并列出有效 id。失败 turn 的 JSON 错误体在 UI 显示为一行可读消息（HTTP 状态、code，model_not_found 带提示）+ 可折叠原始 JSON（`public/errfmt.js`）。
 > 变更记录：2026-11-27（十）：M2 收尾：S5c 配方落地，Codex 现在可以做 chat 角色（Maestro 角色仍等 M4）。chat session 跑在**独立的** `codex app-server` 进程上，其 `CODEX_HOME` 是每进程临时目录（0700，位于 `<数据目录>/tmp/codex-home-<pid>-*`），只含当次复制的真实 `auth.json`（0600）和 `[features] apps=false plugins=false` 的 `config.toml`；thread 配 deny profile + `features`，不传 sandbox，不注入任何 MCP（maestro-ai 的 MCP 到 M3 才有）；启动断言：出现 maestro-ai 以外的 `mcpServer/startupStatus/updated` 即终止 thread 并置 session 为 error。worker 仍走共享的正常 home app-server。`supportsHardToolBlock=true`（仅隔离 home 模式成立）。真实 e2e 发现：不能把 thread 的 cwd 本身设为 deny（Codex 创建 session 时读 AGENTS.md 失败），所以 thread 跑在空的每 session 目录里，deny 项目目录。§6.2、§11、§12 同步更新。
 > 变更记录：2026-11-27（九）：M2 实现（§11 M2 状态）：`PRAGMA user_version` 迁移（v1 = M1 基线，v2 = `node_id` + session 表重建，启动时自动备份到 `<数据目录>/backups/`）；`AgentAdapter` 接口 + registry（`src/agents/`），`ClaudeAdapter`、`CodexAdapter`（共享 `codex app-server`）；dormant / waking / queued 生命周期；FTS 搜索 API。偏差：Codex 暂只能做 worker（`supportsHardToolBlock=false`，待 S5c）；新增 `waking` 状态；排队时把最久未用的空闲 session 转 dormant 腾位；Codex worker 用 `approvalPolicy:"untrusted"`（allowlist 留到 M3）。§4、§6.2、§11、§12、§13.3 同步更新。
@@ -60,7 +61,7 @@
 │        │                 --mcp-config ...                                   │
 │        ├── CodexRunner:  codex app-server (stdio JSON-RPC, 一个进程多 thread) │
 │        │                                                                    │
-│  MCP server "maestro-ai"（本地，stdio 或 HTTP，带 session token）：                 │
+│  MCP server "maestro-ai"（M3：streamable HTTP POST /mcp，每 session token）：      │
 │     spawn_subsession / search_history / memory_* / task_record_* /         │
 │     list_children / read_session / send_to_session / stop_session          │
 │     (仅 Maestro 角色) list_sessions / start_session           │
@@ -73,7 +74,7 @@
 
 要点：
 - Maestro 角色 不是特殊组件，就是一个 cross-project session，挂了额外的 MCP 工具。
-- MCP server 由 daemon 提供。每个 session 启动时拿到一个绑定自身 session_id 的 token，MCP 调用据此识别调用者（父子关系由此记录）。
+- MCP server 由 daemon 提供。每个 session 启动时拿到一个绑定自身 session_id 的 token，MCP 调用据此识别调用者（父子关系由此记录）。M3 实现：daemon 同一 HTTP 监听上的 `POST /mcp`（无 SSE 流、无 Mcp-Session-Id；GET/DELETE 回 405；带 `Origin` 头的请求 403）；token 32 字节随机、只在内存，进程/thread 启动时签发、退出（dormant/error）时作废，`/api/*` 不接受它，`/mcp` 不接受 UI token。CLI 总是经 `http://127.0.0.1:<port>/mcp` 连回。
 - Codex 交互式 session 走 `app-server`，因为 `codex exec` 不能请求 approval，也看不到 `spawn_agent`（已验证）。`codex exec` 只用于一次性、无需审批的任务（可选）。
 
 ---
@@ -142,7 +143,7 @@
   projects/<name>/memory/*.md
   projects/<name>/tasks/<session_id>.md   # task record 人可读副本
   sessions/<session_id>/raw.jsonl          # CLI 原始输出流，备份用
-  run/mcp-<session_id>.json                # 每个 Claude session 的 --mcp-config
+  run/mcp-<session_id>.json                # 每个 Claude session 的 --mcp-config（只含 ${MAESTRO_MCP_TOKEN} 占位，不含 token）
 ```
 
 worktree 不在数据目录内，位于 project 内 `<project>/.maestro-ai/worktrees/<session-name>`，并把 `.maestro-ai/worktrees/` 写入 `.git/info/exclude` 忽略（不写 `.gitignore`，不被跟踪）。
@@ -178,6 +179,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 - 唤醒的 token 成本只取决于服务端 prompt cache 是否已过期（属推断，待实测），与本地是否进入 dormant 无关；dormant 只释放本机资源。UI 唤醒前显示上下文 token 数，上下文很长时提示“建议新 session + handoff”。
 - 一个 session 同时只允许一个 turn。新消息在 running 时排队（Codex 可选 `turn/steer`）。
 - 并发满（运行中进程数默认上限 6，可配置）时，create / wake 的 session 进入 `queued` 排队，不拒绝。
+- M3 子 session：计入 `MAESTRO_MAX_RUNNING`，同样排队。父 dormant / 被停止**不影响**正在运行的子 session。停止父：默认只停父；UI 菜单 "Stop with N sub-sessions"（`POST /api/sessions/<id>/stop {"cascade":true}`）连同所有后代一起停（先子后父）；MCP `stop_session` 总是停目标及其后代。由父或级联引起的停止不发 wake 通知；用户在 turn 中途停止一个 wake_when_done 子 session 会通知父一次（"stopped"）。daemon 重启仍全部置 dormant；尚未送达的 wake 通知（内存队列）随之丢失。
 - M2 实现细节：“运行中”= Claude 进程或已加载的 Codex thread（`MAESTRO_MAX_RUNNING`，默认 6）；排队 FIFO；有排队时，把最久未用、无 turn、无待审批的空闲 session 转为 dormant 腾出名额（偏差：设计原文只说排队；否则空闲 session 会占位最多 60 分钟）。空闲时长 `MAESTRO_IDLE_MINUTES`（默认 60，可为小数）。唤醒时状态为 `waking`，UI 显示徽章与上下文 token 数。daemon 重启时全部置 dormant（含 waking/queued），不自动唤醒。
 
 ---
@@ -202,6 +204,8 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | profile | `worker` \| `chat` | 默认 `worker`；`dev` 只能由用户在 UI 开 |
 
 返回（短）：`{session_id, name, status:"started"}`。不返回任何输出。
+
+**M3 第 1 步实际参数**（上表为原设计，以下为现状）：`spawn_subsession({task, agent?, model?, name?, worktree?, wake_when_done?})`。只建 worker（无 `profile`/`context`/`cwd`/`title`；子 session 用父的 project，agent 默认同父，model 在同 agent 时默认同父）；`name` 为 `[A-Za-z0-9][A-Za-z0-9._-]{0,39}`，缺省 `sub-<6 hex>`，在同一 project 的未归档 session 中唯一，否则工具报错。git 项目默认 `worktree:true`：`git worktree add -b maestro/<name> <project>/.maestro-ai/worktrees/<name> HEAD`（主工作树未提交的改动不在其中），`.maestro-ai/` 幂等写入 `git rev-parse --git-common-dir` 下的 `info/exclude`；目录或分支已存在、仓库无提交时报清晰错误；非 git 项目在项目目录里跑（返回 note）。daemon 从不执行 `git push`、不改主工作树。返回 `{session_id, name, agent, model, status, cwd, worktree, branch, note?}`，first message = task（trigger `tool:spawn_subsession`）。wake 通知实际格式：`[subsession <name> finished|failed|blocked|error|stopped] <report 或最后回复，≤400 字符> (id <id>; read_session for more)`，trigger `wake`，每个子 turn 最多一次，且仅在该 turn 结束时没有排队消息和待审批请求。
 
 完成通知（仅 wake_when_done=true）：
 - 子 session 本轮 `result`/turn 完成且无 pending 请求时，向父 session 发一条用户消息：`[subsession <name> done] <最终回复前约 400 字符> (search_history 可读全文)`。
@@ -244,6 +248,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 - 只有 Maestro 角色 可跨 project（§5.3 的 `list_sessions` / `start_session` / `send_to_session` / `read_session`）。
 - 子 session 通过 `wake_when_done` 通知父：正文 ≤约 400 字符，其余用 `read_session` / `search_history` 取。状态变化仍不注入模型上下文（G6）。
 - 这些工具在 M3 与 `spawn_subsession` 一起落地。
+- **M3 第 1 步实现**（`src/mcp.ts`）：`list_children({recursive?})` 每行 `{id,name,agent,status,needs_input?,report?}`；`read_session({session_id, full?, after_seq?})` 默认返回 status / branch / report / 最后回复（截断），`full:true` 按 seq 分页的转录行（`next_cursor`）；`send_to_session` 经正常队列（目标 dormant 时直接唤醒，返回 note，不要求 `wake:true`——偏差）；`stop_session` 连同后代；`search_history({query, session_id?, limit?})` 默认范围 = 自己 + 全部后代。“不是后代”与“不存在”返回同一错误文本。所有结果经 `fitResult` 保证 ≤2000 字符（G4，有测试）。
 
 ### 5.5 附加 MCP 工具（按角色与里程碑）
 
@@ -260,6 +265,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | `get_quota` | Maestro 角色 | 查额度 | M4 |
 
 - M3：spawn 组（§5.1、§5.4）+ `report_result`；M4：Maestro 角色 工具 + `ask_user`；M5：memory / task-record 工具。
+- M3 第 1 步实际分配：chat（含 dev mode）= `spawn_subsession`、`list_children`、`read_session`、`send_to_session`、`stop_session`、`search_history`；worker = 只有 `report_result({status: done|failed|blocked, summary, files_changed?})`（写入 `session.report` + 一条 status 事件）。本表未给 worker 派生权，所以 **worker 不能 spawn**（工具不在其 tools/list 中，调用也被拒）；`MAESTRO_MAX_DEPTH` 仍按祖先数检查，为以后放开预留。maestro 角色：无工具（M4）。
 - **明确不提供**：给 chat session 的代码读取 / 搜索工具；通用 exec 工具。
 - 每个工具的定义都占上下文，各角色的工具集保持最小。
 
@@ -313,7 +319,7 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - **唯一泄漏：Codex 加载的任何 MCP server 都在沙箱外运行**（S5b）。所以 chat / Maestro 角色的 Codex 必须不加载任何用户 MCP / app / plugin。
 - **S5c 配方（已验证，实现于 `src/agents/codex.ts`、`codex-appserver.ts`、`codex-home.ts`）**：
   - chat/maestro 角色的 thread 跑在**独立的 `codex app-server` 进程**（不是 worker 共用的那个），环境 `CODEX_HOME=<数据目录>/tmp/codex-home-<daemon pid>-xxxx`（0700），里面**只有** `auth.json`（每次进程启动时从真实 `~/.codex/auth.json`（或 `$CODEX_HOME`）新复制，0600）和 `config.toml`（`[features] apps=false plugins=false`）；`OPENAI_API_KEY` 不传。目录在该进程停止、daemon 关闭时删除；daemon 启动时清理 pid 已不存在的残留目录。
-  - `thread/start.config`：`default_permissions="chat"`、`permissions.chat.filesystem={":root":"read","<项目目录>":"deny"}`（同时 deny 其 realpath）、`features={apps:false,plugins:false}`；不传 sandbox / `-s` / 任何 bypass；`mcp_servers` 只会是我们自己的 maestro-ai（M3 前没有，故为空）。**cwd 不能设为被 deny 的目录**（真实 codex：`failed to load AGENTS.md ... Permission denied`，turn 起不来），所以 thread 的 cwd 是空的 `<数据目录>/sessions/<id>/cwd`，项目目录作为 deny 项。
+  - `thread/start.config`：`default_permissions="chat"`、`permissions.chat.filesystem={":root":"read","<项目目录>":"deny"}`（同时 deny 其 realpath）、`features={apps:false,plugins:false}`；不传 sandbox / `-s` / 任何 bypass；`mcp_servers` 只会是我们自己的 maestro-ai（M3 起注入：`{url, http_headers}`，启动断言放行该名字）。**cwd 不能设为被 deny 的目录**（真实 codex：`failed to load AGENTS.md ... Permission denied`，turn 起不来），所以 thread 的 cwd 是空的 `<数据目录>/sessions/<id>/cwd`，项目目录作为 deny 项。
   - **启动断言**：隔离 app-server 上任何 `mcpServer/startupStatus/updated` 的 server 名不是 maestro-ai，就 `turn/interrupt` + `thread/unsubscribe` 终止该 thread，session 置 error 并记 `Isolation violated: MCP server '<name>' ...`（thread 启动前就收到的也会在 open 时检查）。
   - 真实 e2e（`scripts/e2e-codex-chat-real.ts`，gpt-5.6-luna）：回复流式；经符号链接别名 `cat` canary 实际执行并得到 cat 自己的 `Permission denied`（不是模型拒绝）；无任何 `mcpServer/startupStatus/updated`；模型自报工具里没有 apps/plugins/MCP；临时 home 在 daemon 关闭后消失。运行中 Codex 会往该 home 写自己的状态文件（sqlite、models_cache、空的 skills/.system 等），但不含用户内容。
   - **代价/风险**：(a) 凭据是启动时的**副本**，若 Codex 轮换 refresh token，副本可能过期（或使真实凭据的 refresh token 失效，反之亦然），目前每次进程（重）启动重新复制，未测长时间运行的轮换；(b) 隔离 home 没有用户的 Codex skills、memories、历史、配置，chat session 看不到它们；(c) 观察到：被批准的 `commandExecution` 没有 `item/completed` 通知（UI 上该 tool_use 没有 tool_result），结果只出现在 agent 消息里。
@@ -357,7 +363,7 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - **预授权**：`spawn_subsession` 可携带预授权规则，但永远不得超出该 project 的 allowlist / 委托范围，超出部分 daemon 忽略并记录。
 - **成本**：每次父批准是父 session 多一轮 turn，所以应让 allowlist 吸收绝大多数请求；(b) 应是少数。信任委托范围 = 信任用户自己的设置。
 - **风险**：prompt injection 仍可能诱导父批准 (b) 类请求，但影响被委托范围限住；(c) 类不可被模型绕过。
-- **里程碑**：M1 只有用户审批（全部请求由用户 allow/deny）；分级审批在 M3 随 `spawn_subsession` 落地。
+- **里程碑**：M1 只有用户审批（全部请求由用户 allow/deny）；分级审批原计划随 `spawn_subsession` 落地，现拆到 **M3 第 2 步**。M3 第 1 步：worker 的每个写入/命令审批仍在 UI 由用户决定（卡片出现在子 session 上，父的树行/子卡片显示 "needs input" 汇总）；审批路由仍以 session id 为键，未来按父路由时不需改数据模型。
 
 ---
 
@@ -457,6 +463,8 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 | Awaiting input | 所有待审批/待回答请求；allow/deny/回复按钮 |
 | Usage | Claude five_hour/seven_day %，Codex used_percent，每 session token，按 trigger 分类 |
 
+**M3 session 树（实现）**：侧栏 Recents 按根 session 排列（按其子树最近更新排序），子 session 缩进挂在父下，父行有展开/折叠（状态记在 localStorage），折叠的父显示后代数，若有后代待审批则显示 "N need input"；"Needs input" 分组仍平铺列出所有待审批 session（含子）。子 session 视图顶部有 "Sub-session of <父>" 链接（含分支名），父视图顶部有子卡片条（名称、agent、状态点、最近 report 一行，待审批高亮），点击跳转；手机上横向滚动，点击目标 ≥44px。父/子发来的消息（task、send_to_session、wake 通知）以虚线气泡加来源标注显示。新建表单**没有 Role 选择**（只建 chat）；Codex 时隐藏 dev mode。
+
 新建 session 表单的项目目录可点 "Browse…" 打开全屏目录选择面板（面包屑可点回上级、git 仓库有标记、"Show hidden" 开关、"Select this folder"；上次路径记在 localStorage）。
 
 Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标记，末尾 "Other…" 展开自定义 id 输入框（进阶用法）；每个 agent 的上次选择记在 localStorage。失败 turn 若带 JSON 错误体（如 Codex 400 `model_not_found`），显示为 "消息 (HTTP 400, code)" 一行，附 "details" 折叠原始 JSON；model_not_found 追加 "pick a model from the list"。
@@ -497,6 +505,8 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 - 验证：单元测试 23 个（迁移、fake codex app-server 的审批 allow/deny、崩溃重启 + resume、dormant/wake、排队、daemon 重启后唤醒、HTTP）；真实 e2e：`scripts/e2e-codex-real.ts`（gpt-5.6-luna）与 `scripts/e2e-real.ts`（haiku）均 PASS；收尾后另有 `scripts/e2e-codex-chat-real.ts`（Codex chat，隔离 home，见 §6.2）PASS，上述两个脚本回归仍 PASS。
 - 未验证：真实 Codex 在**新** app-server 进程（崩溃重启 / daemon 重启后）中 `thread/resume`；真实 fileChange 审批；`item/permissions/requestApproval` 应答形态；Codex chat 的 dev mode（不支持）；手机端实际操作；Codex 凭据副本在长时间运行中的 refresh token 轮换（见 §6.2）。
 | **M3** | maestro-ai MCP server + `spawn_subsession` + `list_children` / `read_session` / `send_to_session` / `stop_session`（§5.4）+ session 树 + wake_when_done | chat session 派出 worker 子 session 改代码；树上可见；完成通知只在 opt-in 时出现且 ≤500 字符 |
+
+**M3 状态（2026-11-28，第 1 步完成）**：见变更记录（十二）。代码：`src/mcp.ts`（协议 + 工具）、`src/worktree.ts`、`src/session-manager.ts`（spawn / token / wake / stopTree）、`src/migrations.ts` v3、`public/app.js` 侧栏树与 tree-bar。测试：`test/mcp.test.ts`（fake claude 经真实 HTTP 调 MCP：spawn + worktree + 子审批 + report + wake、身份与后代检查、上限、级联停止、G4/G5/G7）、`test/codex.test.ts`（thread 级 `mcp_servers` 注入）。真实 e2e：`scripts/e2e-subsession-real.ts`，Claude haiku 与 Codex gpt-5.6-luna 均 PASS（m0-results.md I）；`e2e-codex-real.ts`（改为进程内 daemon，worker 经 manager 创建）与 `e2e-codex-chat-real.ts` 回归 PASS。第 2 步：分级审批 / allow_rule（§6.5、§6.6）。未验证：见 m0-results.md I.3。
 | **M4** | Maestro 角色 session + 专用工具 + awaiting 提示（Web UI 内置顶/标红，tab 标题计数） | 从手机让 Maestro 角色 在指定 project 开 session 并取回结果；Maestro 角色 上下文中不出现 awaiting 事件 |
 | **M5** | memory 层 + task record + handoff + 额度监控/切换 | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 Codex session，新 session 能凭 brief 继续任务 |
 

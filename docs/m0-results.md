@@ -364,3 +364,41 @@ daemon 在任何真实耗尽发生时**必须把原始事件完整记入日志**
 - `wire_api="chat"` 在 0.154.0 配置加载时就被拒绝（只接受 `responses`）→ 只有 Chat-Completions 的后端（Ollama / vLLM / DeepSeek 等）需要翻译代理（如 LiteLLM），或后端自带 `/v1/responses`。
 - `env_key` 未设置 → codex 在发请求前报错；`http_headers`、`query_params` 被接受（日志中见 `/responses?api-version=v1`）；未知模型名只警告；保留的 provider id `openai` / `ollama` / `lmstudio` 不能复用。
 - **未验证**：真实模型行为、Codex function-call 往返、OpenRouter / DeepSeek。
+
+---
+
+## I. M3 step 1：maestro-ai MCP server 与 sub-session（实跑，2026-11-28）
+
+环境：Claude Code 2.1.329，codex-cli 0.154.0，订阅登录，子进程无 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`。原始日志在会话 scratchpad（`probe/`、`e2e-m3/`、`e2e-m3cx/`，未入库）；可复跑：`node scripts/e2e-subsession-real.ts <scratch> [claude|codex|both]`。
+
+### I.1 传输与身份（OBSERVED）
+
+- **Claude**：`--strict-mcp-config --mcp-config <file>`，server 为 `{"type":"http","url":...,"headers":{"Authorization":"Bearer ${MAESTRO_MCP_TOKEN}"}}`。**`${VAR}` 在 `--mcp-config` 文件的 headers 里会从 CLI 自身 env 展开**（桩 server 收到真实值），所以文件里只有占位符，token 只在该子进程 env 里。请求顺序：`server/discover`（我们回 -32601，CLI 继续）→ `initialize`（protocolVersion `2025-11-25`）→ `notifications/initialized` → `GET`（SSE 流；我们回 405，CLI 继续）→ `tools/list` → `tools/call`（`_meta.claudecode/toolUseId`）。init 事件 `mcp_servers:[{name:"maestro-ai",status:"connected"}]`；`--tools ""` 不影响 MCP 工具；`--allowedTools mcp__maestro-ai__<tool>,...` 免提示。
+- **Codex**：`thread/start.config.mcp_servers["maestro-ai"] = {url, http_headers:{Authorization:"Bearer <token>"}}`（streamable HTTP，按 thread，经 app-server stdin 传，不落我们的盘）。`thread/start` 时即 `mcpServer/startupStatus/updated` starting → ready，并发 `initialize`、`tools/list`（Accept `text/event-stream, application/json`，我们回纯 JSON 可用）。隔离 home 的 chat thread 上只出现 `maestro-ai`，S5c 启动断言不触发（`e2e-codex-chat-real.ts` 新增断言 "maestro-ai reached ready" PASS）。worker（正常 home）同一 thread 仍加载用户的 notion / codex_apps 等（已知，§6.2）。
+- MCP 工具调用在 Codex 上照旧经 `mcpServer/elicitation/request`，daemon 对 maestro-ai 自动 accept（S4 路径）。
+- **token 不落盘（OBSERVED）**：两次实跑后在数据目录、scratch 仓库、近 1 小时的 `~/.codex/sessions/**`、`~/.claude/projects/**` 中搜索本次所有 per-session token：0 命中（Codex rollout 不记录 `http_headers`；Claude transcript 不记录展开后的 header）。
+- 隐患（DOCUMENTED by design）：worker / dev mode 的 Bash 子进程继承 `MAESTRO_MCP_TOKEN`；它只代表该 session 自己的身份（与模型已有的 MCP 权限相同），进程退出即作废。
+
+### I.2 spawn → worktree → 审批 → report_result → wake（OBSERVED）
+
+| | Claude（haiku） | Codex（gpt-5.6-luna） |
+|---|---|---|
+| chat 调 `spawn_subsession{name, wake_when_done:true, task}` | 是，一次 | 是，一次 |
+| worker cwd | `<repo>/.maestro-ai/worktrees/hello-claude`，分支 `maestro/hello-claude` | `.../hello-codex`，`maestro/hello-codex` |
+| worker 的写入走 UI 审批 | `Bash printf 'hi\n' > hello.txt` → can_use_tool → API allow | `fileChange` 审批（绝对路径在 worktree 内）→ accept |
+| `report_result` | done + summary + files_changed | 同左 |
+| 父被唤醒（trigger `wake`，通知 ≤500 字符） | 是，回复 `RESULT: ...` | 是，回复 `RESULT: ...` |
+| 主工作树 | `git status --porcelain` 为空（`.maestro-ai/` 已写入 `.git/info/exclude`） | 同左 |
+| 全流程耗时 | 约 7 s | 约 20 s |
+
+- Claude worker init `tools`：`Bash, Edit, Read, Write, mcp__maestro-ai__report_result`；chat 只有 MCP 工具。
+- Codex worker：`sandbox workspaceWrite, networkAccess false, approvalPolicy untrusted`；MCP 调用在沙箱外由 codex 进程发出，不受 `networkAccess:false` 影响（OBSERVED：调用成功）。
+- 负向（实跑 token，直接打 /mcp）：worker 调 `list_children` → isError "not available to worker sessions"；无关 chat 对他人子 session 的 `read_session` / `stop_session` / `send_to_session` → isError；per-session token 打 `/api/state` → 401；UI token 打 `/mcp` → 401；`POST /api/sessions {role:"worker"}` → 400。
+- 观察：Codex chat 的 developerInstructions 若写 "You have no file or shell tools"，模型会直接拒绝执行 shell（`e2e-codex-chat-real` 的 T2 因此失败一次）；改为如实描述"shell 在空目录且项目目录被 deny"后，T2 恢复为真实执行并得到 EACCES。即 instructions 影响模型行为，但硬阻止不依赖它。
+
+### I.3 未验证
+
+- Codex worker 在 worktree 内 `git commit`（`.git` 在主仓库，workspace-write 沙箱很可能挡写入；未测）。
+- wake 通知在父 session 正在运行一个很长的 turn、或排队满时的真实时序（只在 fake 中测了排队）。
+- daemon 重启后：未送达的 wake 通知丢失（内存队列），子 session 置 dormant；未实测补发。
+- token 生命周期的真实边界：每次 dormant → wake 重新签发（单元测试覆盖）；Codex app-server 崩溃重启后 thread/resume 沿用同一 token（仍有效，因为 session 未退出）——真实未测。
