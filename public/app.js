@@ -1,11 +1,572 @@
 "use strict";
-// Minimal client: REST for actions, one SSE stream for live events. No framework.
+// Maestro web client: REST for actions, one SSE stream for live events. Plain JS, no framework, no build step.
+// One file on purpose: the daemon serves a fixed set of static paths (src/server.ts STATIC).
+// Sections: 1. DOM helpers + icons  2. Markdown  3. Conversation view  4. App (layout, sidebar, new session, chat, stream)
+(() => {
+// ==== 1. DOM helpers + icons ====
+// Small DOM helpers and inline SVG icons (trusted constants only; no untrusted text goes through innerHTML here).
 const $ = (id) => document.getElementById(id);
-const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
 
-const state = { sessions: new Map(), approvals: [], quota: {}, current: null, lastSeq: 0, streamEl: null, es: null };
+const P = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>',
+  sidebar: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/>',
+  panel: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  chevDown: '<path d="m7 10 5 5 5-5"/>',
+  chevRight: '<path d="m10 7 5 5-5 5"/>',
+  arrowUp: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>',
+  folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  more: '<circle cx="6" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="18" cy="12" r="1.3" fill="currentColor"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  terminal: '<path d="m6 8 4 4-4 4M12.5 16H18"/>',
+  file: '<path d="M7 3.5h7l4 4v13H7z"/><path d="M14 3.5v4h4"/>',
+  tool: '<path d="M14.5 6.5a4 4 0 0 0-5.3 5.3L4.5 16.5l3 3 4.7-4.7a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.5-.5-.5-2.5z"/>',
+  bolt: '<path d="M13 3 5 14h6l-1 7 8-11h-6z"/>',
+  info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
+  shield: '<path d="M12 3.5 5 6.5v5c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9v-5z"/>',
+  spark: '<path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"/>',
+  up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+};
+
+function icon(name, cls) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("aria-hidden", "true");
+  s.setAttribute("class", "ic" + (cls ? " " + cls : ""));
+  s.innerHTML = P[name] || "";
+  return s;
+}
+
+/** Replace every <i data-icon="name"></i> placeholder in the static markup with its SVG. */
+function hydrateIcons(root = document) {
+  for (const i of root.querySelectorAll("i[data-icon]")) i.replaceWith(icon(i.dataset.icon, i.className || ""));
+}
+
+/** Copy text; falls back to execCommand where navigator.clipboard is unavailable (plain http over Tailscale). */
+async function copyText(text) {
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch {}
+  const ta = el("textarea"); ta.value = text; ta.setAttribute("readonly", "");
+  ta.className = "offscreen"; document.body.append(ta); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch {}
+  ta.remove(); return ok;
+}
+
+const isTouch = () => window.matchMedia("(pointer: coarse)").matches;
+const isNarrow = () => window.matchMedia("(max-width: 800px)").matches;
+
+// ==== 2. Markdown ====
+// Minimal, safe Markdown -> HTML. Every piece of source text is HTML-escaped before it reaches the output;
+// the only markup emitted is the fixed set of tags below. Links are limited to http(s)/mailto.
+// Supports: fenced code, headings, hr, blockquote, nested lists, GFM tables, paragraphs,
+// inline code, bold, italic, strikethrough, links, bare URLs.
+
+const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
+
+const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
+const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
+const HR = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const QUOTE = /^ {0,3}>\s?/;
+const LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+/;
+const TABLE_SEP = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
+
+const indentOf = (l) => /^\s*/.exec(l)[0].replace(/\t/g, "    ").length;
+const startsBlock = (l) => FENCE.test(l) || HEADING.test(l) || HR.test(l) || QUOTE.test(l) || LIST.test(l);
+
+function inline(src) {
+  const slots = [];
+  const hold = (html) => `\u0000${slots.push(html) - 1}\u0000`;
+  let s = src;
+  // code spans first: their content is literal
+  s = s.replace(/(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g, (_, _t, c) => hold(`<code>${esc(c.replace(/^ ([\s\S]*) $/, "$1"))}</code>`));
+  // [text](url)
+  s = s.replace(/\[([^\]\n]+)\]\(\s*<?([^()\s<>]+)>?(?:\s+"[^"\n]*")?\s*\)/g, (m, t, u) =>
+    /^(https?:|mailto:)/i.test(u) ? hold(`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${emph(esc(t))}</a>`) : m);
+  // bare URLs
+  s = s.replace(/\bhttps?:\/\/[^\s<>"'`\u0000]+[^\s<>"'`\u0000.,;:!?)\]]/g, (u) =>
+    hold(`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a>`));
+  s = emph(esc(s)).replace(/\n/g, "<br>");
+  for (let k = 0; k < 3 && s.includes("\u0000"); k++) s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => slots[Number(n)]);
+  return s;
+}
+
+function emph(s) {
+  return s
+    .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^\w])__(?=\S)([\s\S]*?\S)__(?!\w)/g, "$1<strong>$2</strong>")
+    .replace(/(^|[^*\w])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?!\*)/g, "$1<em>$2</em>")
+    .replace(/(^|[^\w])_(?=[^\s_])([^_\n]*?[^\s_])_(?!\w)/g, "$1<em>$2</em>")
+    .replace(/~~(?=\S)([^~\n]*?\S)~~/g, "<del>$1</del>");
+}
+
+function codeBlock(lang, body) {
+  const l = lang ? `<span class="code-lang">${esc(lang)}</span>` : "<span></span>";
+  return `<div class="code"><div class="code-head">${l}<button type="button" class="code-copy" aria-label="Copy code">Copy</button></div>` +
+    `<pre><code>${esc(body)}</code></pre></div>`;
+}
+
+const splitRow = (l) => {
+  let t = l.trim();
+  if (t.startsWith("|")) t = t.slice(1);
+  if (t.endsWith("|") && !t.endsWith("\\|")) t = t.slice(0, -1);
+  return t.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+};
+
+function table(head, sep, rows) {
+  const al = splitRow(sep).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : ""));
+  const cell = (tag, c, i) => `<${tag}${al[i] ? ` class="al-${al[i]}"` : ""}>${inline(c)}</${tag}>`;
+  const h = splitRow(head);
+  let out = `<div class="tbl"><table><thead><tr>${h.map((c, i) => cell("th", c, i)).join("")}</tr></thead><tbody>`;
+  for (const r of rows) { const cs = splitRow(r); out += `<tr>${h.map((_, i) => cell("td", cs[i] ?? "", i)).join("")}</tr>`; }
+  return out + "</tbody></table></div>";
+}
+
+function list(lines, i) {
+  const first = LIST.exec(lines[i]);
+  const base = indentOf(first[1]);
+  const ordered = /\d/.test(first[2]);
+  const start = ordered ? parseInt(first[2], 10) : 1;
+  const items = [];
+  let cur = null, loose = false;
+  while (i < lines.length) {
+    const l = lines[i];
+    const m = LIST.exec(l);
+    if (m && indentOf(m[1]) <= base + 1) {
+      if (/\d/.test(m[2]) !== ordered) break;
+      cur = { lines: [l.slice(m[0].length)], indent: m[0].length };
+      items.push(cur); i++; continue;
+    }
+    if (!l.trim()) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      const nx = lines[j];
+      if (nx != null && (indentOf(nx) > base + 1 || (LIST.test(nx) && indentOf(LIST.exec(nx)[1]) <= base + 1 && /\d/.test(LIST.exec(nx)[2]) === ordered))) {
+        if (indentOf(nx) <= base + 1) loose = true;
+        cur.lines.push(""); i++; continue;
+      }
+      break;
+    }
+    if (indentOf(l) > base + 1) { cur.lines.push(l.replace(/^\s+/, (w) => w.slice(Math.min(w.length, cur.indent)))); i++; continue; }
+    if (startsBlock(l)) break;
+    cur.lines.push(l); i++; // lazy continuation
+  }
+  const tag = ordered ? "ol" : "ul";
+  const attr = ordered && start !== 1 ? ` start="${start}"` : "";
+  const body = items.map((it) => `<li>${blocks(it.lines)}</li>`).join("");
+  return [`<${tag}${attr}${loose ? ' class="loose"' : ""}>${body}</${tag}>`, i];
+}
+
+function blocks(lines) {
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (!l.trim()) { i++; continue; }
+    let m;
+    if ((m = FENCE.exec(l))) {
+      const fence = m[1], lang = m[2], ind = indentOf(l), body = [];
+      i++;
+      while (i < lines.length && !new RegExp(`^ {0,3}${fence[0] === "`" ? "`" : "~"}{${fence.length},}\\s*$`).test(lines[i])) {
+        body.push(lines[i].replace(new RegExp(`^ {0,${ind}}`), "")); i++;
+      }
+      i++; // closing fence (or EOF)
+      out.push(codeBlock(lang, body.join("\n"))); continue;
+    }
+    if ((m = HEADING.exec(l))) { const n = m[1].length; out.push(`<h${n}>${inline(m[2])}</h${n}>`); i++; continue; }
+    if (HR.test(l)) { out.push("<hr>"); i++; continue; }
+    if (QUOTE.test(l)) {
+      const q = [];
+      while (i < lines.length && lines[i].trim() && (QUOTE.test(lines[i]) || !startsBlock(lines[i]))) { q.push(lines[i].replace(QUOTE, "")); i++; }
+      out.push(`<blockquote>${blocks(q)}</blockquote>`); continue;
+    }
+    if (l.includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      const head = l, sep = lines[i + 1], rows = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) { rows.push(lines[i]); i++; }
+      out.push(table(head, sep, rows)); continue;
+    }
+    if (LIST.test(l)) { const [html, j] = list(lines, i); out.push(html); i = j; continue; }
+    const para = [l.trim()];
+    i++;
+    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]))) { para.push(lines[i].trim()); i++; }
+    out.push(`<p>${inline(para.join("\n"))}</p>`);
+  }
+  return out.join("");
+}
+
+function renderMarkdown(text) {
+  return blocks(String(text ?? "").replace(/\u0000/g, "").replace(/\r\n?/g, "\n").split("\n"));
+}
+
+// ==== 3. Conversation view ====
+// Conversation view: user bubbles, markdown assistant text, tool activity collapsed into one summary line per run
+// of tool events ("Edited a.py, ran 3 commands · +4 −4 ›"), inline approval cards, streaming text, working indicator.
+
+const base = (p) => String(p || "").split("/").filter(Boolean).pop() || String(p || "");
+const firstLine = (s) => String(s ?? "").split("\n")[0];
+const short = (v, n = 140) => { const s = typeof v === "string" ? v : JSON.stringify(v); return s && s.length > n ? s.slice(0, n - 1) + "…" : s || ""; };
+const pretty = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+
+/** Line-level change count between two texts (common prefix/suffix trimmed). */
+function diffCount(a, b) {
+  const x = String(a ?? "").split("\n"), y = String(b ?? "").split("\n");
+  if (a === "" || a == null) x.length = 0;
+  if (b === "" || b == null) y.length = 0;
+  let i = 0; while (i < x.length && i < y.length && x[i] === y[i]) i++;
+  let j = 0; while (j < x.length - i && j < y.length - i && x[x.length - 1 - j] === y[y.length - 1 - j]) j++;
+  return { add: y.length - i - j, del: x.length - i - j };
+}
+function unifiedCount(diff) {
+  let add = 0, del = 0;
+  for (const l of String(diff || "").split("\n")) {
+    if (l.startsWith("+++") || l.startsWith("---")) continue;
+    if (l.startsWith("+")) add++; else if (l.startsWith("-")) del++;
+  }
+  return { add, del };
+}
+
+/** Classify one tool call: kind drives the summary phrase, desc is the one-line detail. */
+function describeTool(name, input) {
+  const i = input && typeof input === "object" ? input : {};
+  const n = String(name || "tool");
+  switch (n) {
+    case "Bash": case "command": {
+      const c = Array.isArray(i.command) ? i.command.join(" ") : i.command;
+      return { kind: "cmd", label: n === "Bash" ? "Bash" : "Command", desc: firstLine(c) };
+    }
+    case "Read": return { kind: "read", label: "Read", desc: i.file_path, file: i.file_path };
+    case "Edit": { const d = diffCount(i.old_string, i.new_string); return { kind: "edit", label: "Edit", desc: i.file_path, file: i.file_path, ...d }; }
+    case "MultiEdit": {
+      let add = 0, del = 0;
+      for (const e of i.edits || []) { const d = diffCount(e.old_string, e.new_string); add += d.add; del += d.del; }
+      return { kind: "edit", label: "Edit", desc: i.file_path, file: i.file_path, add, del };
+    }
+    case "NotebookEdit": return { kind: "edit", label: "Edit", desc: i.notebook_path, file: i.notebook_path };
+    case "Write": { const d = diffCount("", i.content); return { kind: "write", label: "Write", desc: i.file_path, file: i.file_path, ...d }; }
+    case "file_change": {
+      let add = 0, del = 0; const files = [];
+      for (const c of i.changes || []) { const d = unifiedCount(c.diff); add += d.add; del += d.del; files.push(c.path); }
+      return { kind: "edit", label: "Edit", desc: files.join(", "), files, add, del };
+    }
+    case "Grep": return { kind: "search", label: "Grep", desc: i.pattern + (i.path ? "  " + i.path : "") };
+    case "Glob": return { kind: "search", label: "Glob", desc: i.pattern };
+    case "LS": return { kind: "read", label: "List", desc: i.path, file: i.path };
+    case "WebFetch": return { kind: "web", label: "Fetch", desc: i.url };
+    case "WebSearch": case "webSearch": return { kind: "web", label: "Web search", desc: i.query ?? short(input) };
+    case "Task": case "Agent": return { kind: "agent", label: "Agent", desc: i.description || i.subagent_type || short(i.prompt) };
+    case "TodoWrite": return { kind: "todo", label: "Todos", desc: `${(i.todos || []).length} items` };
+    default: {
+      const m = /^mcp__(.+?)__(.+)$/.exec(n);
+      if (m) return { kind: "mcp", label: m[2], desc: short(input), tool: m[2] };
+      return { kind: "other", label: n, desc: short(input), tool: n };
+    }
+  }
+}
+
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const low = (s) => s.charAt(0).toLowerCase() + s.slice(1);
+const plural = (n, one, many) => (n === 1 ? one : many.replace("N", String(n)));
+
+/** Summary line for a list of described tools. */
+function summarize(descs, errors = 0) {
+  const order = [], by = {};
+  for (const d of descs) { if (!by[d.kind]) { by[d.kind] = []; order.push(d.kind); } by[d.kind].push(d); }
+  const files = (arr) => [...new Set(arr.flatMap((d) => d.files || (d.file ? [d.file] : [])))];
+  const parts = order.map((k) => {
+    const a = by[k], fs = files(a);
+    switch (k) {
+      case "cmd": return plural(a.length, "Ran a command", "Ran N commands");
+      case "edit": return fs.length === 1 ? `Edited ${base(fs[0])}` : `Edited ${fs.length || a.length} files`;
+      case "write": return fs.length === 1 ? `Created ${base(fs[0])}` : `Created ${fs.length} files`;
+      case "read": return fs.length === 1 ? `Read ${base(fs[0])}` : `Read ${fs.length || a.length} files`;
+      case "search": return plural(a.length, "Searched code", "Searched code N times");
+      case "web": return plural(a.length, "Searched the web", "Made N web requests");
+      case "agent": return plural(a.length, "Ran a subagent", "Ran N subagents");
+      case "todo": return "Updated todos";
+      default: { const names = [...new Set(a.map((d) => d.tool))]; return names.length === 1 ? `Used ${names[0]}` : `Used ${a.length} tools`; }
+    }
+  });
+  let s = parts.map((p, i) => (i ? low(p) : cap(p))).join(", ");
+  const add = descs.reduce((t, d) => t + (d.add || 0), 0), del = descs.reduce((t, d) => t + (d.del || 0), 0);
+  return { text: s, add, del, errors };
+}
+
+function diffSpan(add, del) {
+  const f = document.createDocumentFragment();
+  if (add) f.append(el("span", "plus", "+" + add));
+  if (del) f.append(el("span", "minus", "−" + del));
+  return f;
+}
+
+const TOOL_ICON = { cmd: "terminal", edit: "file", write: "file", read: "file", search: "search", web: "search", agent: "bolt", todo: "check", mcp: "tool", other: "tool" };
+
+function createConversation(root, opts) {
+  const c = { group: null, streamEl: null, streamText: "", rows: new Map(), cards: new Map(), working: null, raf: 0 };
+
+  root.addEventListener("click", async (ev) => {
+    const b = ev.target.closest(".code-copy");
+    if (!b) return;
+    const code = b.closest(".code").querySelector("code");
+    if (await copyText(code.textContent)) { b.textContent = "Copied"; setTimeout(() => { b.textContent = "Copy"; }, 1200); }
+  });
+
+  function put(node) { if (c.working && c.working.parentNode === root) root.insertBefore(node, c.working); else root.append(node); }
+
+  function reset() {
+    root.textContent = ""; c.group = null; c.streamEl = null; c.streamText = ""; c.rows.clear(); c.cards.clear();
+    c.working = el("div", "working"); c.working.hidden = true;
+    c.working.append(el("span", "spinner"), el("span", "working-label", "Working…"));
+    root.append(c.working);
+  }
+
+  // ---- activity groups ----
+  function closeGroup() { c.group = null; }
+  function group() {
+    if (c.group) return c.group;
+    const g = { el: el("div", "act"), descs: [], errors: 0, pending: 0, quiet: [], attached: false };
+    const head = el("button", "act-head"); head.type = "button"; head.setAttribute("aria-expanded", "false");
+    g.sum = el("span", "act-sum"); g.diff = el("span", "act-diff"); g.err = el("span", "act-err"); g.spin = el("span", "spinner sm"); g.spin.hidden = true;
+    head.append(g.spin, g.sum, g.diff, g.err, icon("chevRight", "act-chev"));
+    g.body = el("div", "act-body"); g.body.hidden = true;
+    head.onclick = () => { const open = g.body.hidden; g.body.hidden = !open; head.setAttribute("aria-expanded", String(open)); g.el.classList.toggle("open", open); };
+    g.el.append(head, g.body);
+    c.group = g; return g;
+  }
+  function attach(g) {
+    if (g.attached) return;
+    g.attached = true;
+    for (const q of g.quiet) g.body.prepend(q);
+    put(g.el);
+  }
+  function refresh(g) {
+    const s = summarize(g.descs);
+    g.sum.textContent = s.text || g.label || "Activity";
+    g.diff.textContent = ""; if (s.add || s.del) { g.diff.append(el("span", "sep", "·")); g.diff.append(diffSpan(s.add, s.del)); }
+    g.err.textContent = g.errors ? `· ${g.errors} failed` : "";
+    g.spin.hidden = g.pending === 0;
+  }
+  function noteRow(text, cls) { return el("div", "act-note" + (cls ? " " + cls : ""), text); }
+
+  // A quiet note (init, process start, usage) shows inside a group only if that group ends up with real activity.
+  function quiet(text) { const g = group(); const n = noteRow(text); if (g.attached) g.body.append(n); else g.quiet.push(n); }
+  // A loud note is a standalone muted line in the transcript.
+  function loud(text, cls) { closeGroup(); put(el("div", "sys" + (cls ? " " + cls : ""), text)); }
+
+  // Paths inside the session directory are shown relative to it.
+  function rel(v) {
+    const cwd = opts.cwd && opts.cwd();
+    if (!cwd || typeof v !== "string") return v;
+    const pre = cwd.replace(/\/+$/, "") + "/";
+    return v.split(pre).join("");
+  }
+  function toolRow(p, sub, live) {
+    const d = describeTool(p.name, p.input);
+    d.desc = rel(d.desc);
+    const row = el("div", "trow");
+    const head = el("button", "trow-head"); head.type = "button";
+    const spin = el("span", "spinner sm"); spin.hidden = !live;
+    const meta = el("span", "trow-meta");
+    if (d.add || d.del) meta.append(diffSpan(d.add, d.del));
+    head.append(icon(TOOL_ICON[d.kind] || "tool", "trow-ic"), el("span", "trow-name", d.label), el("span", "trow-desc", d.desc ? String(d.desc) : ""), meta, spin);
+    const body = el("div", "trow-body"); body.hidden = true;
+    body.append(el("div", "io-label", "Input"), el("pre", "io", pretty(p.input ?? "")));
+    head.onclick = () => { body.hidden = !body.hidden; row.classList.toggle("open", !body.hidden); };
+    const subBox = el("div", "trow-sub"); subBox.hidden = true;
+    row.append(head, body, subBox);
+    const r = { row, body, spin, meta, d, subBox, pending: !!live, group: null, steps: 0 };
+    if (p.id) c.rows.set(p.id, r);
+    return r;
+  }
+  function resultInto(r, p) {
+    r.body.append(el("div", "io-label" + (p.is_error ? " bad" : ""), p.is_error ? "Error" : "Result"), el("pre", "io" + (p.is_error ? " bad" : ""), pretty(p.content ?? "")));
+    r.spin.hidden = true;
+    if (p.is_error) { r.row.classList.add("failed"); r.meta.append(el("span", "minus", "failed")); }
+    if (r.pending && r.group) { r.pending = false; r.group.pending = Math.max(0, r.group.pending - 1); }
+    if (p.is_error && r.group) r.group.errors++;
+    if (r.group) refresh(r.group);
+  }
+  function nested(parentId) {
+    const r = parentId && c.rows.get(parentId);
+    if (!r) return null;
+    r.subBox.hidden = false; r.steps++;
+    let st = r.meta.querySelector(".steps"); if (!st) { st = el("span", "steps"); r.meta.prepend(st); }
+    st.textContent = `${r.steps} step${r.steps === 1 ? "" : "s"}`;
+    return r.subBox;
+  }
+
+  // ---- approvals ----
+  function approvalCard(sessionId, p, live) {
+    const r = p.request || {};
+    const d = describeTool(r.tool_name, r.input);
+    const card = el("div", "approval"); card.dataset.req = p.request_id; card.dataset.tool = (r.tool_name || "tool") + (r.agent_id ? " (subagent)" : "");
+    const h = el("div", "ap-head"); h.append(icon("shield", "ap-ic"), el("span", "ap-title", `Allow ${r.tool_name || "tool"}${r.agent_id ? " (subagent)" : ""}?`));
+    card.append(h);
+    if (r.description || d.desc) card.append(el("div", "ap-desc", rel(r.description || String(d.desc))));
+    card.append(el("pre", "io", pretty(r.input ?? {})));
+    if (live || opts.isPending(sessionId, p.request_id)) {
+      const row = el("div", "ap-actions");
+      const deny = el("button", "btn", "Deny"), allow = el("button", "btn primary", "Allow");
+      deny.type = allow.type = "button";
+      const answer = async (ok) => {
+        allow.disabled = deny.disabled = true;
+        try { await opts.answer(sessionId, p.request_id, ok); }
+        catch (e) { opts.onError(e); allow.disabled = deny.disabled = false; }
+      };
+      allow.onclick = () => answer(true); deny.onclick = () => answer(false);
+      row.append(deny, allow); card.append(row);
+    } else resolveCard(card, null);
+    c.cards.set(p.request_id, card);
+    return card;
+  }
+  function resolveCard(card, behavior) {
+    card.classList.add("done");
+    card.querySelector(".ap-title").textContent = card.dataset.tool;
+    const row = card.querySelector(".ap-actions"); if (row) row.remove();
+    let st = card.querySelector(".ap-state");
+    if (!st) { st = el("span", "ap-state"); card.querySelector(".ap-head").append(st); }
+    st.textContent = behavior === "allow" ? "Allowed" : behavior === "deny" ? "Denied" : "Expired";
+    st.className = "ap-state " + (behavior || "expired");
+  }
+
+  // ---- streaming ----
+  function delta(text) {
+    if (!c.streamEl) { closeGroup(); c.streamEl = el("div", "msg-asst md streaming"); c.streamText = ""; put(c.streamEl); }
+    c.streamText += text;
+    if (!c.raf) c.raf = requestAnimationFrame(() => { c.raf = 0; if (c.streamEl) c.streamEl.innerHTML = renderMarkdown(c.streamText); });
+  }
+  function assistant(text) {
+    const m = el("div", "msg-asst md"); m.innerHTML = renderMarkdown(text);
+    if (c.streamEl) { c.streamEl.replaceWith(m); c.streamEl = null; } else put(m);
+    closeGroup();
+  }
+
+  function statusText(p) {
+    if (p.init && p.agent === "codex") return { q: `Codex thread ${p.resumed ? "resumed" : "started"} · model ${p.model || "?"} · sandbox ${(p.sandbox && p.sandbox.type) || JSON.stringify(p.sandbox)} · approvals ${p.approvalPolicy || "?"}` };
+    if (p.init) return { q: `Claude started · model ${p.model} · tools: ${(p.tools || []).join(", ") || "none"} · MCP servers: ${(p.mcp_servers || []).length}` };
+    if (p.lifecycle) {
+      const L = { queued: "Queued", waking: "Waking", woke: "Resumed", dormant: "Went dormant" };
+      return { l: `${L[p.lifecycle] || p.lifecycle}${p.reason ? " (" + p.reason + ")" : ""}${p.lifecycle === "waking" && p.context_tokens ? " · context " + p.context_tokens + " tok" : ""}${p.position ? " · position " + p.position : ""}` };
+    }
+    if (p.process) {
+      const t = `Process ${p.process}${p.code != null ? " (code " + p.code + ")" : ""}${p.args && p.args.includes("--resume") ? " with --resume" : ""}${p.reason ? " · " + p.reason : ""}`;
+      return (p.code != null && p.code !== 0) || p.reason ? { l: t } : { q: t };
+    }
+    if (p.thread) return { q: `Codex thread ${p.thread}${p.reason ? " · " + p.reason : ""}` };
+    if (p.appserver) return { q: `Codex app-server ${p.appserver}${p.thread ? " · thread " + p.thread : ""}` };
+    if (p.dev_mode != null) return { l: `Dev mode ${p.dev_mode ? "on" : "off"} · ${p.note}` };
+    return {};
+  }
+
+  function add(e, live) {
+    let p; try { p = JSON.parse(e.payload); } catch { p = {}; }
+    const parent = e.parent_tool_use_id;
+    switch (e.kind) {
+      case "user_msg": {
+        closeGroup();
+        const w = el("div", "msg-user"); w.append(el("div", "bubble", p.text)); put(w); break;
+      }
+      case "assistant_msg": assistant(p.text || ""); break;
+      case "subagent": {
+        const text = `Subagent: ${p.text || p.subtype || ""} ${p.description || ""}`.trim();
+        const box = nested(parent);
+        if (box) { box.append(noteRow(text)); break; }
+        const g = group(); if (!g.descs.length) g.label = "Subagent activity";
+        attach(g); g.body.append(noteRow(text)); refresh(g); break;
+      }
+      case "tool_use": {
+        const box = nested(parent);
+        const r = toolRow(p, !!box, live);
+        if (box) { box.append(r.row); break; }
+        const g = group(); r.group = g; g.descs.push(r.d); if (live) g.pending++;
+        attach(g); g.body.append(r.row); refresh(g); break;
+      }
+      case "tool_result": {
+        const r = c.rows.get(p.tool_use_id);
+        if (r) { resultInto(r, p); break; }
+        const box = nested(parent);
+        const pre = el("pre", "io" + (p.is_error ? " bad" : ""), pretty(p.content ?? ""));
+        if (box) { box.append(pre); break; }
+        const g = group(); attach(g); g.body.append(pre); if (p.is_error) g.errors++; refresh(g); break;
+      }
+      case "approval_req": closeGroup(); put(approvalCard(e.session_id, p, live)); break;
+      case "approval_resp": {
+        const card = c.cards.get(p.request_id);
+        if (card) resolveCard(card, p.behavior === "allow" ? "allow" : "deny");
+        else loud(`${p.behavior === "allow" ? "Allowed" : "Denied"}: ${p.tool_name}`);
+        break;
+      }
+      case "usage": {
+        const u = p.usage || {};
+        const t = p.codex_token_usage
+          ? `Turn done (${p.subtype}) · in ${u.input_tokens ?? 0}, out ${u.output_tokens ?? 0}, cached ${u.cache_read_input_tokens ?? 0}`
+          : `Turn done (${p.subtype}) · in ${u.input_tokens ?? 0}, out ${u.output_tokens ?? 0}, cache read ${u.cache_read_input_tokens ?? 0}, cache write ${u.cache_creation_input_tokens ?? 0}` +
+            (p.permission_denials && p.permission_denials.length ? ` · ${p.permission_denials.length} denied` : "");
+        if (c.group) quiet(t);
+        closeGroup();
+        for (const d of p.permission_denials || []) opts.onDenial(`${d.tool_name} ${JSON.stringify(d.tool_input || {})}`);
+        break;
+      }
+      case "status": {
+        const s = statusText(p);
+        if (s.l) loud(s.l); else if (s.q) quiet(s.q);
+        break;
+      }
+      case "error": {
+        closeGroup();
+        const f = !p.stderr && !p.parse_error && globalThis.MaestroErr && globalThis.MaestroErr.format(p);
+        const d = el("div", "err-line");
+        d.append(icon("info", "err-ic"));
+        const body = el("div", "err-body");
+        body.append(el("div", null, f ? f.line : (p.stderr || p.parse_error || (p.codex_error && (p.codex_error.message || JSON.stringify(p.codex_error))) || JSON.stringify(p))));
+        if (f) { const det = el("details", "err-details"); det.append(el("summary", null, "details"), el("pre", "io", f.details)); body.append(det); }
+        d.append(body); put(d); break;
+      }
+      default: break; // rate_limit: shown in the quota chip only
+    }
+  }
+
+  function setWorking(on, label) {
+    if (!c.working) return;
+    c.working.hidden = !on;
+    c.working.querySelector(".working-label").textContent = label || "Working…";
+    if (on && c.working !== root.lastChild) root.append(c.working);
+  }
+
+  /** Drop buttons of cards whose request is no longer pending (answered elsewhere, or process exited). */
+  function syncApprovals(sessionId) {
+    for (const [id, card] of c.cards) if (!card.classList.contains("done") && !opts.isPending(sessionId, id)) resolveCard(card, null);
+  }
+  /** No more live tool output is coming (turn ended): stop row spinners. */
+  function settle() {
+    for (const r of c.rows.values()) if (r.pending) { r.pending = false; r.spin.hidden = true; if (r.group) { r.group.pending = 0; refresh(r.group); } }
+  }
+
+  return { reset, add, delta, setWorking, syncApprovals, settle, hasStream: () => !!c.streamEl };
+}
+
+// ==== 4. App ====
+
+const state = { sessions: new Map(), approvals: [], quota: {}, current: null, lastSeq: 0, es: null, loading: false, buf: [], view: null };
 const AGENT_LABEL = { claude: "Claude", codex: "Codex" };
-const agentBadge = (a) => el("span", "agent " + (a || "claude"), AGENT_LABEL[a] || a || "Claude");
+const STATUS_LABEL = { running: "Running", queued: "Queued", waking: "Waking", idle: "Idle", awaiting_input: "Needs input", dormant: "Dormant", error: "Error", archived: "Archived" };
+const store = {
+  get(k) { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+
+hydrateIcons();
+for (const m of document.querySelectorAll(".mark")) m.append(icon("spark"));
 
 async function api(method, path, body) {
   const r = await fetch(path, { method, credentials: "same-origin",
@@ -16,11 +577,111 @@ async function api(method, path, body) {
   return j;
 }
 
+let toastT = 0;
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 4500);
+}
+
+// ---- layout: views, sidebar drawer / collapse, right panel ----
 function show(view) {
+  state.view = view;
   for (const v of ["login", "home", "chat"]) $(v).hidden = v !== view;
-  $("back").hidden = view !== "chat";
+  document.body.classList.toggle("anon", view === "login");
+  document.body.classList.toggle("in-chat", view === "chat");
+  if (view !== "chat") { $("title").textContent = view === "home" ? "New session" : "Maestro"; setPanel(false, true); }
+  $("panel-toggle").hidden = view !== "chat";
+  $("title-btn").classList.toggle("static", view !== "chat");
 }
 function showLogin() { show("login"); if (state.es) { state.es.close(); state.es = null; } }
+
+const body = document.body;
+function setDrawer(open) { body.classList.toggle("sb-open", open); syncBackdrop(); }
+function syncBackdrop() {
+  const overlayPanel = body.classList.contains("panel-open") && window.matchMedia("(max-width: 1100px)").matches;
+  $("backdrop").hidden = !(body.classList.contains("sb-open") && isNarrow()) && !overlayPanel;
+}
+$("open-sidebar").onclick = () => {
+  if (isNarrow()) setDrawer(!body.classList.contains("sb-open"));
+  else { body.classList.remove("sb-collapsed"); store.set("sbCollapsed", ""); }
+};
+$("sb-collapse").onclick = () => {
+  if (isNarrow()) setDrawer(false);
+  else { body.classList.add("sb-collapsed"); store.set("sbCollapsed", "1"); }
+};
+if (store.get("sbCollapsed")) body.classList.add("sb-collapsed");
+$("backdrop").onclick = () => { setDrawer(false); setPanel(false, true); };
+function setPanel(open, keepPref) {
+  body.classList.toggle("panel-open", open);
+  $("panel").hidden = !open;
+  $("panel-toggle").setAttribute("aria-pressed", String(open));
+  if (!keepPref && !window.matchMedia("(max-width: 1100px)").matches) store.set("panelOpen", open ? "1" : "");
+  syncBackdrop();
+}
+$("panel-toggle").onclick = () => setPanel(!body.classList.contains("panel-open"));
+$("panel-close").onclick = () => setPanel(false);
+window.addEventListener("resize", syncBackdrop);
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("fsb").hidden) return closeFsb();
+  closeMenu(); closePops(); $("quota-pop").hidden = true; setDrawer(false);
+});
+
+// Keep the app exactly as tall as the visual viewport so the composer stays above the on-screen keyboard.
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const fit = () => { document.documentElement.style.setProperty("--app-h", vv.height + "px"); if (vv.offsetTop === 0) window.scrollTo(0, 0); };
+  vv.addEventListener("resize", fit); fit();
+}
+
+// ---- floating menu (title chevron, composer "+", row "...") ----
+function openMenu(anchor, items) {
+  const m = $("menu"); m.textContent = "";
+  for (const it of items) {
+    if (!it) continue;
+    const b = el("button", it.danger ? "danger" : "", it.label); b.type = "button"; b.setAttribute("role", "menuitem");
+    b.onclick = (ev) => { ev.stopPropagation(); closeMenu(); it.run(); };
+    m.append(b);
+  }
+  m.hidden = false;
+  const r = anchor.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
+  const left = Math.max(8, Math.min(r.left, window.innerWidth - mw - 8));
+  const below = r.bottom + 6 + mh < window.innerHeight;
+  m.style.left = left + "px";
+  m.style.top = (below ? r.bottom + 6 : Math.max(8, r.top - mh - 6)) + "px";
+  m._anchor = anchor;
+}
+function closeMenu() { $("menu").hidden = true; }
+document.addEventListener("click", (ev) => {
+  const m = $("menu");
+  if (!m.hidden && !m.contains(ev.target) && !(m._anchor && m._anchor.contains(ev.target))) closeMenu();
+  const qp = $("quota-pop");
+  if (!qp.hidden && !qp.contains(ev.target) && !ev.target.closest(".quota")) qp.hidden = true;
+  for (const id of ["pop-cwd", "pop-name"]) {
+    const p = $(id);
+    if (!p.hidden && !p.contains(ev.target) && !ev.target.closest("#chip-cwd, #chip-name") && $("fsb").hidden) p.hidden = true;
+  }
+});
+
+function sessionActions(s) {
+  return [
+    s.role === "chat" && { label: s.dev_mode ? "Disable dev mode" : "Enable dev mode", run: () => toggleDev(s.id) },
+    { label: "Stop process", run: () => stopSession(s.id) },
+    s.id === state.current && { label: "Session info", run: () => setPanel(true) },
+    { label: "Copy session id", run: () => copyText(s.id).then((ok) => toast(ok ? "Session id copied" : "Copy failed")) },
+  ];
+}
+async function toggleDev(id) {
+  const s = state.sessions.get(id);
+  if (!confirm(`${s.dev_mode ? "Disable" : "Enable"} dev mode? The process restarts and resumes on the next message.`)) return;
+  try { const n = await api("POST", `/api/sessions/${id}/dev-mode`, { enabled: !s.dev_mode }); state.sessions.set(id, { ...s, ...n }); renderHead(); renderSessions(); }
+  catch (e) { toast(e.message); }
+}
+function stopSession(id) { api("POST", `/api/sessions/${id}/stop`).catch((e) => toast(e.message)); }
+$("title-btn").onclick = () => { const s = state.sessions.get(state.current); if (s && state.view === "chat") openMenu($("title-btn"), sessionActions(s)); };
+$("plus").onclick = () => { const s = state.sessions.get(state.current); if (s) openMenu($("plus"), sessionActions(s)); };
+$("dev-toggle").onclick = () => toggleDev(state.current);
+$("stop").onclick = () => stopSession(state.current);
 
 // ---- login (token may arrive once in the URL fragment, which is never sent to the server) ----
 $("login-form").onsubmit = async (ev) => { ev.preventDefault(); await login($("token").value); };
@@ -29,55 +690,135 @@ async function login(token) {
   catch (e) { $("login-err").textContent = e.message; }
 }
 
-// ---- top bar ----
+// ---- quota chip + awaiting count ----
 function pct(x) { return x == null ? "--" : Math.round(x * 100) + "%"; }
-// Quota icon: whichever agents have reported windows; the label names the agent with the highest use.
 function renderQuota() {
   const agents = Object.keys(state.quota || {}).filter((a) => state.quota[a] && state.quota[a].windows && state.quota[a].windows.length);
   let top = null;
   for (const a of agents) for (const w of state.quota[a].windows) if (!top || w.used > top.used) top = { agent: a, used: w.used };
-  const b = $("quota");
-  b.textContent = top ? `${AGENT_LABEL[top.agent] || top.agent} ${pct(top.used)}` : "--";
-  b.className = "quota" + (top && top.used >= 0.95 ? " red" : top && top.used >= 0.8 ? " yellow" : "");
-  const pop = $("quota-pop");
-  pop.textContent = "";
-  if (!agents.length) { pop.append(el("div", null, "No usage-limit data received yet.")); return; }
+  for (const b of [$("quota"), $("quota-top")]) {
+    b.textContent = top ? `${AGENT_LABEL[top.agent] || top.agent} ${pct(top.used)}` : "--";
+    b.className = b.className.replace(/\s*\b(red|yellow)\b/g, "") + (top && top.used >= 0.95 ? " red" : top && top.used >= 0.8 ? " yellow" : "");
+  }
+  const pop = $("quota-pop"); pop.textContent = "";
+  pop.append(el("div", "pop-title", "Usage limits"));
+  if (!agents.length) { pop.append(el("div", "note", "No usage-limit data received yet.")); return; }
   for (const a of agents) {
     const q = state.quota[a];
-    pop.append(el("div", null, AGENT_LABEL[a] || a));
+    pop.append(el("div", "pop-agent", AGENT_LABEL[a] || a));
     for (const w of q.windows) {
-      const reset = w.resetsAt ? ` (resets ${new Date((typeof w.resetsAt === "number" && w.resetsAt < 1e12 ? w.resetsAt * 1000 : w.resetsAt)).toLocaleString()})` : "";
-      pop.append(el("div", "note", `${w.name}: ${pct(w.used)}${reset}`));
+      const reset = w.resetsAt ? `resets ${new Date((typeof w.resetsAt === "number" && w.resetsAt < 1e12 ? w.resetsAt * 1000 : w.resetsAt)).toLocaleString()}` : "";
+      const row = el("div", "qrow");
+      const bar = el("div", "qbar"); const fill = el("span", w.used >= 0.95 ? "red" : w.used >= 0.8 ? "yellow" : "");
+      fill.style.width = Math.min(100, Math.max(0, (w.used || 0) * 100)) + "%"; bar.append(fill);
+      row.append(el("span", "qname", w.name), el("span", "qpct", pct(w.used)), bar);
+      if (reset) row.append(el("div", "note", reset));
+      pop.append(row);
     }
     if (q.status || q.reached) pop.append(el("div", "note", `status: ${q.reached || q.status}`));
   }
 }
-$("quota").onclick = () => { $("quota-pop").hidden = !$("quota-pop").hidden; };
+for (const id of ["quota", "quota-top"]) $(id).onclick = (ev) => {
+  const pop = $("quota-pop"); pop.hidden = !pop.hidden;
+  if (pop.hidden) return;
+  const r = ev.currentTarget.getBoundingClientRect();
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + "px";
+  pop.style.top = (r.top - h - 8 > 8 && r.top > window.innerHeight / 2 ? r.top - h - 8 : r.bottom + 8) + "px";
+};
 function renderAwaiting() {
   const n = state.approvals.length;
   $("awaiting").hidden = n === 0; $("awaiting").textContent = String(n);
   document.title = (n ? `(${n}) ` : "") + "Maestro";
 }
 
-// ---- home ----
-function renderSessions() {
-  const ul = $("sessions"); ul.textContent = "";
-  const waiting = new Set(state.approvals.map((a) => a.sessionId));
-  const list = [...state.sessions.values()].sort((a, b) =>
-    (waiting.has(b.id) - waiting.has(a.id)) || (b.updated_at > a.updated_at ? 1 : -1));
-  for (const s of list) {
-    const li = el("li", waiting.has(s.id) ? "awaiting" : "");
-    const top = el("div"); top.append(el("b", null, s.name + " "), agentBadge(s.agent), " ", el("span", "status " + s.status, statusLabel(s)));
-    li.append(top, el("div", "meta", `${s.cwd} - ${s.model || "default model"} - ${s.role === "worker" ? "worker" : s.dev_mode ? "dev" : "chat"} - ctx ${s.context_tokens ?? "-"} tok`));
-    li.onclick = () => openSession(s.id);
-    ul.append(li);
-  }
-  if (!list.length) ul.append(el("li", "meta", "No sessions yet."));
-}
+// ---- sidebar: session list ----
 function statusLabel(s) {
   const r = s.runtime || {};
-  if (s.status === "queued" && r.queue_position) return `queued #${r.queue_position}`;
-  return s.status;
+  if (s.status === "queued" && r.queue_position) return `Queued #${r.queue_position}`;
+  return STATUS_LABEL[s.status] || s.status;
+}
+function statusIcon(status, waiting) {
+  const st = waiting ? "awaiting_input" : status;
+  const i = el("span", "st st-" + st); i.title = STATUS_LABEL[st] || st;
+  return i;
+}
+function sessionRow(s, waiting) {
+  const li = el("li", "sb-row" + (s.id === state.current ? " active" : "") + (waiting ? " awaiting" : ""));
+  const b = el("button", "sb-open"); b.type = "button";
+  b.title = `${s.name}\n${s.cwd}\n${AGENT_LABEL[s.agent] || s.agent} · ${s.model || "default model"} · ${roleLabel(s)} · ${statusLabel(s)}`;
+  const t = el("span", "sb-title", s.name);
+  b.append(t);
+  if (s.agent === "codex") b.append(el("span", "sb-tag", "codex"));
+  b.append(statusIcon(s.status, waiting));
+  b.onclick = () => { location.hash = "s=" + s.id; if (isNarrow()) setDrawer(false); };
+  const more = el("button", "sb-more"); more.type = "button"; more.setAttribute("aria-label", "Session actions"); more.append(icon("more"));
+  more.onclick = (ev) => { ev.stopPropagation(); openMenu(more, sessionActions(s)); };
+  li.append(b, more);
+  return li;
+}
+function roleLabel(s) { return s.role === "worker" ? "worker" : s.role === "maestro" ? "maestro" : s.dev_mode ? "chat · dev" : "chat"; }
+function renderSessions() {
+  const waiting = new Set(state.approvals.map((a) => a.sessionId));
+  const list = [...state.sessions.values()].sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1));
+  const aw = list.filter((s) => waiting.has(s.id) || s.status === "awaiting_input");
+  const ulA = $("sessions-await"), ul = $("sessions");
+  ulA.textContent = ""; ul.textContent = "";
+  for (const s of aw) ulA.append(sessionRow(s, true));
+  $("grp-await").hidden = aw.length === 0; $("await-n").textContent = String(aw.length);
+  for (const s of list) if (!aw.includes(s)) ul.append(sessionRow(s, false));
+  if (!list.length) ul.append(el("li", "sb-empty", "No sessions yet."));
+}
+for (const gh of document.querySelectorAll(".sb-gh")) gh.onclick = () => {
+  const open = gh.getAttribute("aria-expanded") !== "true";
+  gh.setAttribute("aria-expanded", String(open)); gh.nextElementSibling.hidden = !open;
+};
+
+// ---- history search (FTS) ----
+$("nav-search").onclick = () => {
+  const f = $("search-form"), open = f.hidden;
+  f.hidden = !open; $("nav-search").setAttribute("aria-expanded", String(open));
+  if (open) $("search-q").focus(); else { $("search-q").value = ""; runSearch(); }
+};
+let searchT = 0, searchN = 0;
+$("search-q").addEventListener("input", () => { clearTimeout(searchT); searchT = setTimeout(runSearch, 250); });
+$("search-form").onsubmit = (ev) => { ev.preventDefault(); clearTimeout(searchT); runSearch(); };
+async function runSearch() {
+  const q = $("search-q").value.trim(), ul = $("search-results"), mine = ++searchN;
+  $("sb-groups").hidden = !!q; ul.hidden = !q;
+  if (!q) return;
+  try {
+    const rows = await api("GET", "/api/search?q=" + encodeURIComponent(q) + "&limit=20");
+    if (mine !== searchN) return;
+    ul.textContent = "";
+    if (!rows.length) ul.append(el("li", "sb-empty", "No matches."));
+    for (const r of rows) {
+      const li = el("li"), b = el("button", "res"); b.type = "button";
+      b.append(el("span", "res-meta", `${r.session_name} · ${AGENT_LABEL[r.agent] || r.agent} · ${r.kind} · ${new Date(r.ts).toLocaleString()}`), el("span", "res-snip", r.snippet));
+      b.onclick = () => { if (state.sessions.has(r.session_id)) { location.hash = "s=" + r.session_id; if (isNarrow()) setDrawer(false); } };
+      li.append(b); ul.append(li);
+    }
+  } catch (e) { if (mine === searchN) { ul.textContent = ""; ul.append(el("li", "sb-empty err", e.message)); } }
+}
+
+// ---- new session ----
+$("nav-new").onclick = () => { location.hash = "new"; if (isNarrow()) setDrawer(false); };
+$("brand").onclick = (ev) => { ev.preventDefault(); $("nav-new").onclick(); };
+const OTHER = "__other__";
+let modelsReq = 0;
+function selText(sel) { const o = sel.options[sel.selectedIndex]; return o ? (o.dataset.short || o.textContent) : ""; }
+function syncChips() {
+  $("agent-val").textContent = selText($("new-agent"));
+  $("role-val").textContent = $("new-role").value === "worker" ? "Worker" : "Chat";
+  $("model-val").textContent = $("new-model").value === OTHER ? ($("new-model-other").value.trim() || "Custom model") : selText($("new-model"));
+  const cwd = $("new-cwd").value.trim();
+  $("chip-cwd-val").textContent = cwd ? (cwd.split("/").filter(Boolean).pop() || "/") : "Choose folder";
+  $("chip-cwd").title = cwd || "Project directory";
+  $("chip-cwd").classList.toggle("need", !cwd);
+  const nm = $("new-name").value.trim();
+  $("chip-name-val").textContent = nm || "Name";
+  $("chip-name").classList.toggle("set", !!nm);
+  $("new-dev-row").classList.toggle("on", $("new-dev").checked);
 }
 // Codex: worker only (no verified hard tool block, design §6.0/§13.2); the daemon refuses chat as well.
 function syncNewForm() {
@@ -87,210 +828,197 @@ function syncNewForm() {
   if (codex) $("new-role").value = "worker";
   $("new-role-note").hidden = !codex;
   $("new-dev-row").hidden = $("new-role").value !== "chat";
+  syncChips();
   loadModels($("new-agent").value);
 }
-// Model dropdown: repopulated per agent from /api/models; last choice per agent remembered; "Other..." = custom id.
-const OTHER = "__other__";
-let modelsReq = 0;
 function modelValue() { const v = $("new-model").value; return v === OTHER ? $("new-model-other").value.trim() : v; }
-function syncOther() { $("new-model-other-row").hidden = $("new-model").value !== OTHER; }
+function syncOther() { $("new-model-other-row").hidden = $("new-model").value !== OTHER; syncChips(); }
 async function loadModels(agent) {
   const sel = $("new-model"), note = $("new-model-note"), mine = ++modelsReq;
-  let saved = ""; try { saved = localStorage.getItem("model:" + agent) || ""; } catch {}
+  const saved = store.get("model:" + agent);
   let list = { models: [] };
   try { list = await api("GET", "/api/models?agent=" + agent); } catch (e) { list = { models: [], error: e.message }; }
   if (mine !== modelsReq) return; // agent changed meanwhile
   sel.textContent = "";
+  const opt = (text, value, short) => { const o = new Option(text, value); o.dataset.short = short; return o; };
   const def = list.models.find((m) => m.isDefault);
-  const hasEmpty = list.models.some((m) => m.id === "");
-  if (!hasEmpty) sel.append(new Option("Default" + (def ? " (" + def.label + ")" : ""), ""));
-  for (const m of list.models) sel.append(new Option(m.label + (m.isDefault ? " (default)" : "") + (m.id && m.id !== m.label ? " - " + m.id : ""), m.id));
-  sel.append(new Option("Other\u2026 (custom id)", OTHER));
-  note.hidden = !list.error; note.textContent = list.error ? list.error + " Use Default or Other\u2026." : "";
+  if (!list.models.some((m) => m.id === "")) sel.append(opt("Default" + (def ? " (" + def.label + ")" : ""), "", "Default"));
+  for (const m of list.models) sel.append(opt(m.label + (m.isDefault ? " (default)" : "") + (m.id && m.id !== m.label ? " - " + m.id : ""), m.id, m.label));
+  sel.append(opt("Other… (custom id)", OTHER, "Other…"));
+  note.hidden = !list.error; note.textContent = list.error ? list.error + " Use Default or Other…." : "";
   const known = [...sel.options].some((o) => o.value === saved);
   sel.value = known ? saved : "";
   if (saved && !known && saved !== OTHER) { sel.value = OTHER; $("new-model-other").value = saved; }
   syncOther();
 }
 $("new-model").onchange = syncOther;
+$("new-model-other").addEventListener("input", syncChips);
 $("new-agent").onchange = syncNewForm; $("new-role").onchange = syncNewForm;
+$("new-dev").onchange = syncChips;
+$("new-name").addEventListener("input", syncChips);
+$("new-cwd").addEventListener("input", syncChips);
+function closePops() { $("pop-cwd").hidden = true; $("pop-name").hidden = true; }
+function togglePop(id, focus) {
+  const p = $(id), open = p.hidden; closePops(); p.hidden = !open;
+  if (open && focus && !isTouch()) $(focus).focus();
+  if (open && id === "pop-cwd") renderRecentDirs();
+}
+$("chip-cwd").onclick = () => togglePop("pop-cwd", "new-cwd");
+$("chip-name").onclick = () => togglePop("pop-name", "new-name");
+$("cwd-done").onclick = closePops; $("name-done").onclick = closePops;
+for (const id of ["new-cwd", "new-name"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); closePops(); } });
+function renderRecentDirs() {
+  const seen = new Set(), dirs = [];
+  const last = store.get("lastCwd"); if (last) { seen.add(last); dirs.push(last); }
+  for (const s of [...state.sessions.values()].sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1))) {
+    if (!seen.has(s.cwd)) { seen.add(s.cwd); dirs.push(s.cwd); }
+    if (dirs.length >= 6) break;
+  }
+  const ul = $("recent-dirs"); ul.textContent = "";
+  $("recent-h").hidden = !dirs.length;
+  for (const d of dirs) {
+    const b = el("button", "recent-dir"); b.type = "button"; b.title = d;
+    b.append(icon("folder"), el("span", "rd-name", d.split("/").filter(Boolean).pop() || "/"), el("span", "rd-path", "\u200e" + d));
+    b.onclick = () => { $("new-cwd").value = d; syncChips(); closePops(); };
+    const li = el("li"); li.append(b); ul.append(li);
+  }
+}
+function newSubmitState() { $("new-send").classList.toggle("ready", !!$("new-cwd").value.trim()); }
+$("new-cwd").addEventListener("input", newSubmitState);
+$("new-msg").addEventListener("input", () => autosize($("new-msg")));
+$("new-msg").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isTouch()) { e.preventDefault(); $("new-form").requestSubmit(); } });
 $("new-form").onsubmit = async (ev) => {
   ev.preventDefault();
+  const cwd = $("new-cwd").value.trim();
+  if (!cwd) { $("new-err").textContent = "Choose a project directory first."; togglePop("pop-cwd", "new-cwd"); return; }
+  const btn = $("new-send"); btn.disabled = true;
   try {
-    const role = $("new-role").value;
-    const s = await api("POST", "/api/sessions", { cwd: $("new-cwd").value.trim(), name: $("new-name").value.trim() || undefined,
-      model: modelValue() || undefined, agent: $("new-agent").value, role, devMode: role === "chat" && $("new-dev").checked });
-    try { localStorage.setItem("lastCwd", $("new-cwd").value.trim()); localStorage.setItem("model:" + $("new-agent").value, modelValue()); } catch {}
-    state.sessions.set(s.id, s); $("new-err").textContent = ""; openSession(s.id);
+    const role = $("new-role").value, agent = $("new-agent").value;
+    const s = await api("POST", "/api/sessions", { cwd, name: $("new-name").value.trim() || undefined,
+      model: modelValue() || undefined, agent, role, devMode: role === "chat" && $("new-dev").checked });
+    store.set("lastCwd", cwd); store.set("model:" + agent, modelValue());
+    state.sessions.set(s.id, s); $("new-err").textContent = "";
+    const text = $("new-msg").value;
+    $("new-msg").value = ""; $("new-name").value = ""; syncChips(); autosize($("new-msg"));
+    location.hash = "s=" + s.id;
+    if (text.trim()) await api("POST", `/api/sessions/${s.id}/messages`, { text }).catch((e) => toast(e.message));
   } catch (e) { $("new-err").textContent = e.message; }
-};
-
-// ---- history search (FTS) ----
-$("search-form").onsubmit = async (ev) => {
-  ev.preventDefault();
-  const q = $("search-q").value.trim(); const ul = $("search-results");
-  if (!q) { ul.hidden = true; return; }
-  try {
-    const rows = await api("GET", "/api/search?q=" + encodeURIComponent(q) + "&limit=20");
-    ul.textContent = ""; ul.hidden = false;
-    if (!rows.length) ul.append(el("li", "meta", "No matches."));
-    for (const r of rows) {
-      const li = el("li"); li.append(el("div", "meta", `${r.session_name} (${AGENT_LABEL[r.agent] || r.agent}) - ${r.kind} - ${new Date(r.ts).toLocaleString()}`), el("div", null, r.snippet));
-      li.onclick = () => { if (state.sessions.has(r.session_id)) openSession(r.session_id); };
-      ul.append(li);
-    }
-  } catch (e) { ul.hidden = false; ul.textContent = e.message; }
+  finally { btn.disabled = false; }
 };
 
 // ---- directory browser ----
 const fsb = { cur: null };
 function fsbLoad(p) {
-  const hid = $("fsb-hidden").checked ? "1" : "";
-  const q = new URLSearchParams(); if (p) q.set("path", p); if (hid) q.set("hidden", "1");
+  const q = new URLSearchParams(); if (p) q.set("path", p); if ($("fsb-hidden").checked) q.set("hidden", "1");
   return api("GET", "/api/fs/dirs?" + q).then((d) => {
-    fsb.cur = d; $("fsb-err").textContent = "";
+    fsb.cur = d; $("fsb-err").textContent = ""; $("fsb-path").textContent = "\u200e" + d.path;
     const crumbs = $("fsb-crumbs"); crumbs.textContent = "";
     const rel = d.path.slice(d.root.length).split("/").filter(Boolean);
     const crumbTo = (label, target, last) => {
+      if (crumbs.children.length) crumbs.append(el("span", "crumb-sep", "/"));
       const b = el("button", "crumb" + (last ? " cur" : ""), label); b.type = "button";
       b.onclick = () => fsbGo(target); crumbs.append(b);
     };
     let acc = d.root;
     crumbTo(d.root === "/" ? "/" : d.root.split("/").pop(), d.root, rel.length === 0);
     rel.forEach((seg, i) => { acc = (acc === "/" ? "" : acc) + "/" + seg; crumbTo(seg, acc, i === rel.length - 1); });
+    crumbs.scrollLeft = crumbs.scrollWidth;
     const ul = $("fsb-list"); ul.textContent = "";
-    if (d.parent) {
-      const li = el("li", "up", ".. (up)"); li.onclick = () => fsbGo(d.parent); ul.append(li);
-    }
-    for (const e of d.entries) {
-      const li = el("li", null, ""); li.append(el("span", "nm", e.name));
-      if (e.isGitRepo) li.append(el("span", "git", "git"));
-      li.onclick = () => fsbGo(e.path); ul.append(li);
-    }
+    const item = (cls, label, onclick, extra) => {
+      const li = el("li"); const b = el("button", "fsb-item " + cls); b.type = "button";
+      b.append(icon(cls === "up" ? "up" : "folder"), el("span", "nm", label)); if (extra) b.append(extra);
+      b.onclick = onclick; li.append(b); ul.append(li);
+    };
+    if (d.parent) item("up", "..", () => fsbGo(d.parent));
+    for (const e of d.entries) item("dir", e.name, () => fsbGo(e.path), e.isGitRepo ? el("span", "git", "git") : null);
     if (!d.entries.length) ul.append(el("li", "empty", "No subfolders"));
     if (d.truncated) ul.append(el("li", "empty", "List truncated (first 500)"));
+    ul.scrollTop = 0;
   });
 }
 function fsbGo(p) { fsbLoad(p).catch((e) => { $("fsb-err").textContent = e.message; }); }
 $("browse").onclick = () => {
-  let start = $("new-cwd").value.trim(), last = "";
-  try { last = localStorage.getItem("lastBrowse") || ""; } catch {}
-  $("fsb").hidden = false; document.body.style.overflow = "hidden";
+  const start = $("new-cwd").value.trim(), last = store.get("lastBrowse");
+  $("fsb").hidden = false; document.body.classList.add("modal");
   fsbLoad(start.startsWith("/") ? start : last).catch(() => fsbLoad("").catch((e) => { $("fsb-err").textContent = e.message; }));
 };
-$("fsb-close").onclick = () => { $("fsb").hidden = true; document.body.style.overflow = ""; };
+function closeFsb() { $("fsb").hidden = true; document.body.classList.remove("modal"); }
+$("fsb-close").onclick = closeFsb;
+$("fsb").addEventListener("click", (e) => { if (e.target === $("fsb")) closeFsb(); });
 $("fsb-hidden").onchange = () => fsbGo(fsb.cur && fsb.cur.path);
 $("fsb-pick").onclick = () => {
   if (!fsb.cur) return;
-  $("new-cwd").value = fsb.cur.path;
-  try { localStorage.setItem("lastBrowse", fsb.cur.path); } catch {}
-  $("fsb-close").onclick();
+  $("new-cwd").value = fsb.cur.path; store.set("lastBrowse", fsb.cur.path);
+  syncChips(); newSubmitState(); closeFsb(); closePops();
 };
 
 // ---- chat ----
+function isPending(sessionId, requestId) { return state.approvals.some((a) => a.sessionId === sessionId && a.requestId === requestId); }
+const conv = createConversation($("log-inner"), {
+  isPending,
+  cwd: () => (state.sessions.get(state.current) || {}).cwd,
+  answer: (sid, rid, allow) => api("POST", `/api/sessions/${sid}/permissions/${encodeURIComponent(rid)}`, { allow }),
+  onError: (e) => toast(e.message),
+  onDenial: addDenial,
+});
+const busy = (s) => s && ["running", "waking", "awaiting_input"].includes(s.status);
+
+function kv(dl, k, v, mono) {
+  if (v == null || v === "") return;
+  dl.append(el("dt", null, k)); const dd = el("dd", mono ? "mono" : null, (mono ? "\u200e" : "") + String(v)); dd.title = String(v); dl.append(dd);
+}
 function renderHead() {
   const s = state.sessions.get(state.current); if (!s) return;
   $("title").textContent = s.name;
   const t = s.toolset || {};
+  // status row under the composer
+  const sr = $("status-row"); sr.textContent = "";
+  sr.append(el("span", "agent " + (s.agent || "claude"), AGENT_LABEL[s.agent] || "Claude"));
+  const part = (txt, cls) => { sr.append(el("span", "sep", "·"), el("span", cls || null, txt)); };
+  part(s.model || "default model");
+  part(roleLabel(s));
+  part(`ctx ${s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"} tok`);
+  part(statusLabel(s), "stt stt-" + s.status);
+  // right panel
+  const env = $("pn-env"); env.textContent = "";
+  kv(env, "Directory", s.cwd, true);
+  kv(env, "Project", s.project_name);
+  kv(env, "Agent", AGENT_LABEL[s.agent] || s.agent);
+  kv(env, "Model", s.model || "default");
+  kv(env, "Role", t.role || s.role);
+  kv(env, "Profile", t.profile);
+  if ((t.role || s.role) === "chat") kv(env, "Dev mode", t.dev_mode ? "on" : "off");
+  if (t.sandbox) { kv(env, "Sandbox", t.sandbox); kv(env, "Approvals", t.approval_policy || "?"); }
+  kv(env, "Status", statusLabel(s));
+  kv(env, "Session", s.id, true);
+  const ctx = $("pn-ctx"); ctx.textContent = "";
+  ctx.append(el("div", "big-num", s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"), el("div", "muted small", "tokens in context (last turn)"));
   const tools = t.init_tools ? (t.init_tools.length ? t.init_tools.join(", ") : "none") : `${(t.configured_tools || []).join(", ") || "none"}${s.agent === "codex" ? "" : " (configured; not started yet)"}`;
-  const ts = $("toolset"); ts.textContent = "";
-  ts.append("role ", el("b", null, t.role || "chat"), " - profile ", el("b", null, t.profile || "chat"));
-  if (t.role === "chat") ts.append(" - dev mode ", el("b", null, t.dev_mode ? "on" : "off"));
-  if (t.sandbox) ts.append(" - sandbox ", el("b", null, t.sandbox), " - approvals ", el("b", null, t.approval_policy || "?"));
-  ts.append(" - tools: ", el("b", null, tools), " - MCP: ", el("b", null, (t.mcp_servers || []).join(", ") || "none"));
+  const pt = $("pn-tools"); pt.textContent = "";
+  pt.append(el("div", null, tools), el("div", "muted small", "MCP: " + ((t.mcp_servers || []).join(", ") || "none")));
   const u = s.total_usage;
-  $("usage").textContent = u ? `context ${s.context_tokens ?? "-"} tok - total in ${u.input_tokens} / out ${u.output_tokens} / cache read ${u.cache_read_input_tokens} / cache write ${u.cache_creation_input_tokens} - ${u.turns} turns - list-price est $${(u.est_cost_usd_list || 0).toFixed(4)}` : "no usage yet";
+  $("usage").textContent = u ? `in ${u.input_tokens} / out ${u.output_tokens} / cache read ${u.cache_read_input_tokens} / cache write ${u.cache_creation_input_tokens} · ${u.turns} turns · list-price est $${(u.est_cost_usd_list || 0).toFixed(4)}` : "No usage yet.";
   $("dev-toggle").textContent = s.dev_mode ? "Disable dev mode" : "Enable dev mode";
   $("dev-toggle").hidden = s.role !== "chat";
-  const ab = $("sess-agent"); ab.className = "agent " + (s.agent || "claude"); ab.textContent = AGENT_LABEL[s.agent] || "Claude";
-  $("sess-status").textContent = statusLabel(s); $("sess-status").className = "status " + s.status;
+  // working indicator + send/stop button
+  const r = s.runtime || {};
+  const label = s.status === "waking" ? "Waking…" : s.status === "queued" ? `Queued${r.queue_position ? " #" + r.queue_position : ""}…` : "Working…";
+  conv.setWorking(["running", "waking", "queued"].includes(s.status), label);
+  if (!busy(s)) conv.settle();
+  syncSend();
 }
-$("dev-toggle").onclick = async () => {
+function syncSend() {
   const s = state.sessions.get(state.current);
-  if (!confirm(`${s.dev_mode ? "Disable" : "Enable"} dev mode? The process restarts and resumes on the next message.`)) return;
-  try { state.sessions.set(s.id, await api("POST", `/api/sessions/${s.id}/dev-mode`, { enabled: !s.dev_mode })); renderHead(); }
-  catch (e) { alert(e.message); }
-};
-$("stop").onclick = () => api("POST", `/api/sessions/${state.current}/stop`).catch((e) => alert(e.message));
-
-function scrollDown() { const l = $("log"); if (l.scrollHeight - l.scrollTop - l.clientHeight < 200) l.scrollTop = l.scrollHeight; }
-function toolBlock(label, obj) {
-  const d = el("details", "tool"); d.append(el("summary", null, label), el("pre", null, typeof obj === "string" ? obj : JSON.stringify(obj, null, 2)));
-  return d;
-}
-function isPending(sessionId, requestId) { return state.approvals.some((a) => a.sessionId === sessionId && a.requestId === requestId); }
-
-function renderApproval(sessionId, p, live) {
-  const r = p.request || {};
-  const card = el("div", "approval"); card.dataset.req = p.request_id;
-  card.append(el("div", null, `Permission request: ${r.tool_name}${r.agent_id ? " (subagent)" : ""}`));
-  if (r.description) card.append(el("div", "note", r.description));
-  card.append(el("pre", null, JSON.stringify(r.input, null, 2)));
-  // live events arrive before the 'approvals' list update, so trust them; history uses the pending list
-  if (live || isPending(sessionId, p.request_id)) {
-    const row = el("div", "row");
-    const allow = el("button", "allow", "Allow"), deny = el("button", "deny", "Deny");
-    const answer = async (ok) => {
-      allow.disabled = deny.disabled = true;
-      try { await api("POST", `/api/sessions/${sessionId}/permissions/${encodeURIComponent(p.request_id)}`, { allow: ok }); }
-      catch (e) { alert(e.message); allow.disabled = deny.disabled = false; }
-    };
-    allow.onclick = () => answer(true); deny.onclick = () => answer(false);
-    row.append(allow, deny); card.append(row);
-  } else card.classList.add("done");
-  return card;
+  const has = !!$("msg").value.trim();
+  const stop = !has && busy(s);
+  const b = $("send");
+  b.classList.toggle("stop", stop); b.classList.toggle("ready", has);
+  b.disabled = !has && !stop;
+  b.setAttribute("aria-label", stop ? "Stop process" : "Send"); b.title = stop ? "Stop process" : "Send";
 }
 
-function renderEvent(e, live) {
-  const log = $("log"); const p = JSON.parse(e.payload);
-  const sub = e.parent_tool_use_id || e.agent_id ? " [subagent]" : "";
-  switch (e.kind) {
-    case "user_msg": log.append(el("div", "msg user", p.text)); break;
-    case "assistant_msg":
-      if (state.streamEl) { state.streamEl.remove(); state.streamEl = null; }
-      log.append(el("div", "msg assistant", p.text)); break;
-    case "subagent": log.append(el("div", "note", `subagent: ${p.text || p.subtype || ""} ${p.description || ""}`)); break;
-    case "tool_use": log.append(toolBlock(`tool call: ${p.name}${sub}`, p.input)); break;
-    case "tool_result": log.append(toolBlock(`tool result${p.is_error ? " (error)" : ""}${sub}`, p.content)); break;
-    case "approval_req": log.append(renderApproval(e.session_id, p, live)); break;
-    case "approval_resp": {
-      const card = log.querySelector(`.approval[data-req="${CSS.escape(p.request_id)}"]`);
-      if (card) { card.classList.add("done"); const row = card.querySelector(".row"); if (row) row.remove(); }
-      log.append(el("div", "note", `${p.behavior === "allow" ? "Allowed" : "Denied"}: ${p.tool_name}`));
-      break;
-    }
-    case "usage": {
-      const u = p.usage || {};
-      if (p.codex_token_usage) {
-        log.append(el("div", "note", `turn done (${p.subtype}) - in ${u.input_tokens ?? 0}, out ${u.output_tokens ?? 0}, cached ${u.cache_read_input_tokens ?? 0}`));
-        break;
-      }
-      log.append(el("div", "note", `turn done (${p.subtype}) - in ${u.input_tokens ?? 0}, out ${u.output_tokens ?? 0}, cache read ${u.cache_read_input_tokens ?? 0}, cache write ${u.cache_creation_input_tokens ?? 0}` +
-        (p.permission_denials && p.permission_denials.length ? ` - ${p.permission_denials.length} denied` : "")));
-      for (const d of p.permission_denials || []) addDenial(`${d.tool_name} ${JSON.stringify(d.tool_input || {})}`);
-      break;
-    }
-    case "status":
-      if (p.init && p.agent === "codex") log.append(el("div", "note", `codex thread ${p.resumed ? "resumed" : "started"} - model ${p.model || "?"} - sandbox ${p.sandbox && p.sandbox.type || JSON.stringify(p.sandbox)} - approvals ${p.approvalPolicy || "?"}`));
-      else if (p.init) log.append(el("div", "note", `claude init - model ${p.model} - tools: ${(p.tools || []).join(", ") || "none"} - MCP servers: ${(p.mcp_servers || []).length}`));
-      else if (p.lifecycle) log.append(el("div", "note", `${p.lifecycle}${p.reason ? " (" + p.reason + ")" : ""}${p.lifecycle === "waking" && p.context_tokens ? " - context " + p.context_tokens + " tok" : ""}${p.position ? " - position " + p.position : ""}`));
-      else if (p.process) log.append(el("div", "note", `process ${p.process}${p.code != null ? " (code " + p.code + ")" : ""}${p.args && p.args.includes("--resume") ? " with --resume" : ""}${p.reason ? " - " + p.reason : ""}`));
-      else if (p.thread) log.append(el("div", "note", `codex thread ${p.thread}${p.reason ? " - " + p.reason : ""}`));
-      else if (p.appserver) log.append(el("div", "note", `codex app-server ${p.appserver}${p.thread ? " - thread " + p.thread : ""}`));
-      else if (p.dev_mode != null) log.append(el("div", "note", `dev mode ${p.dev_mode ? "on" : "off"} - ${p.note}`));
-      break;
-    case "error": {
-      const f = !p.stderr && !p.parse_error && window.MaestroErr && window.MaestroErr.format(p);
-      if (f) {
-        const d = el("div", "note error", f.line);
-        const det = el("details", "err-details"); det.append(el("summary", null, "details"), el("pre", null, f.details));
-        d.append(det); log.append(d); break;
-      }
-      log.append(el("div", "note error", p.stderr || p.parse_error || (p.codex_error && (p.codex_error.message || JSON.stringify(p.codex_error))) || JSON.stringify(p))); break;
-    }
-    default: break; // rate_limit etc. shown in the top bar only
-  }
-}
+function nearBottom() { const l = $("log"); return l.scrollHeight - l.scrollTop - l.clientHeight < 200; }
+function scrollDown(force) { const l = $("log"); if (force || nearBottom()) l.scrollTop = l.scrollHeight; }
 function addDenial(text) {
   $("denials-box").hidden = false;
   $("denials").append(el("li", null, text));
@@ -298,57 +1026,82 @@ function addDenial(text) {
 }
 
 async function openSession(id) {
-  state.current = id; state.lastSeq = 0; state.streamEl = null;
-  location.hash = "s=" + id;
-  $("log").textContent = ""; $("denials").textContent = ""; $("denials-box").hidden = true; $("denials-n").textContent = "0";
-  show("chat"); renderHead();
-  const events = await api("GET", `/api/sessions/${id}/events?after=0`);
-  for (const e of events) { renderEvent(e); state.lastSeq = e.seq; }
-  $("log").scrollTop = $("log").scrollHeight;
+  closeMenu();
+  state.current = id; state.lastSeq = 0; state.loading = true; state.buf = [];
+  conv.reset();
+  $("denials").textContent = ""; $("denials-box").hidden = true; $("denials-n").textContent = "0";
+  show("chat"); renderHead(); renderSessions();
+  if (store.get("panelOpen") && !window.matchMedia("(max-width: 1100px)").matches) setPanel(true, true);
+  try {
+    const events = await api("GET", `/api/sessions/${id}/events?after=0`);
+    if (state.current !== id) return;
+    for (const e of events) { conv.add(e, false); state.lastSeq = e.seq; }
+    for (const e of state.buf) if (e.seq > state.lastSeq) { conv.add(e, true); state.lastSeq = e.seq; }
+  } catch (e) { toast(e.message); }
+  finally { if (state.current === id) { state.loading = false; state.buf = []; renderHead(); } }
+  scrollDown(true);
+  if (!isTouch()) $("msg").focus();
 }
-$("back").onclick = () => { state.current = null; history.replaceState(null, "", "#"); $("title").textContent = "Maestro"; show("home"); renderSessions(); };
+function goHome() {
+  state.current = null; closeMenu(); show("home"); renderSessions(); syncChips(); newSubmitState();
+  if (!isTouch()) $("new-msg").focus();
+}
+function route() {
+  if (state.view === "login") return;
+  const m = /s=([0-9a-f-]{36})/.exec(location.hash);
+  if (m && state.sessions.has(m[1])) { if (m[1] !== state.current || state.view !== "chat") openSession(m[1]); }
+  else goHome();
+}
+window.addEventListener("hashchange", route);
 
 $("send-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  const text = $("msg").value; if (!text.trim()) return;
-  $("msg").value = ""; autosize();
-  try { await api("POST", `/api/sessions/${state.current}/messages`, { text }); } catch (e) { alert(e.message); $("msg").value = text; }
+  const text = $("msg").value;
+  if (!text.trim()) { if (busy(state.sessions.get(state.current))) stopSession(state.current); return; }
+  $("msg").value = ""; autosize($("msg")); syncSend();
+  try { await api("POST", `/api/sessions/${state.current}/messages`, { text }); scrollDown(true); }
+  catch (e) { toast(e.message); $("msg").value = text; autosize($("msg")); syncSend(); }
 };
-function autosize() { const t = $("msg"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, window.innerHeight * 0.4) + "px"; }
-$("msg").addEventListener("input", autosize);
+function autosize(t) { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, window.innerHeight * 0.4) + "px"; }
+$("msg").addEventListener("input", () => { autosize($("msg")); syncSend(); });
+// Desktop: Enter sends, Shift+Enter newline. Touch: Enter is a newline; the send button sends.
+$("msg").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isTouch()) { e.preventDefault(); $("send-form").requestSubmit(); } });
 
 // ---- live stream ----
+function setConn(on) { $("conn").classList.toggle("on", on); $("conn-label").textContent = on ? "Connected" : "Reconnecting…"; }
 function connect() {
   if (state.es) state.es.close();
   const es = new EventSource("/api/stream"); state.es = es;
-  es.onopen = () => $("conn").classList.add("on");
-  es.onerror = () => $("conn").classList.remove("on"); // EventSource reconnects itself, sending Last-Event-ID
+  es.onopen = () => setConn(true);
+  es.onerror = () => setConn(false); // EventSource reconnects itself, sending Last-Event-ID
   es.addEventListener("hello", (m) => {
     const d = JSON.parse(m.data); state.approvals = d.approvals; state.quota = d.quota || {};
-    renderQuota(); renderAwaiting(); if (!state.current) renderSessions();
+    renderQuota(); renderAwaiting(); renderSessions(); conv.syncApprovals(state.current);
   });
   es.addEventListener("event", (m) => {
     const e = JSON.parse(m.data);
-    if (e.session_id === state.current && e.seq > state.lastSeq) { renderEvent(e, true); state.lastSeq = e.seq; scrollDown(); }
+    if (e.session_id !== state.current) return;
+    if (state.loading) { state.buf.push(e); return; }
+    if (e.seq > state.lastSeq) { const nb = nearBottom(); conv.add(e, true); state.lastSeq = e.seq; scrollDown(nb); }
   });
   es.addEventListener("delta", (m) => {
     const d = JSON.parse(m.data);
-    if (d.sessionId !== state.current || d.parentToolUseId) return;
-    if (!state.streamEl) { state.streamEl = el("div", "msg assistant streaming", ""); $("log").append(state.streamEl); }
-    state.streamEl.textContent += d.text; scrollDown();
+    if (d.sessionId !== state.current || d.parentToolUseId || state.loading) return;
+    const nb = nearBottom(); conv.delta(d.text); scrollDown(nb);
   });
   es.addEventListener("session", (m) => {
     const { session } = JSON.parse(m.data);
     const prev = state.sessions.get(session.id) || {};
     // live session rows are raw DB rows; refresh the full view (toolset, parsed usage) via REST
-    api("GET", `/api/sessions/${session.id}`).then((s) => { state.sessions.set(s.id, { ...prev, ...s }); if (state.current === s.id) renderHead(); else if (!state.current) renderSessions(); }).catch(() => {});
+    api("GET", `/api/sessions/${session.id}`).then((s) => {
+      state.sessions.set(s.id, { ...prev, ...s });
+      if (state.current === s.id) renderHead();
+      renderSessions();
+    }).catch(() => {});
   });
   es.addEventListener("approvals", (m) => {
-    state.approvals = JSON.parse(m.data).approvals; renderAwaiting(); if (!state.current) renderSessions();
-    // drop buttons of requests that are no longer pending (answered elsewhere, or process exited)
-    for (const card of $("log").querySelectorAll(".approval:not(.done)")) {
-      if (!isPending(state.current, card.dataset.req)) { card.classList.add("done"); const row = card.querySelector(".row"); if (row) row.remove(); }
-    }
+    state.approvals = JSON.parse(m.data).approvals; renderAwaiting(); renderSessions();
+    conv.syncApprovals(state.current);
   });
   es.addEventListener("rate_limit", (m) => { const d = JSON.parse(m.data); if (d.agent && d.quota) state.quota[d.agent] = d.quota; renderQuota(); });
 }
@@ -357,10 +1110,10 @@ async function boot() {
   const st = await api("GET", "/api/state");
   state.sessions = new Map(st.sessions.map((s) => [s.id, s]));
   state.approvals = st.approvals; state.quota = st.quota || {};
-  try { const c = localStorage.getItem("lastCwd"); if (c && !$("new-cwd").value) $("new-cwd").value = c; } catch {}
-  syncNewForm(); renderQuota(); renderAwaiting(); connect();
-  const m = /s=([0-9a-f-]{36})/.exec(location.hash);
-  if (m && state.sessions.has(m[1])) openSession(m[1]); else { show("home"); renderSessions(); }
+  const c = store.get("lastCwd"); if (c && !$("new-cwd").value) $("new-cwd").value = c;
+  state.view = null;
+  syncNewForm(); newSubmitState(); renderQuota(); renderAwaiting(); connect();
+  route();
 }
 
 (async () => {
@@ -371,4 +1124,5 @@ async function boot() {
     await login(decodeURIComponent(m[1])); return;
   }
   boot().catch(() => {});
+})();
 })();

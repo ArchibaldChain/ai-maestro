@@ -2,97 +2,160 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#1b1d22">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1f1f1e" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f5f4f1" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="dark light">
 <title>Maestro</title>
 <link rel="stylesheet" href="/style.css">
 </head>
-<body>
-<header id="top">
-  <button id="back" class="icon" hidden aria-label="Back">&lsaquo;</button>
-  <div id="title">Maestro</div>
-  <span id="conn" class="dot" title="connection"></span>
-  <span id="awaiting" class="badge" hidden title="awaiting input">0</span>
-  <button id="quota" class="quota" title="usage limits">--</button>
-</header>
-<div id="quota-pop" class="pop" hidden></div>
-
-<main>
-  <section id="login" hidden>
-    <h2>Sign in</h2>
-    <p>Paste the token from the token file on the host.</p>
-    <form id="login-form">
-      <input id="token" type="password" autocomplete="current-password" placeholder="token" required>
-      <button type="submit">Sign in</button>
-    </form>
-    <p id="login-err" class="err"></p>
-  </section>
-
-  <section id="home" hidden>
-    <ul id="sessions" class="list"></ul>
-    <form id="search-form" class="search">
-      <input id="search-q" type="search" placeholder="Search history" autocapitalize="off" autocorrect="off" spellcheck="false">
-      <button type="submit" class="small">Search</button>
-    </form>
-    <ul id="search-results" class="results" hidden></ul>
-    <details id="new" open>
-      <summary>New session</summary>
-      <form id="new-form">
-        <label>Agent (fixed after creation)
-          <select id="new-agent"><option value="claude">Claude</option><option value="codex">Codex</option></select>
-        </label>
-        <label>Role
-          <select id="new-role">
-            <option value="chat">Chat - no built-in tools (dev mode optional)</option>
-            <option value="worker">Worker - read/write + commands, approvals in UI</option>
-          </select>
-        </label>
-        <p id="new-role-note" class="note" hidden>Codex runs as worker only: its tools cannot be hard-blocked while user MCP servers load outside the sandbox (S5b).</p>
-        <label>Project directory<input id="new-cwd" required placeholder="/home/you/projects/foo" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-        <button type="button" id="browse" class="browse">Browse&hellip;</button>
-        <label>Name<input id="new-name" placeholder="(directory name)" autocapitalize="off"></label>
-        <label>Model
-          <select id="new-model"><option value="">Default</option></select>
-        </label>
-        <p id="new-model-note" class="note" hidden></p>
-        <label id="new-model-other-row" class="note" hidden>Custom model id (advanced)
-          <input id="new-model-other" placeholder="exact model id" autocapitalize="off" autocorrect="off" spellcheck="false">
-        </label>
-        <label class="row" id="new-dev-row"><input id="new-dev" type="checkbox"> Dev mode (Read/Edit/Write/Bash, each write/command needs approval)</label>
-        <button type="submit">Create</button>
-        <p id="new-err" class="err"></p>
-      </form>
-    </details>
-  </section>
-
-  <section id="chat" hidden>
-    <div id="sess-head">
-      <div id="toolset"></div>
-      <div id="usage"></div>
-      <div class="row">
-        <button id="dev-toggle" class="small"></button>
-        <button id="stop" class="small">Stop process</button>
-        <span id="sess-agent" class="agent"></span>
-        <span id="sess-status" class="status"></span>
-      </div>
-      <details id="denials-box" hidden><summary>Denied requests (<span id="denials-n">0</span>)</summary><ul id="denials"></ul></details>
+<body class="anon">
+<div id="app" class="app">
+  <aside id="sidebar" class="sidebar" aria-label="Sessions">
+    <div class="sb-head">
+      <a class="brand" href="#new" id="brand"><span class="mark" aria-hidden="true"></span><span class="word">Maestro</span></a>
+      <button type="button" class="ibtn" id="sb-collapse" aria-label="Collapse sidebar" title="Collapse sidebar"><i data-icon="sidebar"></i></button>
     </div>
-    <div id="log"></div>
-    <form id="send-form">
-      <textarea id="msg" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
-      <button type="submit">Send</button>
+    <nav class="sb-nav">
+      <button type="button" class="sb-item" id="nav-new"><i data-icon="plus"></i><span>New session</span></button>
+      <button type="button" class="sb-item" id="nav-search" aria-expanded="false"><i data-icon="search"></i><span>Search</span></button>
+    </nav>
+    <form id="search-form" class="sb-search" hidden>
+      <input id="search-q" type="search" placeholder="Search history" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
     </form>
-  </section>
-</main>
-<div id="fsb" class="fsb" hidden role="dialog" aria-label="Choose folder">
-  <div class="fsb-bar">
-    <button type="button" id="fsb-close" class="icon" aria-label="Close">&times;</button>
+    <div class="sb-scroll">
+      <ul id="search-results" class="sb-list results" hidden></ul>
+      <div id="sb-groups">
+        <section class="sb-group" id="grp-await" hidden>
+          <button type="button" class="sb-gh" aria-expanded="true"><span>Needs input</span><span class="sb-count" id="await-n"></span><i data-icon="chevDown" class="gh-chev"></i></button>
+          <ul id="sessions-await" class="sb-list"></ul>
+        </section>
+        <section class="sb-group" id="grp-recent">
+          <button type="button" class="sb-gh" aria-expanded="true"><span>Recents</span><i data-icon="chevDown" class="gh-chev"></i></button>
+          <ul id="sessions" class="sb-list"></ul>
+        </section>
+      </div>
+    </div>
+    <div class="sb-foot">
+      <button type="button" id="quota" class="quota" title="Usage limits">--</button>
+      <span class="conn" title="Live connection"><span id="conn" class="dot"></span><span id="conn-label">Offline</span></span>
+    </div>
+  </aside>
+  <div id="backdrop" class="backdrop" hidden></div>
+
+  <main class="main">
+    <header class="topbar">
+      <button type="button" class="ibtn" id="open-sidebar" aria-label="Open sidebar" title="Open sidebar"><i data-icon="menu" class="only-narrow"></i><i data-icon="sidebar" class="only-wide"></i><span id="awaiting" class="badge" hidden>0</span></button>
+      <button type="button" class="title-btn" id="title-btn" aria-haspopup="menu" aria-expanded="false"><span id="title">Maestro</span><i data-icon="chevDown" class="title-chev"></i></button>
+      <span class="spacer"></span>
+      <button type="button" id="quota-top" class="quota only-narrow" title="Usage limits">--</button>
+      <button type="button" class="ibtn" id="panel-toggle" aria-label="Session info" title="Session info" aria-pressed="false"><i data-icon="panel"></i></button>
+    </header>
+
+    <section id="login" class="view center" hidden>
+      <form id="login-form" class="card login-card">
+        <span class="mark big" aria-hidden="true"></span>
+        <h1>Sign in to Maestro</h1>
+        <p class="muted">Paste the token from the token file on the host.</p>
+        <input id="token" type="password" autocomplete="current-password" placeholder="Token" required>
+        <button type="submit" class="btn primary wide">Sign in</button>
+        <p id="login-err" class="err"></p>
+      </form>
+    </section>
+
+    <section id="home" class="view home" hidden>
+      <div class="home-inner col">
+        <div class="hero"><span class="mark big" aria-hidden="true"></span><h1>What should we work on?</h1></div>
+        <form id="new-form" class="composer new-composer" autocomplete="off">
+          <textarea id="new-msg" rows="2" placeholder="Describe a task (optional first message)" enterkeyhint="send"></textarea>
+          <div class="comp-bar">
+            <div class="chips">
+              <button type="button" class="chip" id="chip-cwd" aria-haspopup="dialog"><i data-icon="folder"></i><span id="chip-cwd-val">Choose folder</span></button>
+              <label class="chip sel" title="Agent (fixed after creation)"><span class="chip-val" id="agent-val">Claude</span><i data-icon="chevDown" class="chip-chev"></i>
+                <select id="new-agent" aria-label="Agent"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
+              <label class="chip sel" title="Model"><span class="chip-val" id="model-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
+                <select id="new-model" aria-label="Model"><option value="">Default</option></select></label>
+              <label class="chip sel" title="Role"><span class="chip-val" id="role-val">Chat</span><i data-icon="chevDown" class="chip-chev"></i>
+                <select id="new-role" aria-label="Role">
+                  <option value="chat">Chat - no built-in tools (dev mode optional)</option>
+                  <option value="worker">Worker - read/write + commands, approvals in UI</option>
+                </select></label>
+              <label class="chip toggle" id="new-dev-row" title="Dev mode: Read/Edit/Write/Bash, each write/command needs approval"><input id="new-dev" type="checkbox"><span class="tg"></span><span>Dev mode</span></label>
+              <button type="button" class="chip" id="chip-name" aria-haspopup="dialog"><span id="chip-name-val">Name</span></button>
+            </div>
+            <button type="submit" class="send" id="new-send" aria-label="Create session" title="Create session"><i data-icon="arrowUp"></i></button>
+          </div>
+          <div id="pop-cwd" class="pop-in" hidden role="dialog" aria-label="Project directory">
+            <label class="fld">Project directory
+              <div class="fld-row"><input id="new-cwd" placeholder="/home/you/projects/foo" autocapitalize="off" autocorrect="off" spellcheck="false">
+              <button type="button" id="browse" class="btn">Browse&hellip;</button></div></label>
+            <div class="recent-h muted" id="recent-h" hidden>Recent</div>
+            <ul id="recent-dirs" class="recent"></ul>
+            <div class="pop-foot"><button type="button" class="btn primary" id="cwd-done">Done</button></div>
+          </div>
+          <div id="pop-name" class="pop-in" hidden role="dialog" aria-label="Session name">
+            <label class="fld">Name<input id="new-name" placeholder="(directory name)" autocapitalize="off"></label>
+            <div class="pop-foot"><button type="button" class="btn primary" id="name-done">Done</button></div>
+          </div>
+        </form>
+        <div class="new-notes">
+          <label id="new-model-other-row" class="fld" hidden>Custom model id (advanced)
+            <input id="new-model-other" placeholder="exact model id" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+          <p id="new-model-note" class="note" hidden></p>
+          <p id="new-role-note" class="note" hidden>Codex runs as worker only: its tools cannot be hard-blocked while user MCP servers load outside the sandbox (S5b).</p>
+          <p id="new-err" class="err"></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="chat" class="view chat" hidden>
+      <div id="log" class="log"><div id="log-inner" class="col conv"></div></div>
+      <div class="composer-wrap">
+        <form id="send-form" class="composer col">
+          <textarea id="msg" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
+          <div class="comp-bar">
+            <button type="button" class="ibtn round" id="plus" aria-label="Session actions" title="Session actions"><i data-icon="plus"></i></button>
+            <span class="spacer"></span>
+            <button type="submit" class="send" id="send" aria-label="Send" title="Send" disabled><i data-icon="arrowUp" class="ic-send"></i><i data-icon="stop" class="ic-stop"></i></button>
+          </div>
+        </form>
+        <div id="status-row" class="status-row col"></div>
+      </div>
+    </section>
+  </main>
+
+  <aside id="panel" class="panel" aria-label="Session info" hidden>
+    <div class="panel-head"><span>Session</span><button type="button" class="ibtn" id="panel-close" aria-label="Close"><i data-icon="x"></i></button></div>
+    <div class="panel-body">
+      <section class="pn-sec"><h3>Environment</h3><dl id="pn-env" class="kv"></dl></section>
+      <section class="pn-sec"><h3>Context</h3><div id="pn-ctx"></div></section>
+      <section class="pn-sec"><h3>Tools</h3><div id="pn-tools" class="pn-text"></div></section>
+      <section class="pn-sec"><h3>Usage</h3><div id="usage" class="pn-text"></div></section>
+      <section class="pn-sec" id="denials-box" hidden><h3>Denied requests <span id="denials-n" class="sb-count">0</span></h3><ul id="denials" class="denials"></ul></section>
+      <section class="pn-sec pn-actions">
+        <button type="button" class="btn" id="dev-toggle"></button>
+        <button type="button" class="btn" id="stop">Stop process</button>
+      </section>
+    </div>
+  </aside>
+</div>
+
+<div id="menu" class="menu" role="menu" hidden></div>
+<div id="quota-pop" class="pop" hidden></div>
+<div id="toast" class="toast" hidden></div>
+
+<div id="fsb" class="fsb" hidden role="dialog" aria-label="Choose folder" aria-modal="true">
+  <div class="fsb-card">
+    <div class="fsb-bar">
+      <span class="fsb-title">Choose folder</span>
+      <button type="button" id="fsb-close" class="ibtn" aria-label="Close"><i data-icon="x"></i></button>
+    </div>
     <div id="fsb-crumbs" class="crumbs"></div>
+    <label class="fsb-hid"><input id="fsb-hidden" type="checkbox"> Show hidden</label>
+    <p id="fsb-err" class="err"></p>
+    <ul id="fsb-list" class="fsb-list"></ul>
+    <div class="fsb-foot"><span id="fsb-path" class="fsb-path"></span><button type="button" id="fsb-pick" class="btn primary">Select this folder</button></div>
   </div>
-  <label class="row fsb-hid"><input id="fsb-hidden" type="checkbox"> Show hidden</label>
-  <p id="fsb-err" class="err"></p>
-  <ul id="fsb-list" class="fsb-list"></ul>
-  <div class="fsb-foot"><button type="button" id="fsb-pick" class="primary">Select this folder</button></div>
 </div>
 <script src="/errfmt.js"></script>
 <script src="/app.js"></script>
