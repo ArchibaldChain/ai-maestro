@@ -12,7 +12,8 @@
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "e2e:real": "node scripts/e2e-real.ts",
-    "e2e:codex": "node scripts/e2e-codex-real.ts"
+    "e2e:codex": "node scripts/e2e-codex-real.ts",
+    "e2e:codex-chat": "node scripts/e2e-codex-chat-real.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

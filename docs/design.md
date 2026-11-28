@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-27（十）：M2 收尾：S5c 配方落地，Codex 现在可以做 chat 角色（Maestro 角色仍等 M4）。chat session 跑在**独立的** `codex app-server` 进程上，其 `CODEX_HOME` 是每进程临时目录（0700，位于 `<数据目录>/tmp/codex-home-<pid>-*`），只含当次复制的真实 `auth.json`（0600）和 `[features] apps=false plugins=false` 的 `config.toml`；thread 配 deny profile + `features`，不传 sandbox，不注入任何 MCP（maestro-ai 的 MCP 到 M3 才有）；启动断言：出现 maestro-ai 以外的 `mcpServer/startupStatus/updated` 即终止 thread 并置 session 为 error。worker 仍走共享的正常 home app-server。`supportsHardToolBlock=true`（仅隔离 home 模式成立）。真实 e2e 发现：不能把 thread 的 cwd 本身设为 deny（Codex 创建 session 时读 AGENTS.md 失败），所以 thread 跑在空的每 session 目录里，deny 项目目录。§6.2、§11、§12 同步更新。
 > 变更记录：2026-11-27（九）：M2 实现（§11 M2 状态）：`PRAGMA user_version` 迁移（v1 = M1 基线，v2 = `node_id` + session 表重建，启动时自动备份到 `<数据目录>/backups/`）；`AgentAdapter` 接口 + registry（`src/agents/`），`ClaudeAdapter`、`CodexAdapter`（共享 `codex app-server`）；dormant / waking / queued 生命周期；FTS 搜索 API。偏差：Codex 暂只能做 worker（`supportsHardToolBlock=false`，待 S5c）；新增 `waking` 状态；排队时把最久未用的空闲 session 转 dormant 腾位；Codex worker 用 `approvalPolicy:"untrusted"`（allowlist 留到 M3）。§4、§6.2、§11、§12、§13.3 同步更新。
 > 变更记录：2026-11-27（八）：Web UI 新增目录浏览器（§8.2、§9）：新建 session 表单的 "Browse…" 经 `GET /api/fs/dirs` 选择项目目录，仅返回目录名，受允许根目录限制。
 > 变更记录：2026-11-27（七）：并入最后几个 M0 spike（S5b、S6/S7、S8/S9，详见 m0-results.md C.8、G、H）：Codex chat 的硬阻止在内置途径上成立，但任何被加载的 MCP server 在沙箱外运行会泄漏，故 chat/Maestro 角色须按 thread 关掉用户 MCP（机制待 S5c）；额度耗尽形态仅有文档/传闻、规则为 GUESS 且须记原始事件；本地模型 endpoint 机制已对桩验证，Codex 本地模型需 Responses API 或翻译代理，且 Claude 请求会带用户邮箱。更新 §6.1、§6.2、§7.4、§11、§12。
@@ -281,7 +282,7 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 | worker sub-session | 创建时即开内置读写工具 | 限于 sandbox + project 内 + allowlist（§6.5） |
 | Maestro 角色 | 无内置工具 | 跨 project，只有 Maestro 角色 专用 MCP 工具 |
 
-**硬阻止的适用范围**：只有“工具集真正可控”的 agent 才能当 chat / Maestro 角色。Claude 用 `--tools` 白名单 + `--strict-mcp-config`；Codex 用 deny profile，**并且**只加载我们自己的 maestro-ai MCP（S5b：额外 MCP server 在沙箱外运行，会绕过 deny）。没有硬工具阻止的 agent，以及加载了额外 MCP server 的 Codex，只能当 worker。
+**硬阻止的适用范围**：只有“工具集真正可控”的 agent 才能当 chat / Maestro 角色。Claude 用 `--tools` 白名单 + `--strict-mcp-config`；Codex 用 deny profile + 隔离 CODEX_HOME（S5c，§6.2），只加载我们自己的 maestro-ai MCP（S5b：额外 MCP server 在沙箱外运行，会绕过 deny）。没有硬工具阻止的 agent，以及加载了额外 MCP server 的 Codex，只能当 worker。
 
 **写代码只走可见 worker sub-session（M0 已定）**：两个 agent 的内置 subagent 都继承父 session 的限制（S1、S2 已验证）。因此：
 - 任何写代码都必须 `spawn_subsession(profile=worker)`，在 UI 树上可见。
@@ -301,18 +302,25 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - 解析注意：init 的 `tools` 里 Agent 工具叫 `Task`，assistant tool_use 的 name 是 `Agent`；subagent 消息带 `parent_tool_use_id`、`agent_id`、`subagent_type`。后台 subagent 会让父先结束本轮再被唤醒，同一 `-p` 进程可能输出多个 `init`/`result`，runner 不能把第一个 `result` 当作进程结束。
 - `result.total_cost_usd` 是按标价估算（costBasis "list"），订阅下只做参考。
 
-### 6.2 Codex 实施（S2、S4、S5、S5b、S10 已验证；MCP 关闭机制待 S5c）
+### 6.2 Codex 实施（S2、S4、S5、S5b、S5c、S10 已验证）
 
-**M2 实际状态**：`CodexAdapter` 只接受 worker（`supportsHardToolBlock=false`，`CODEX_HARD_TOOL_BLOCK_VERIFIED` 常量）；daemon 对 Codex 的 chat / maestro 角色返回 400 并在 UI 禁用。worker = `sandbox:"workspace-write"` + `approvalPolicy:"untrusted"`（非安全命令/文件改动都进 UI 审批卡，allowlist 自动放行留到 M3），从不传 `danger-full-access`，`approvalPolicy:"never"` 也被拒。chat 的 S5 deny 配置已写好（`codexThreadSettings(profile:"chat")`），S5c 通过前不使用。`item/permissions/requestApproval` 的应答形态（allow = 原样授予本 turn，deny = 空授权）**UNVERIFIED**；`item/tool/requestUserInput` 暂回空答案（ask_user 在 M4）。
+**M2 实际状态**：`CodexAdapter` 接受 worker 和 chat；Maestro 角色返回 400（M4 前不可用）；chat 的 dev mode 不支持。worker = `sandbox:"workspace-write"` + `approvalPolicy:"untrusted"`（非安全命令/文件改动都进 UI 审批卡，allowlist 自动放行留到 M3），跑在共享的正常 home `app-server` 上，从不传 `danger-full-access`，`approvalPolicy:"never"` 也被拒。**chat（以及将来的 maestro）= S5c 隔离模式**，见下。`supportsHardToolBlock=true` 只在这个隔离模式下成立（常量 `CODEX_HARD_TOOL_BLOCK_VERIFIED`）。`item/permissions/requestApproval` 的应答形态（allow = 原样授予本 turn，deny = 空授权）**UNVERIFIED**；`item/tool/requestUserInput` 暂回空答案（ask_user 在 M4）。
 
-- 全部经 `app-server`（stdio JSON-RPC）；每个 thread 在 `thread/start` 里带 `config.mcp_servers`（按 thread 注入 maestro-ai，已验证，不改全局 config、不用独立 CODEX_HOME）和 `developerInstructions`。
+- 全部经 `app-server`（stdio JSON-RPC）；worker thread 在 `thread/start` 里带 `config.mcp_servers`（按 thread 注入 maestro-ai，已验证，不改全局 config；chat 见下）和 `developerInstructions`。
 - chat profile：用 named permission profile 硬阻止读项目：`default_permissions=chat`，`permissions.chat.filesystem={":root"="read","<project 绝对路径>"="deny"}`（已验证 `cat`/`ls` 被拦；glob 可用；不要同时传 sandbox/`-s`，会冲突）。approval policy 设为需审批，daemon 对 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval` 自动回 `{"decision":"decline"}`。
 - S5b（OBSERVED，codex 0.154.0）：deny profile 下所有**内置**读取途径都被沙箱拦（EACCES）：shell 的 cat/python/head/grep/sed/dd/find -exec/ls/cd、符号链接（文件与目录）、硬链接/cp/mv、`apply_patch` 更新（读上下文）、`view_image`、JS code-mode（无 fs/fetch/import）；`thread/start` + `approvalPolicy:"never"` 同样被拦。内置工具里没有 read_file/list_dir/grep。
-- **唯一泄漏：Codex 加载的任何 MCP server 都在沙箱外运行**。实测一个带文件读取工具的桩 stdio MCP server 经符号链接别名路径读到了 denied 的 canary。因此 chat / Maestro 角色的 Codex thread 必须**按 thread 关掉所有用户配置的 MCP server**（codex_apps、notion 等），只留我们自己的 maestro-ai MCP，且该 server 不提供任何读文件工具。关闭机制 **UNVERIFIED**（候选：`thread/start.config.mcp_servers` 覆盖、`enabled_tools`、专用配置）→ spike **S5c**。机制验证前，Codex chat session 只能视为“尽力阻止”，不得加载额外 MCP。
+- **唯一泄漏：Codex 加载的任何 MCP server 都在沙箱外运行**（S5b）。所以 chat / Maestro 角色的 Codex 必须不加载任何用户 MCP / app / plugin。
+- **S5c 配方（已验证，实现于 `src/agents/codex.ts`、`codex-appserver.ts`、`codex-home.ts`）**：
+  - chat/maestro 角色的 thread 跑在**独立的 `codex app-server` 进程**（不是 worker 共用的那个），环境 `CODEX_HOME=<数据目录>/tmp/codex-home-<daemon pid>-xxxx`（0700），里面**只有** `auth.json`（每次进程启动时从真实 `~/.codex/auth.json`（或 `$CODEX_HOME`）新复制，0600）和 `config.toml`（`[features] apps=false plugins=false`）；`OPENAI_API_KEY` 不传。目录在该进程停止、daemon 关闭时删除；daemon 启动时清理 pid 已不存在的残留目录。
+  - `thread/start.config`：`default_permissions="chat"`、`permissions.chat.filesystem={":root":"read","<项目目录>":"deny"}`（同时 deny 其 realpath）、`features={apps:false,plugins:false}`；不传 sandbox / `-s` / 任何 bypass；`mcp_servers` 只会是我们自己的 maestro-ai（M3 前没有，故为空）。**cwd 不能设为被 deny 的目录**（真实 codex：`failed to load AGENTS.md ... Permission denied`，turn 起不来），所以 thread 的 cwd 是空的 `<数据目录>/sessions/<id>/cwd`，项目目录作为 deny 项。
+  - **启动断言**：隔离 app-server 上任何 `mcpServer/startupStatus/updated` 的 server 名不是 maestro-ai，就 `turn/interrupt` + `thread/unsubscribe` 终止该 thread，session 置 error 并记 `Isolation violated: MCP server '<name>' ...`（thread 启动前就收到的也会在 open 时检查）。
+  - 真实 e2e（`scripts/e2e-codex-chat-real.ts`，gpt-5.6-luna）：回复流式；经符号链接别名 `cat` canary 实际执行并得到 cat 自己的 `Permission denied`（不是模型拒绝）；无任何 `mcpServer/startupStatus/updated`；模型自报工具里没有 apps/plugins/MCP；临时 home 在 daemon 关闭后消失。运行中 Codex 会往该 home 写自己的状态文件（sqlite、models_cache、空的 skills/.system 等），但不含用户内容。
+  - **代价/风险**：(a) 凭据是启动时的**副本**，若 Codex 轮换 refresh token，副本可能过期（或使真实凭据的 refresh token 失效，反之亦然），目前每次进程（重）启动重新复制，未测长时间运行的轮换；(b) 隔离 home 没有用户的 Codex skills、memories、历史、配置，chat session 看不到它们；(c) 观察到：被批准的 `commandExecution` 没有 `item/completed` 通知（UI 上该 tool_use 没有 tool_result），结果只出现在 agent 消息里。
+- 其余缺口：deny 以外路径（含 `$HOME`）仍可读；模型有时因 prompt 点名被拒路径而自行拒绝，但这不是控制手段。**仍未测**：`--disable shell_tool`、`web__run`、multi_agent 子 agent 在此 profile 下是否继承 deny；chat 里将来注入 maestro-ai MCP 时 `mcp_servers` 与隔离 home 的配合。
 - 其余缺口：deny 以外路径（含 `$HOME`）仍可读；模型有时因 prompt 点名被拒路径而自行拒绝，但这不是控制手段。未测：`--disable shell_tool`、`enabled_tools`、`web__run`、multi_agent 子 agent 在此 profile 下是否继承 deny（S5c）。
 - worker profile：`workspace-write` sandbox + allowlist；不用 `danger-full-access`。approve 用 `{"decision":"accept"}`（另有 `acceptForSession`、`acceptWithExecpolicyAmendment`）。
 - MCP 工具调用会发 server request `mcpServer/elicitation/request`（`_meta.codex_approval_kind:"mcp_tool_call"`）；对 maestro-ai 工具 daemon 自动回 `{"action":"accept","content":{}}`，其他 server 按 profile 处理。
-- 用户已有的 Codex MCP server（codex_apps 等）仍会加载（`mcpServer/startupStatus/updated`）；按 S5b，chat/Maestro 角色必须关掉它们（见上），能否按 thread 关掉、如何关，待 S5c。worker 角色可保留，但同样在沙箱外，视为可信度较低。
+- 用户已有的 Codex MCP server（codex_apps 等）在 worker（正常 home）里仍会加载（`mcpServer/startupStatus/updated`），且在沙箱外运行，视为可信度较低；chat/Maestro 角色用上面的隔离 home，不加载。
 - multi_agent 子 thread 继承父 sandbox/approval（S2），与 Claude 一致。
 
 ### 6.3 per-session dev mode（默认关）
@@ -479,12 +487,12 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 | **M1** | 单 agent（Claude）单 session 聊天：daemon + SSE + 最小 UI + approval 往返 | 手机经 Tailscale 发消息、看到流式回复、能 allow/deny 一次工具请求 |
 | **M2** | 加 CodexRunner（app-server）+ registry + event log + dormant/wake | 两种 agent 各建一个 session；重启 daemon 后可 resume 并继续对话；search 能查到历史 |
 
-**M2 状态（2026-11-27，已实现）**：
+**M2 状态（2026-11-27，全部完成：含 Codex chat 的 S5c 隔离模式）**：
 - 迁移：`src/migrations.ts`，`PRAGMA user_version`；每个迁移一个事务且版本号在同一事务内更新；迁移已有 DB 前用 `VACUUM INTO` 备份到 `<数据目录>/backups/<db>.v<旧版本>.<时间>.bak`。v1 = M1 schema（基线，`IF NOT EXISTS`，所以无版本号的 M1 DB 直接采纳）；v2 = `project.node_id`、重建 `session` 表（加 `node_id`，role CHECK 为 chat/worker/maestro，旧值 `dispatch` 映射为 `maestro`），并重建 event 表的索引与 append-only / FTS 触发器。
 - `src/agents/`：`types.ts`（§13.2 契约、归一化事件、能力标志）、`registry.ts`（唯一引用具体 adapter 的地方）、`claude.ts`（stream-json 解析从 session-manager 移入）、`codex.ts` + `codex-appserver.ts`（一个共享 `codex app-server`：懒启动、意外退出后有限次重启并对已加载 thread `thread/resume`；`thread/start`/`thread/resume` 带 cwd、model、sandbox、approvalPolicy、`developerInstructions`、per-thread `config`；`turn/start`、`turn/interrupt`、`thread/unsubscribe`；item/turn 通知归一化；`thread/tokenUsage/updated` → usage，`account/rateLimits/updated` → 顶栏额度；approval → UI 卡片 → `{"decision":"accept"|"decline"}`；maestro-ai 自己的 MCP elicitation 自动 accept，其他 server 进 UI）。
 - 生命周期见 §4 M2 实现细节；`GET /api/search?q=` 走 FTS5（每条 ≤500 字符片段）。
-- 验证：单元测试 19 个（迁移、fake codex app-server 的审批 allow/deny、崩溃重启 + resume、dormant/wake、排队、daemon 重启后唤醒、HTTP）；真实 e2e：`scripts/e2e-codex-real.ts`（gpt-5.6-luna）与 `scripts/e2e-real.ts`（haiku）均 PASS。
-- 未验证：真实 Codex 在**新** app-server 进程（崩溃重启 / daemon 重启后）中 `thread/resume`；真实 fileChange 审批；`item/permissions/requestApproval` 应答形态；Codex dev mode（不适用，Codex 无 chat）；手机端实际操作。
+- 验证：单元测试 23 个（迁移、fake codex app-server 的审批 allow/deny、崩溃重启 + resume、dormant/wake、排队、daemon 重启后唤醒、HTTP）；真实 e2e：`scripts/e2e-codex-real.ts`（gpt-5.6-luna）与 `scripts/e2e-real.ts`（haiku）均 PASS；收尾后另有 `scripts/e2e-codex-chat-real.ts`（Codex chat，隔离 home，见 §6.2）PASS，上述两个脚本回归仍 PASS。
+- 未验证：真实 Codex 在**新** app-server 进程（崩溃重启 / daemon 重启后）中 `thread/resume`；真实 fileChange 审批；`item/permissions/requestApproval` 应答形态；Codex chat 的 dev mode（不支持）；手机端实际操作；Codex 凭据副本在长时间运行中的 refresh token 轮换（见 §6.2）。
 | **M3** | maestro-ai MCP server + `spawn_subsession` + `list_children` / `read_session` / `send_to_session` / `stop_session`（§5.4）+ session 树 + wake_when_done | chat session 派出 worker 子 session 改代码；树上可见；完成通知只在 opt-in 时出现且 ≤500 字符 |
 | **M4** | Maestro 角色 session + 专用工具 + awaiting 提示（Web UI 内置顶/标红，tab 标题计数） | 从手机让 Maestro 角色 在指定 project 开 session 并取回结果；Maestro 角色 上下文中不出现 awaiting 事件 |
 | **M5** | memory 层 + task record + handoff + 额度监控/切换 | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 Codex session，新 session 能凭 brief 继续任务 |
@@ -499,7 +507,7 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 | S4 | Codex app-server approval 往返 + MCP 工具调用 | 触发 commandExecution 审批，deny 后观察；调用 maestro-ai 桩工具 | **DONE**：decline/accept 均可；按 thread 注入 mcp_servers 有效；MCP 调用需应答 elicitation |
 | S5 | Codex chat profile 能否阻止读代码（read-only 下 `cat`） | 实测 | **DONE**：read-only 挡不住；permission profile 的 deny 能硬挡 shell 读取 |
 | S5b | deny profile 下非 shell 读取途径（`view_image`、MCP、code_mode exec）；`--disable shell_tool` | 实测 | **DONE（部分）**：内置途径全被拦；**任何被加载的 MCP server 在沙箱外运行，会泄漏**（桩 MCP 读到 denied canary）→ chat/Maestro 的 Codex 须关用户 MCP；未测 `--disable shell_tool`、subagent 继承 |
-| S5c | Codex 按 thread 关掉用户 MCP server 的机制；multi_agent 子 agent 是否继承 deny profile；`--disable shell_tool`、`enabled_tools`、`web__run` | 实测 | 待做（S5b 衍生，M2 前完成） |
+| S5c | Codex 按 thread 关掉用户 MCP server 的机制；multi_agent 子 agent 是否继承 deny profile；`--disable shell_tool`、`enabled_tools`、`web__run` | 实测 | **DONE（部分）**：隔离 CODEX_HOME + `features` 关 apps/plugins + 不注入 MCP，真实 codex 下无任何 MCP startupStatus，canary 读取 EACCES（§6.2）。未测：`--disable shell_tool`、`web__run`、multi_agent 子 agent 继承 deny |
 | S6 | Claude 额度耗尽 / rate limit 的事件与错误形态 | 观察 `rate_limit_event` 高利用率时及报错时的 JSON | **部分验证**：形态有文档（事件字段、状态枚举），从未观察到真实耗尽；规则为 GUESS，daemon 须记原始事件（§7.4） |
 | S7 | Codex 额度耗尽形态 | 观察 `account/rateLimits/updated`、rollout 与 app-server 错误 | **部分验证**：rollout/通知形态已见（`rate_limit_reached_type` 一直为 null），错误枚举来自 schema，耗尽形态未观察到 |
 | S8 | Claude 接 Anthropic-compatible 本地模型 endpoint（在订阅登录不受影响前提下） | 配置 base URL 环境变量后测试 | **机制已验证（桩 server）**：`ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` + 隔离 `CLAUDE_CONFIG_DIR`，流式 SSE、tool_use 循环可用，必须显式 `--model`；真实模型兼容性未验证；**请求含用户邮箱，勿发第三方** |
@@ -514,7 +522,7 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 
 已解决 / Resolved：
 1. ~~subagent 继承时如何写代码~~ → S1/S2 均为“继承”。写代码只能通过可见 worker sub-session（`spawn_subsession`）；内置 subagent 最多做只读调研，默认 chat profile 下无工具可用（见 §6）。
-2. ~~Codex 能否做 chat/Maestro 角色~~ → 有条件能。permission profile（`default_permissions` + deny）可硬挡所有内置读取途径（S5b 已测），但任何被加载的 MCP server 在沙箱外运行会泄漏；所以 Codex 做 chat/Maestro 角色的前提是按 thread 关掉用户 MCP（机制待 S5c），验证前视为“尽力阻止”。
+2. ~~Codex 能否做 chat/Maestro 角色~~ → 能（M2 收尾已实现 chat，Maestro 等 M4）。permission profile（`default_permissions` + deny）可硬挡所有内置读取途径（S5b 已测），但任何被加载的 MCP server 在沙箱外运行会泄漏；S5c 的解法是独立 app-server + 隔离 CODEX_HOME（只复制 auth.json，apps/plugins 关）+ 启动断言（§6.2）。
 3. ~~额度到阈值时：仅提示还是自动切换~~ → 仅提示，不自动切换。UI 顶部显示额度图标（类似 Claude Code 的 UI），点击展开 five_hour 与 seven_day 百分比；黄色 ≥80%，红色 ≥95%（见 §7.4、§9）。
 4. ~~手机通知~~ → 暂只做 Web UI 内通知：awaiting_input 的 session 在列表中置顶/标红，浏览器 tab 标题显示待处理数。暂不做 Web Push / ntfy，以后可加（见 §2、§8.2、§9）。
 5. ~~worktree 位置~~ → `<project>/.maestro-ai/worktrees/<session-name>`，便于在 IDE 中看到。把 `.maestro-ai/worktrees/` 加入 project 的 `.git/info/exclude`（不用 `.gitignore`，不被跟踪）。不用 `.claude/worktrees`，因为那是 Claude Code 自己的目录，对 Codex session 不合适（见 §3.2、§5.1）。
@@ -526,9 +534,9 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 - Claude 2.1.329 工具参数：`--tools`（白名单）、`--disallowedTools`、`--allowedTools`（免提示）语义已验证，且对 subagent 生效；仍待验证：MCP 工具名通配写法、`--permission-prompts host|none`、`allow` + updatedInput、非只读 subagent Bash 是否走 stdio 提示。
 - Claude 原生 fork 支持（否则一律用 handoff brief）。
 - Claude/Codex compaction 阈值是否可按 session 配置。
-- ~~Codex turn 完成 notification 名~~：`turn/completed`（已验证）。~~`thread/start` 按 thread 覆盖 mcp_servers / instructions~~：`config.mcp_servers`、`developerInstructions` 均已验证。~~`thread/resume` 行为~~：M2 实测同一 app-server 进程内卸载后 resume 保留上下文（新进程内未实测）。仍待验证：能否按 thread 关掉用户已有的 MCP server、app-server 中 multi_agent 子 thread 的事件可见性。
-- 每 session 独立 CODEX_HOME 是否会丢失订阅登录：仍未测；已改用 thread/start 注入，不再需要。
-- **S5c**：Codex 按 thread 关掉用户配置的 MCP server（`config.mcp_servers` 覆盖 / `enabled_tools` / 其他）的机制，并验证关掉后桩读文件 MCP 不再被加载；multi_agent 子 agent 在 deny profile 下是否继承；`--disable shell_tool`、`web__run`。（S5b 已完成：内置途径全拦，MCP 泄漏。）
+- ~~Codex turn 完成 notification 名~~：`turn/completed`（已验证）。~~`thread/start` 按 thread 覆盖 mcp_servers / instructions~~：`config.mcp_servers`、`developerInstructions` 均已验证。~~`thread/resume` 行为~~：M2 实测同一 app-server 进程内卸载后 resume 保留上下文（新进程内未实测）。~~按 thread 关掉用户 MCP~~：靠隔离 CODEX_HOME 解决（S5c）。仍待验证：app-server 中 multi_agent 子 thread 的事件可见性。
+- 独立 CODEX_HOME 是否会丢失订阅登录：已验证——复制 auth.json 即可登录（S5c e2e）；refresh token 轮换导致副本过期的风险未测（§6.2）。
+- **S5c 余项**：multi_agent 子 agent 在 deny profile 下是否继承；`--disable shell_tool`、`web__run`。（关 MCP 的机制已验证并实现：隔离 CODEX_HOME，§6.2。）
 - **隐私**：Claude Code 的请求上下文含用户邮箱（S8，OBSERVED，隔离 `CLAUDE_CONFIG_DIR` 下仍有）；发往任何第三方 / 非本地 Anthropic-compatible endpoint 都会泄漏。需决定：只允许本地 endpoint，或接受/脱敏（是否有关闭开关未查）。endpoint 环境变量只设在被拉起的子进程上。
 - **Codex 本地模型**：`wire_api` 在 0.154.0 只支持 `responses`；Ollama / vLLM / DeepSeek 等仅 Chat-Completions 的后端需要翻译代理（如 LiteLLM）或原生 `/v1/responses`。真实模型下的 function-call 往返未验证（S9）。Claude 侧的本地模型：vLLM 原生支持 Anthropic Messages（REPORTED），12+ 工具对小模型是挑战（REPORTED）。
 - 唤醒 session 的实际 cache 成本：按服务端 cache 过期规则推断，待实测。
@@ -587,7 +595,7 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 
 **计划中的 adapter**
 - `ClaudeAdapter`：M2 完成（`src/agents/claude.ts`，包装 `ClaudeRunner`）。
-- `CodexAdapter`：M2 完成（`src/agents/codex.ts`，app-server JSON-RPC，§6.2；仅 worker）。
+- `CodexAdapter`：M2 完成（`src/agents/codex.ts`，app-server JSON-RPC，§6.2；worker + chat，chat 走隔离 home 的独立 app-server）。
 
 **可能的通用 adapter（均未实现）**
 1. **ACP（Agent Client Protocol）adapter** — **未验证**。若可行，一个 adapter 可覆盖许多开源 agent。需要先做 spike：ACP 是否足够好地暴露审批（permission request）、usage / quota、工具限制（能否硬挡）。结论不明之前，按 `supportsHardToolBlock = false` 处理。

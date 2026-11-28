@@ -247,6 +247,12 @@ turn/start{threadId, input:[{type:"text", text}]}
 
 **设计后果**：Codex chat / Maestro 角色 session 必须按 thread 关掉所有用户配置的 MCP server，只留我们自己的 maestro-ai MCP（且该 server 不提供任何读文件工具）。具体机制（`thread/start.config.mcp_servers` 覆盖、`enabled_tools`、`--ignore-user-config` 等）**UNVERIFIED**，作为 follow-up **S5c**。
 
+### C.9 S5c：按 thread / 按进程关掉用户 MCP、apps、plugins —— 结论：**隔离 CODEX_HOME 可行**（OBSERVED，codex 0.154.0；原始证据在会话 scratchpad `s5c/`，未入库）
+
+- 仅靠 `thread/start.config.mcp_servers` 的 `{enabled:false}` 覆盖、`features`（`apps`/`plugins`）等 thread 配置，在真实 `CODEX_HOME` 下仍会看到用户的 MCP / `codex_apps` 启动（见 `h_base`/`h_T2` 日志）；可靠做法是给 app-server 进程一个只含 `auth.json` 副本 + `[features] apps=false plugins=false` 的临时 `CODEX_HOME`（`D_apps_default` 对照），再配 thread 的 deny profile 与 `features`。
+- 落地与真实 e2e 见 design.md §6.2；e2e 额外发现：thread cwd 不能是被 deny 的目录（AGENTS.md 读取失败），被批准的 commandExecution 没有 `item/completed`。
+- 未测：`--disable shell_tool`、`web__run`、multi_agent 子 agent 是否继承 deny。
+
 ## D. Claude Desktop app（参考，会话内观察，无原始文件）
 
 | 项 | 结论 |
@@ -290,7 +296,7 @@ turn/start{threadId, input:[{type:"text", text}]}
 
 | # | 项 |
 |---|---|
-| S5c | Codex：按 thread 关掉用户配置的 MCP server 的机制；multi_agent 子 agent 是否继承 deny profile；`--disable shell_tool`、`web__run` |
+| S5c 余项 | Codex：multi_agent 子 agent 是否继承 deny profile；`--disable shell_tool`、`web__run`（关 MCP 的机制已在 C.9 解决） |
 | S6/S7 | 真实额度耗尽事件（从未发生过，只有 G 节的文档/传闻形态） |
 | S8/S9 | 真实模型兼容性（Claude→本地模型 tool use；Codex function-call 往返；OpenRouter/DeepSeek；交互模式下的后台 haiku 调用） |
 | — | app-server 事件中 Codex subagent（multi_agent）的可见性 |

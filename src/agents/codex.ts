@@ -32,7 +32,7 @@ export function assertSafeCodexParams(params: unknown) {
 }
 
 /** Thread settings for a profile. `chat` is the S5 deny profile + S5c feature flags; it must only run on the isolated-home app-server. */
-export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers">) {
+export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers"> & { runCwd?: string }) {
   const config: Record<string, unknown> = {};
   if (spec.mcpServers?.length) {
     config.mcp_servers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { command: m.command, args: m.args ?? [], ...(m.env ? { env: m.env } : {}) }]));
@@ -40,8 +40,13 @@ export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | 
   const base: Record<string, unknown> = { cwd: spec.cwd, model: spec.model || null, developerInstructions: spec.instructions || null };
   if (spec.profile === "chat") {
     // S5: named permission profile; do NOT also pass sandbox (conflicts).
+    // Real-codex finding (S5c e2e): denying the thread's own cwd makes session creation fail ("failed to load AGENTS.md
+    // ... Permission denied"), so the thread runs in an empty per-session dir (runCwd) and the project dir is denied.
+    const fsRules: Record<string, string> = { ":root": "read" };
+    for (const d of new Set([spec.cwd, (() => { try { return fs.realpathSync(spec.cwd); } catch { return spec.cwd; } })()])) fsRules[d] = "deny";
     config.default_permissions = "chat";
-    config.permissions = { chat: { filesystem: { ":root": "read", [spec.cwd]: "deny" } } };
+    config.permissions = { chat: { filesystem: fsRules } };
+    base.cwd = spec.runCwd ?? spec.cwd;
     config.features = { apps: false, plugins: false }; // S5c; mcp_servers stays unset: only our own server may be injected
     return { ...base, approvalPolicy: WORKER_APPROVAL, config };
   }
@@ -394,11 +399,13 @@ export class CodexAdapter implements AgentAdapter {
   readonly server: CodexAppServer;
   /** Separate app-server for chat/maestro roles; its CODEX_HOME is an isolated temp copy (S5c). */
   readonly isolatedServer: CodexAppServer;
+  private readonly dataDir: string;
   private sessions = new Set<CodexSession>();
   private lastActive: CodexSession | null = null;
   latestQuota: { quota: Quota; raw: unknown } | null = null;
 
   constructor(o: CodexAdapterOptions) {
+    this.dataDir = o.dataDir;
     cleanupStaleCodexHomes(isolatedHomeRoot(o.dataDir)); // crashed daemon left temp homes (credential copies) behind
     this.server = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs });
     this.isolatedServer = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs,
@@ -430,7 +437,7 @@ export class CodexAdapter implements AgentAdapter {
     const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
     if (isIsolatedSpec(spec)) {
       return { profile: spec.profile, configured_tools: ["shell (exec_command, project dir denied by permission profile)", "built-in Codex tools"],
-        mcp_servers: [], sandbox: "permission profile 'chat' (project dir denied, rest read-only)", approval_policy: String(s.approvalPolicy),
+        mcp_servers: [], sandbox: "permission profile 'chat' (project dir denied, rest read-only; thread runs in an empty per-session dir)", approval_policy: String(s.approvalPolicy),
         notes: "isolated CODEX_HOME: user MCP servers, apps, plugins, skills and memories are not loaded; startup assertion terminates the thread if any MCP server other than maestro-ai appears" };
     }
     return { profile: spec.profile, configured_tools: ["shell (exec_command)", "apply_patch", "built-in Codex tools"],
@@ -441,8 +448,10 @@ export class CodexAdapter implements AgentAdapter {
 
   private async open(spec: SessionSpec, resumeId: string | null, sink: Sink) {
     this.validate(spec);
-    const settings = codexThreadSettings(spec);
     const isolated = isIsolatedSpec(spec);
+    let runCwd: string | undefined;
+    if (isolated) { runCwd = path.join(this.dataDir, "sessions", spec.sessionId, "cwd"); fs.mkdirSync(runCwd, { recursive: true, mode: 0o700 }); }
+    const settings = codexThreadSettings({ ...spec, runCwd });
     const s = new CodexSession(this, isolated ? this.isolatedServer : this.server, settings, sink, isolated);
     await s.open(resumeId);
     this.sessions.add(s);

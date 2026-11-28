@@ -2,7 +2,7 @@
 // through the daemon's HTTP/SSE API.
 // Usage: node scripts/e2e-codex-real.ts <scratch-dir> [model]   (model default: cheapest from model/list)
 // Starts the daemon (loopback only, data dir inside scratch, MAESTRO_IDLE_MINUTES=0.15), then:
-//   T0 chat role refused for Codex        T1 remember a codeword, streamed reply
+//   T0 maestro role refused for Codex       T1 remember a codeword, streamed reply
 //   T2 `touch allowed.txt` => ALLOW        T3 `touch denied.txt` => DENY (every request in the turn)
 //   idle -> dormant (thread unloaded)      T4 recall codeword => waking -> thread/resume, context kept
 import { spawn } from "node:child_process";
@@ -92,9 +92,9 @@ async function turn(id: string, text: string, decide: (a: any) => boolean | null
 let ok = true;
 const check = (name: string, cond: boolean) => { log(cond ? "PASS" : "FAIL", name); ok &&= cond; };
 try {
-  const refused = await postRaw("/api/sessions", { cwd: proj, agent: "codex", role: "chat" });
+  const refused = await postRaw("/api/sessions", { cwd: proj, agent: "codex", role: "maestro" });
   const rj = await refused.json();
-  check("T0 Codex chat role refused (400)", refused.status === 400 && /worker/.test(rj.error));
+  check("T0 Codex maestro role refused (400)", refused.status === 400 && /M4/.test(rj.error));
   log("T0", refused.status, rj.error);
 
   const s = await post("/api/sessions", { cwd: proj, name: "e2e-codex", agent: "codex", role: "worker", model });

@@ -291,7 +291,8 @@ test("codex chat: isolated app-server (own CODEX_HOME, no API key), deny profile
     assert.equal(cs.sandbox, undefined);
     assert.equal(cs.model, "gpt-mini");
     assert.equal(cs.config.default_permissions, "chat");
-    assert.deepEqual(cs.config.permissions.chat.filesystem, { ":root": "read", [fs.realpathSync(t.proj)]: "deny" });
+    assert.equal(cs.cwd, path.join(t.dir, "sessions", c.id, "cwd")); // the denied project dir is never the thread cwd (real codex fails to start)
+    assert.deepEqual(cs.config.permissions.chat.filesystem, { ":root": "read", [t.proj]: "deny", [fs.realpathSync(t.proj)]: "deny" });
     assert.deepEqual(cs.config.features, { apps: false, plugins: false });
     assert.equal(cs.config.mcp_servers, undefined); // no maestro-ai MCP server exists yet in M2
     assert.equal(starts[0].params.sandbox, "workspace-write"); // worker path unchanged
