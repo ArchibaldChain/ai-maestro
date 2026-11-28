@@ -4,6 +4,8 @@
 // Trigger words in a user message:
 //   CMD -> commandExecution approval round trip    PATCH -> fileChange approval round trip
 //   MCP:<server> -> mcpServer/elicitation/request   DIE -> exit(1) mid-turn
+//   SRVSTART:<server> -> mcpServer/startupStatus/updated for <server> during the turn
+//   env FAKE_CODEX_STARTUP_MCP=a,b -> startupStatus events for these servers right after thread/start
 //   SLOW -> 300 ms before completing               RECALL -> reply with the thread's first message
 // Thread history persists in $FAKE_CODEX_STATE so thread/resume works across restarts.
 import fs from "node:fs";
@@ -13,7 +15,13 @@ import crypto from "node:crypto";
 const LOG = process.env.FAKE_CODEX_LOG;
 const STATE = process.env.FAKE_CODEX_STATE;
 const log = (o) => { if (LOG) fs.appendFileSync(LOG, JSON.stringify(o) + "\n"); };
-log({ spawn: process.argv.slice(2), pid: process.pid,
+const HOME = process.env.CODEX_HOME;
+const homeSnap = () => { try {
+  const mode = (f) => (fs.statSync(f).mode & 0o777).toString(8);
+  return { dir: HOME, dirMode: mode(HOME), files: fs.readdirSync(HOME).sort(), auth: fs.readFileSync(HOME + "/auth.json", "utf8"), authMode: mode(HOME + "/auth.json"),
+    config: fs.readFileSync(HOME + "/config.toml", "utf8") };
+} catch { return null; } };
+log({ spawn: process.argv.slice(2), pid: process.pid, codexHome: HOME ?? null, home: homeSnap(),
   envHas: { ANTHROPIC_API_KEY: "ANTHROPIC_API_KEY" in process.env, OPENAI_API_KEY: "OPENAI_API_KEY" in process.env } });
 if (process.argv[2] !== "app-server") { process.stderr.write("fake codex: only app-server\n"); process.exit(2); }
 
@@ -43,7 +51,9 @@ rl.on("line", async (line) => {
       const st = load(); st.threads[id] = { msgs: [], cwd: p.cwd }; save(st); loaded.add(id);
       reply({ thread: { id, status: { type: "idle" } }, model: p.model || "gpt-fake", modelProvider: "openai", cwd: p.cwd,
         sandbox: p.sandbox ?? null, approvalPolicy: p.approvalPolicy, approvalsReviewer: "user" });
-      return notify("thread/started", { thread: { id } });
+      notify("thread/started", { thread: { id } });
+      for (const name of (process.env.FAKE_CODEX_STARTUP_MCP ?? "").split(",").filter(Boolean)) startup(id, name);
+      return;
     }
     case "thread/resume": {
       const st = load();
@@ -64,6 +74,8 @@ rl.on("line", async (line) => {
   }
 });
 const interrupted = new Set();
+const startup = (threadId, name) => { notify("mcpServer/startupStatus/updated", { threadId, name, status: "starting", error: null, failureReason: null });
+  notify("mcpServer/startupStatus/updated", { threadId, name, status: "ready", error: null, failureReason: null }); };
 
 async function runTurn(threadId, turnId, text) {
   const st = load(); st.threads[threadId].msgs.push(text); save(st);
@@ -72,6 +84,8 @@ async function runTurn(threadId, turnId, text) {
   notify("thread/status/changed", { threadId, status: { type: "active", activeFlags: [] } });
   if (text.includes("DIE")) { await sleep(20); process.exit(1); }
   let answer = `echo: ${text}`;
+  const sm = /SRVSTART:(\S+)/.exec(text);
+  if (sm) { startup(threadId, sm[1]); await sleep(150); }
   if (text.includes("CMD")) {
     const itemId = "exec-" + crypto.randomUUID();
     const item = { type: "commandExecution", id: itemId, command: "/usr/bin/zsh -lc 'touch x.txt'", cwd: st.threads[threadId].cwd, status: "inProgress", commandActions: [] };

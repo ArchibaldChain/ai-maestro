@@ -2,16 +2,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { MCP_SERVER_NAME } from "../config.ts";
 import { CodexAppServer, type ThreadHandler } from "./codex-appserver.ts";
+import { cleanupStaleCodexHomes, realCodexHome } from "./codex-home.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
 } from "./types.ts";
 
 /**
- * S5/S5b: the `chat` deny profile hard-blocks every built-in read path, but any MCP server Codex
- * loads runs outside the sandbox (leak). S5c (turning user MCP servers off per thread) is not
- * verified, so Codex has no hard tool block: worker sessions only. Flip only after S5c passes.
+ * S5/S5b/S5c: the `chat` deny profile hard-blocks every built-in read path; MCP servers Codex loads
+ * run outside the sandbox, so chat/maestro-role threads run on a separate app-server with an isolated
+ * CODEX_HOME (auth.json copy + apps/plugins off, nothing else) and only our own MCP server may start.
+ * The hard tool block holds only in that isolated mode; workers stay on the shared normal-home server.
  */
-export const CODEX_HARD_TOOL_BLOCK_VERIFIED = false;
+export const CODEX_HARD_TOOL_BLOCK_VERIFIED = true;
+
+/** Chat/maestro roles (and the chat permission profile) run isolated. */
+export const isIsolatedSpec = (spec: Pick<SessionSpec, "role" | "profile">) =>
+  spec.role === "chat" || spec.role === "maestro" || spec.profile === "chat";
 
 const WORKER_SANDBOX = "workspace-write";
 /** "untrusted": everything except known-safe reads asks; each ask becomes a UI approval card. */
@@ -25,7 +31,7 @@ export function assertSafeCodexParams(params: unknown) {
   if (p?.approvalPolicy === "never") throw new Error("approvalPolicy 'never' is not allowed for Maestro sessions");
 }
 
-/** Thread settings for a profile. `chat` is the S5 deny profile (kept for when S5c passes; currently refused by validate()). */
+/** Thread settings for a profile. `chat` is the S5 deny profile + S5c feature flags; it must only run on the isolated-home app-server. */
 export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers">) {
   const config: Record<string, unknown> = {};
   if (spec.mcpServers?.length) {
@@ -36,6 +42,7 @@ export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | 
     // S5: named permission profile; do NOT also pass sandbox (conflicts).
     config.default_permissions = "chat";
     config.permissions = { chat: { filesystem: { ":root": "read", [spec.cwd]: "deny" } } };
+    config.features = { apps: false, plugins: false }; // S5c; mcp_servers stays unset: only our own server may be injected
     return { ...base, approvalPolicy: WORKER_APPROVAL, config };
   }
   return { ...base, approvalPolicy: WORKER_APPROVAL, sandbox: WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
@@ -74,14 +81,17 @@ class CodexSession implements AgentSession, ThreadHandler {
   private readonly sink: Sink;
   private readonly adapter: CodexAdapter;
   private readonly settings: Record<string, unknown>;
+  private readonly isolated: boolean;
+  private terminated = false;
 
-  constructor(adapter: CodexAdapter, server: CodexAppServer, settings: Record<string, unknown>, sink: Sink) {
-    this.adapter = adapter; this.server = server; this.settings = settings; this.sink = sink;
+  constructor(adapter: CodexAdapter, server: CodexAppServer, settings: Record<string, unknown>, sink: Sink, isolated = false) {
+    this.adapter = adapter; this.server = server; this.settings = settings; this.sink = sink; this.isolated = isolated;
   }
 
   get alive() { return this.loaded && !this.down; }
   get isTurnActive() { return this.turnActive; }
   describe() { return { thread: "loaded", thread_id: this.threadId, appserver_pid: this.server.pid, generation: this.server.generation,
+    isolated: this.isolated, codex_home: this.isolated ? this.server.homeDir : null,
     sandbox: this.settings.sandbox ?? null, approvalPolicy: this.settings.approvalPolicy, model: this.settings.model ?? null }; }
 
   private ev(kind: Extract<AdapterEvent, { type: "event" }>["kind"], payload: unknown, text?: string | null, agentId?: string | null) {
@@ -97,11 +107,37 @@ class CodexSession implements AgentSession, ThreadHandler {
     this.threadId = r?.thread?.id ?? resumeId;
     if (!this.threadId) throw new Error(`${method}: no thread id in response`);
     this.server.register(this.threadId, this);
+    const bad = this.server.violationFor(this.threadId); // reported before we could route it
+    if (bad) { await this.terminate(bad); throw new Error(violationMessage(bad)); }
     this.loaded = true; this.down = false;
     this.sink({ type: "raw", line: JSON.stringify({ maestro: method, response: { ...r, thread: { id: r?.thread?.id, status: r?.thread?.status } } }) });
     this.sink({ type: "native_id", nativeId: this.threadId, tools: null,
       info: { model: r?.model, modelProvider: r?.modelProvider, sandbox: r?.sandbox, approvalPolicy: r?.approvalPolicy,
         cwd: r?.cwd, reasoningEffort: r?.reasoningEffort, resumed: !!resumeId } });
+  }
+
+  onViolation(name: string) {
+    if (!this.loaded) return; // open() checks violationFor() itself
+    void this.terminate(name).then(() => {
+      this.sink({ type: "exit", crashed: true, payload: { thread: "terminated", error: violationMessage(name), mcp_server: name } });
+    });
+  }
+
+  /** Isolation assertion failed: kill the thread so nothing runs with an unexpected MCP server loaded. */
+  private async terminate(name: string) {
+    if (this.terminated) return;
+    this.terminated = true;
+    this.ev("error", { isolation_violation: name, thread_id: this.threadId, allowed: [MCP_SERVER_NAME] }, violationMessage(name));
+    const dropped = [...this.pending.keys()];
+    this.pending.clear();
+    if (dropped.length) this.sink({ type: "approvals_dropped", requestIds: dropped });
+    if (this.server.alive) {
+      if (this.turnActive && this.turnId) await this.server.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId }, 10_000).catch(() => {});
+      await this.server.request("thread/unsubscribe", { threadId: this.threadId }, 10_000).catch(() => {});
+    }
+    this.server.unregister(this.threadId);
+    this.loaded = false; this.turnActive = false;
+    this.adapter.forget(this);
   }
 
   send(text: string) {
@@ -317,6 +353,9 @@ class CodexSession implements AgentSession, ThreadHandler {
   pushQuota(q: Quota, raw: unknown) { this.sink({ type: "quota", quota: q, raw }); }
 }
 
+const violationMessage = (name: string) =>
+  `Isolation violated: MCP server '${name}' started in an isolated Codex session (only '${MCP_SERVER_NAME}' is allowed); the thread was terminated`;
+
 function approvalResponse(p: PendingReq, allow: boolean): unknown {
   switch (p.method) {
     case "item/commandExecution/requestApproval":
@@ -338,6 +377,9 @@ export interface CodexAdapterOptions {
   restartDelayMs?: number;
 }
 
+/** Temp CODEX_HOMEs of isolated app-servers live here (per data dir, so a second daemon never touches them). */
+export const isolatedHomeRoot = (dataDir: string) => path.join(dataDir, "tmp");
+
 export class CodexAdapter implements AgentAdapter {
   readonly agent = "codex" as const;
   readonly capabilities: Capabilities = {
@@ -350,36 +392,47 @@ export class CodexAdapter implements AgentAdapter {
     supportsHardToolBlock: CODEX_HARD_TOOL_BLOCK_VERIFIED,
   };
   readonly server: CodexAppServer;
+  /** Separate app-server for chat/maestro roles; its CODEX_HOME is an isolated temp copy (S5c). */
+  readonly isolatedServer: CodexAppServer;
   private sessions = new Set<CodexSession>();
   private lastActive: CodexSession | null = null;
   latestQuota: { quota: Quota; raw: unknown } | null = null;
 
   constructor(o: CodexAdapterOptions) {
+    cleanupStaleCodexHomes(isolatedHomeRoot(o.dataDir)); // crashed daemon left temp homes (credential copies) behind
     this.server = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs });
-    const errLog = path.join(o.dataDir, "codex-app-server.err");
-    this.server.on("stderr", (d: string) => { try { fs.mkdirSync(o.dataDir, { recursive: true }); fs.appendFileSync(errLog, d); } catch {} });
-    this.server.on("notification", (method: string, params: any) => {
-      if (method !== "account/rateLimits/updated") return;
-      const q = normalizeCodexQuota(params);
-      if (!q) return;
-      this.latestQuota = { quota: q, raw: params };
-      // account-level: attribute to the session whose turn started last
-      const target = this.lastActive && this.sessions.has(this.lastActive) ? this.lastActive : [...this.sessions].at(-1);
-      target?.pushQuota(q, params);
-    });
+    this.isolatedServer = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs,
+      isolatedHome: { root: isolatedHomeRoot(o.dataDir), realHome: realCodexHome(o.baseEnv ?? process.env) }, allowedMcpServers: [MCP_SERVER_NAME] });
+    for (const [srv, name] of [[this.server, "codex-app-server.err"], [this.isolatedServer, "codex-app-server-isolated.err"]] as const) {
+      const errLog = path.join(o.dataDir, name);
+      srv.on("stderr", (d: string) => { try { fs.mkdirSync(o.dataDir, { recursive: true }); fs.appendFileSync(errLog, d); } catch {} });
+      srv.on("notification", (method: string, params: any) => {
+        if (method !== "account/rateLimits/updated") return;
+        const q = normalizeCodexQuota(params);
+        if (!q) return;
+        this.latestQuota = { quota: q, raw: params };
+        // account-level: attribute to the session whose turn started last
+        const target = this.lastActive && this.sessions.has(this.lastActive) ? this.lastActive : [...this.sessions].at(-1);
+        target?.pushQuota(q, params);
+      });
+    }
   }
 
   noteActive(s: CodexSession) { this.lastActive = s; }
   forget(s: CodexSession) { this.sessions.delete(s); if (this.lastActive === s) this.lastActive = null; }
 
   validate(spec: Pick<SessionSpec, "role" | "profile">) {
-    if (!this.capabilities.supportsHardToolBlock && (spec.role === "chat" || spec.role === "maestro" || spec.profile === "chat" || spec.profile === "dev")) {
-      throw new Error(`Codex sessions can only be workers: role '${spec.role}' needs a hard tool block, and Codex loads user MCP servers outside its sandbox (S5b; S5c unverified). Create a Codex session with role "worker", or use Claude for chat.`);
-    }
+    if (spec.role === "maestro") throw new Error("the Codex Maestro role is not available until M4");
+    if (spec.profile === "dev") throw new Error("Codex chat sessions have no dev mode (no Edit/Write/Bash tool set can be hard-blocked selectively); use a Codex worker or Claude");
   }
 
   toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
     const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
+    if (isIsolatedSpec(spec)) {
+      return { profile: spec.profile, configured_tools: ["shell (exec_command, project dir denied by permission profile)", "built-in Codex tools"],
+        mcp_servers: [], sandbox: "permission profile 'chat' (project dir denied, rest read-only)", approval_policy: String(s.approvalPolicy),
+        notes: "isolated CODEX_HOME: user MCP servers, apps, plugins, skills and memories are not loaded; startup assertion terminates the thread if any MCP server other than maestro-ai appears" };
+    }
     return { profile: spec.profile, configured_tools: ["shell (exec_command)", "apply_patch", "built-in Codex tools"],
       mcp_servers: ["(user-configured Codex MCP servers load; they run outside the sandbox)"],
       sandbox: (s as any).sandbox ?? "permission profile 'chat'", approval_policy: String(s.approvalPolicy),
@@ -389,7 +442,8 @@ export class CodexAdapter implements AgentAdapter {
   private async open(spec: SessionSpec, resumeId: string | null, sink: Sink) {
     this.validate(spec);
     const settings = codexThreadSettings(spec);
-    const s = new CodexSession(this, this.server, settings, sink);
+    const isolated = isIsolatedSpec(spec);
+    const s = new CodexSession(this, isolated ? this.isolatedServer : this.server, settings, sink, isolated);
     await s.open(resumeId);
     this.sessions.add(s);
     return s;
@@ -398,5 +452,5 @@ export class CodexAdapter implements AgentAdapter {
   start(spec: SessionSpec, sink: Sink): Promise<AgentSession> { return this.open(spec, null, sink); }
   resume(spec: SessionSpec & { nativeId: string }, sink: Sink): Promise<AgentSession> { return this.open(spec, spec.nativeId, sink); }
   normalizeQuota(raw: unknown) { return normalizeCodexQuota(raw); }
-  async shutdown() { await this.server.stop(); }
+  async shutdown() { await Promise.all([this.server.stop(), this.isolatedServer.stop()]); }
 }

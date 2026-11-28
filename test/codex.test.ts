@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Store } from "../src/db.ts";
 import { SessionManager, type LiveMessage } from "../src/session-manager.ts";
@@ -19,7 +20,11 @@ function setup(o: { idleMs?: number; maxRunning?: number } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-cx-"));
   const proj = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-cxp-"));
   const codexLog = path.join(dir, "codex.log"), claudeLog = path.join(dir, "claude.log");
-  const baseEnv = { ...process.env, FAKE_CODEX_LOG: codexLog, FAKE_CODEX_STATE: path.join(dir, "codex-state.json"),
+  const realHome = path.join(dir, "real-codex-home"); // stands in for ~/.codex; never touch the real one
+  fs.mkdirSync(realHome, { recursive: true });
+  fs.writeFileSync(path.join(realHome, "auth.json"), '{"tokens":"fake-credential"}', { mode: 0o600 });
+  fs.writeFileSync(path.join(realHome, "config.toml"), '[mcp_servers.notion]\ncommand = "x"\n');
+  const baseEnv = { ...process.env, CODEX_HOME: realHome, FAKE_CODEX_LOG: codexLog, FAKE_CODEX_STATE: path.join(dir, "codex-state.json"),
     FAKE_CLAUDE_LOG: claudeLog, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak" };
   const store = new Store(path.join(dir, "t.db"));
   const mk = () => new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE, idleMs: o.idleMs, maxRunning: o.maxRunning,
@@ -41,7 +46,7 @@ function setup(o: { idleMs?: number; maxRunning?: number } = {}) {
   const status = (id: string, st: string, ms?: number) => store.getSession(id)?.status === st ? Promise.resolve() : next((m) => m.kind === "session" && m.session.id === id && m.session.status === st, ms);
   const codexCalls = () => fs.existsSync(codexLog) ? fs.readFileSync(codexLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const claudeSpawns = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.argv) : [];
-  return { dir, proj, store, manager, mk, attach, msgs, next, reply, approval, status, codexCalls, claudeSpawns };
+  return { dir, proj, realHome, baseEnv, store, manager, mk, attach, msgs, next, reply, approval, status, codexCalls, claudeSpawns };
 }
 
 test("codex profile settings and safety guards", () => {
@@ -59,15 +64,14 @@ test("codex profile settings and safety guards", () => {
   assert.deepEqual(q.windows, [{ name: "weekly", used: 0.24, resetsAt: 1, windowMins: 10080 }]);
 });
 
-test("codex worker: refuses chat/maestro roles, streams, approvals allow/deny, auto-accepts own MCP elicitation only", async () => {
+test("codex worker: refuses maestro role, streams, approvals allow/deny, auto-accepts own MCP elicitation only", async () => {
   const t = setup();
   try {
-    assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" }), /only be workers/);
     assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "codex", role: "maestro" }), /M4/);
     assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "gemini" }), /unknown agent/);
     const s = t.manager.createSession({ cwd: t.proj, agent: "codex", model: "gpt-mini" });
     assert.equal(s.role, "worker"); assert.equal(s.permission_profile, "worker"); assert.equal(s.agent, "codex");
-    assert.equal(t.manager.toolInfo(s).capabilities!.supportsHardToolBlock, false);
+    assert.equal(t.manager.toolInfo(s).capabilities!.supportsHardToolBlock, true);
 
     t.manager.sendMessage(s.id, "hello");
     await t.reply(s.id, "echo: hello");
@@ -113,6 +117,8 @@ test("codex worker: refuses chat/maestro roles, streams, approvals allow/deny, a
 
     const calls = t.codexCalls();
     assert.equal(calls.filter((c) => c.spawn).length, 1); // one shared app-server
+    assert.equal(calls.find((c) => c.spawn).codexHome, t.realHome); // workers keep the normal home
+    assert.equal(fs.existsSync(path.join(t.dir, "tmp")), false);
     assert.ok(calls.filter((c) => c.spawn).every((c) => !c.envHas.ANTHROPIC_API_KEY && !c.envHas.OPENAI_API_KEY));
     const start = calls.find((c) => c.method === "thread/start");
     assert.equal(start.params.sandbox, "workspace-write");
@@ -218,16 +224,19 @@ test("concurrency cap: overflow queued FIFO, idle LRU session evicted to dormant
   } finally { await t.manager.shutdown(); t.store.close(); }
 });
 
-test("HTTP: agent + role on create, codex chat refused with 400, state exposes quota per agent and capabilities", async () => {
+test("HTTP: agent + role on create, codex chat allowed, maestro refused with 400, state exposes quota per agent and capabilities", async () => {
   const t = setup();
   const srv = http.createServer(createHandler({ store: t.store, manager: t.manager, token: "tk" }));
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(srv.address() as any).port}`;
   const h = { authorization: "Bearer tk", "content-type": "application/json" };
   try {
-    const bad = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "chat" }) });
+    const bad = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "maestro" }) });
     assert.equal(bad.status, 400);
-    assert.match((await bad.json()).error, /only be workers/);
+    assert.match((await bad.json()).error, /M4/);
+    const chat = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "chat" }) });
+    assert.equal(chat.status, 201);
+    assert.deepEqual((await chat.json()).toolset.mcp_servers, []);
     const ok = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "worker", model: "x" }) });
     assert.equal(ok.status, 201);
     const s = await ok.json();
@@ -237,10 +246,123 @@ test("HTTP: agent + role on create, codex chat refused with 400, state exposes q
     await done;
     const st = await (await fetch(base + "/api/state", { headers: h })).json();
     assert.equal(st.quota.codex.windows[0].name, "weekly");
-    assert.equal(st.agents.codex.capabilities.supportsHardToolBlock, false);
+    assert.equal(st.agents.codex.capabilities.supportsHardToolBlock, true);
     assert.equal(st.agents.claude.capabilities.supportsHardToolBlock, true);
     const found = await (await fetch(base + "/api/search?q=FALCON", { headers: h })).json();
     assert.ok(found.length >= 1 && found.every((f: any) => f.session_id === s.id && f.snippet.length <= 500));
     assert.equal((await fetch(base + "/api/search", { headers: h })).status, 400);
   } finally { srv.closeAllConnections(); srv.close(); await t.manager.shutdown(); t.store.close(); }
+});
+
+const spawnsOf = (calls: any[]) => calls.filter((c) => c.spawn);
+const homes = (dir: string) => { try { return fs.readdirSync(path.join(dir, "tmp")); } catch { return []; } };
+const lastErr = (t: ReturnType<typeof setup>, id: string) => t.store.eventsAfter(0, id).filter((e) => e.kind === "error").map((e) => e.text ?? e.payload).join("\n");
+
+test("codex chat: isolated app-server (own CODEX_HOME, no API key), deny profile + features, worker stays on shared server, home deleted on stop", async () => {
+  const t = setup();
+  try {
+    const w = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker" });
+    t.manager.sendMessage(w.id, "work");
+    await t.reply(w.id, "echo: work");
+    const c = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat", model: "gpt-mini" });
+    assert.equal(c.permission_profile, "chat");
+    t.manager.sendMessage(c.id, "hello chat");
+    await t.reply(c.id, "echo: hello chat");
+    await t.status(c.id, "idle");
+
+    const calls = t.codexCalls();
+    const spawns = spawnsOf(calls);
+    assert.equal(spawns.length, 2); // shared worker server + separate isolated one
+    const [shared, iso] = spawns;
+    assert.equal(shared.codexHome, t.realHome);
+    assert.notEqual(iso.pid, shared.pid);
+    assert.ok(iso.codexHome.startsWith(path.join(t.dir, "tmp", "codex-home-")) && iso.codexHome !== t.realHome);
+    assert.deepEqual(iso.home.files, ["auth.json", "config.toml"]); // ONLY these two
+    assert.equal(iso.home.auth, '{"tokens":"fake-credential"}');
+    assert.equal(iso.home.authMode, "600"); assert.equal(iso.home.dirMode, "700");
+    assert.match(iso.home.config, /\[features\]\s+apps = false\s+plugins = false/);
+    assert.ok(!iso.home.config.includes("notion")); // the user's config is not copied
+    assert.ok(!iso.envHas.OPENAI_API_KEY && !iso.envHas.ANTHROPIC_API_KEY);
+    assert.deepEqual(spawns.map((x) => x.spawn), [["app-server"], ["app-server"]]); // no -s / sandbox / bypass flags
+
+    const starts = calls.filter((x) => x.method === "thread/start");
+    assert.equal(starts.length, 2);
+    const cs = starts[1].params;
+    assert.equal(cs.sandbox, undefined);
+    assert.equal(cs.model, "gpt-mini");
+    assert.equal(cs.config.default_permissions, "chat");
+    assert.deepEqual(cs.config.permissions.chat.filesystem, { ":root": "read", [fs.realpathSync(t.proj)]: "deny" });
+    assert.deepEqual(cs.config.features, { apps: false, plugins: false });
+    assert.equal(cs.config.mcp_servers, undefined); // no maestro-ai MCP server exists yet in M2
+    assert.equal(starts[0].params.sandbox, "workspace-write"); // worker path unchanged
+    assert.equal(starts[0].params.config, undefined);
+    const dir = iso.codexHome;
+    assert.ok(fs.existsSync(dir));
+    assert.equal(t.store.search("hello chat")[0].session_id, c.id);
+
+    await t.manager.shutdown();
+    assert.equal(fs.existsSync(dir), false, "temp CODEX_HOME removed on shutdown");
+    assert.deepEqual(homes(t.dir), []);
+    assert.ok(fs.existsSync(t.realHome));
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex chat: unexpected MCP server terminates the thread and marks the session error; own server is fine", async () => {
+  const t = setup();
+  try {
+    const ok = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(ok.id, "SRVSTART:maestro-ai go");
+    await t.reply(ok.id, "echo: SRVSTART:maestro-ai go");
+    await t.status(ok.id, "idle");
+
+    const bad = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(bad.id, "SRVSTART:notion go");
+    await t.status(bad.id, "error");
+    assert.match(lastErr(t, bad.id), /Isolation violated: MCP server 'notion'/);
+    assert.equal(t.manager.runtimeInfo(bad.id).live, false);
+    await new Promise((r) => setTimeout(r, 300)); // fake logs asynchronously
+    const calls = t.codexCalls();
+    assert.ok(calls.some((c) => c.method === "thread/unsubscribe")); // terminated on the server side
+    assert.equal(t.store.getSession(ok.id)!.status, "idle"); // other thread unaffected
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex chat: server announcing an unexpected MCP server right at thread start fails session start", async () => {
+  const t = setup();
+  (t.baseEnv as any).FAKE_CODEX_STARTUP_MCP = "codex_apps"; // read at spawn time
+  try {
+    const c = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(c.id, "hi");
+    await t.status(c.id, "error");
+    assert.match(lastErr(t, c.id), /codex_apps/);
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex isolated home: stale homes of dead daemons removed at startup, live ones kept; restart gets a fresh home", async () => {
+  const t = setup();
+  const root = path.join(t.dir, "tmp");
+  const deadPid = spawnSync(process.execPath, ["-e", "console.log(process.pid)"]).stdout.toString().trim(); // a pid that has exited
+  fs.mkdirSync(path.join(root, `codex-home-${deadPid}-abc`), { recursive: true });
+  fs.writeFileSync(path.join(root, `codex-home-${deadPid}-abc`, "auth.json"), "stale");
+  fs.mkdirSync(path.join(root, `codex-home-${process.pid}-live`), { recursive: true });
+  fs.mkdirSync(path.join(root, "unrelated"), { recursive: true });
+  try {
+    t.mk(); // a new daemon start: constructs adapters and sweeps
+    assert.deepEqual(homes(t.dir).sort(), [`codex-home-${process.pid}-live`, "unrelated"]);
+
+    const c = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(c.id, "one");
+    await t.reply(c.id, "echo: one");
+    const first = spawnsOf(t.codexCalls()).at(-1).codexHome;
+    // credential rotated on disk; the app-server dies; the restart copies the fresh credential into a NEW home
+    fs.writeFileSync(path.join(t.realHome, "auth.json"), '{"tokens":"rotated"}');
+    t.manager.sendMessage(c.id, "DIE now");
+    await t.status(c.id, "error");
+    await t.status(c.id, "idle", 8000).catch(() => {});
+    const spawns = spawnsOf(t.codexCalls());
+    const last = spawns.at(-1);
+    assert.ok(spawns.length >= 2 && last.codexHome !== first);
+    assert.equal(last.home.auth, '{"tokens":"rotated"}');
+    assert.equal(fs.existsSync(first), false, "dead process's home removed");
+  } finally { await t.manager.shutdown(); t.store.close(); }
 });
