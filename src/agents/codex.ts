@@ -35,7 +35,8 @@ export function assertSafeCodexParams(params: unknown) {
 export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers"> & { runCwd?: string }) {
   const config: Record<string, unknown> = {};
   if (spec.mcpServers?.length) {
-    config.mcp_servers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { command: m.command, args: m.args ?? [], ...(m.env ? { env: m.env } : {}) }]));
+    // OBSERVED (0.154.0): per-thread streamable-HTTP server with static http_headers; sent over the app-server's stdin only.
+    config.mcp_servers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { url: m.url, http_headers: { Authorization: `Bearer ${m.token}` } }]));
   }
   const base: Record<string, unknown> = { cwd: spec.cwd, model: spec.model || null, developerInstructions: spec.instructions || null };
   if (spec.profile === "chat") {
@@ -47,7 +48,7 @@ export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | 
     config.default_permissions = "chat";
     config.permissions = { chat: { filesystem: fsRules } };
     base.cwd = spec.runCwd ?? spec.cwd;
-    config.features = { apps: false, plugins: false }; // S5c; mcp_servers stays unset: only our own server may be injected
+    config.features = { apps: false, plugins: false }; // S5c; mcp_servers holds only our own server (startup assertion)
     return { ...base, approvalPolicy: WORKER_APPROVAL, config };
   }
   return { ...base, approvalPolicy: WORKER_APPROVAL, sandbox: WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
@@ -455,11 +456,11 @@ export class CodexAdapter implements AgentAdapter {
     const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
     if (isIsolatedSpec(spec)) {
       return { profile: spec.profile, configured_tools: ["shell (exec_command, project dir denied by permission profile)", "built-in Codex tools"],
-        mcp_servers: [], sandbox: "permission profile 'chat' (project dir denied, rest read-only; thread runs in an empty per-session dir)", approval_policy: String(s.approvalPolicy),
+        mcp_servers: [MCP_SERVER_NAME], sandbox: "permission profile 'chat' (project dir denied, rest read-only; thread runs in an empty per-session dir)", approval_policy: String(s.approvalPolicy),
         notes: "isolated CODEX_HOME: user MCP servers, apps, plugins, skills and memories are not loaded; startup assertion terminates the thread if any MCP server other than maestro-ai appears" };
     }
     return { profile: spec.profile, configured_tools: ["shell (exec_command)", "apply_patch", "built-in Codex tools"],
-      mcp_servers: ["(user-configured Codex MCP servers load; they run outside the sandbox)"],
+      mcp_servers: [MCP_SERVER_NAME, "(user-configured Codex MCP servers load; they run outside the sandbox)"],
       sandbox: (s as any).sandbox ?? "permission profile 'chat'", approval_policy: String(s.approvalPolicy),
       notes: "workspace-write sandbox; commands/file changes outside the safe set ask for approval in the UI" };
   }

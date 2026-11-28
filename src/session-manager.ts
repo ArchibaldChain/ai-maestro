@@ -1,7 +1,11 @@
 import { EventEmitter } from "node:events";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { MCP_SERVER_NAME } from "./config.ts";
 import { createAdapterRegistry } from "./agents/registry.ts";
+import { toolsForRole } from "./mcp.ts";
+import { createWorktree, gitToplevel, SUBSESSION_NAME } from "./worktree.ts";
 import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, Quota, SessionSpec } from "./agents/types.ts";
 import type { AgentKind, EventRow, PermissionProfile, Role, SessionRow, SessionStatus, Store } from "./db.ts";
 
@@ -24,18 +28,31 @@ export type LiveMessage =
   | { kind: "rate_limit"; info: any; agent: AgentKind; quota: Quota }
   | { kind: "approvals"; approvals: PendingApproval[] };
 
+interface Queued { text: string; trigger: string }
+
+/** Why a handle is being stopped. parent/cascade = stop_session or a cascading stop: no wake_when_done notice. */
+export type StopReason = "user" | "idle" | "evicted" | "parent" | "cascade" | "dev-mode";
+
 /** Per-session runtime state. A session holds a "slot" while its handle is alive or starting. */
 interface Live {
   adapter: AgentAdapter;
   handle: AgentSession | null;
   starting: boolean;
-  queue: string[];
+  queue: Queued[];
+  /** wake_when_done notice already sent for the current turn (avoid a second one from exit after turn_done). */
+  notified: boolean;
   turnActive: boolean;
   raw: fs.WriteStream | null;
   idleTimer: NodeJS.Timeout | null;
   lastActive: number;
-  stopReason: string | null;
+  stopReason: StopReason | null;
 }
+
+export interface SpawnArgs { task: string; agent?: string; model?: string; name?: string; worktree?: boolean; wakeWhenDone?: boolean }
+export interface Report { status: "done" | "failed" | "blocked"; summary: string; files_changed: string[] }
+
+/** G7: wake_when_done notice <= ~500 chars; summary part <= 400. */
+export const NOTICE_SUMMARY_MAX = 400;
 
 export interface ManagerOptions {
   store: Store;
@@ -52,6 +69,11 @@ export interface ManagerOptions {
   idleMs?: number;
   /** Max live sessions (processes / loaded threads); overflow is queued FIFO (design §4, §8.4: 6). */
   maxRunning?: number;
+  /** URL of the daemon's MCP endpoint (http://127.0.0.1:<port>/mcp). Unset = no MCP injected (unit tests of old paths). */
+  mcpUrl?: string;
+  /** Sub-session limits: depth below a top-level session, live children per parent. */
+  maxDepth?: number;
+  maxChildren?: number;
 }
 
 function sumUsage(prev: any, u: any, costDelta: number) {
@@ -76,6 +98,9 @@ export class SessionManager extends EventEmitter {
   private live = new Map<string, Live>();
   private waitlist: string[] = []; // FIFO of queued session ids
   private approvals = new Map<string, PendingApproval>(); // key: sessionId/requestId
+  /** Per-session MCP credentials (memory only; minted per process/thread start, revoked on exit). token -> session id */
+  private mcpTokens = new Map<string, string>();
+  private tokenOf = new Map<string, string>();
   /** Latest Claude rate_limit_event info (M1 shape, kept for compatibility). */
   rateLimit: any = null;
   /** Latest normalized quota per agent (top-bar icon). */
@@ -83,8 +108,11 @@ export class SessionManager extends EventEmitter {
   readonly adapters: AdapterRegistry;
   readonly idleMs: number;
   readonly maxRunning: number;
+  readonly maxDepth: number;
+  readonly maxChildren: number;
   private readonly o: ManagerOptions;
   private shuttingDown = false;
+  private pendingStarts = new Set<Promise<AgentSession>>();
 
   constructor(o: ManagerOptions) {
     super();
@@ -92,6 +120,8 @@ export class SessionManager extends EventEmitter {
     this.adapters = o.adapters ?? createAdapterRegistry({ dataDir: o.dataDir, claudeBin: o.claudeBin, codexBin: o.codexBin, baseEnv: o.baseEnv });
     this.idleMs = o.idleMs ?? 60 * 60_000;
     this.maxRunning = Math.max(1, o.maxRunning ?? 6);
+    this.maxDepth = Math.max(1, o.maxDepth ?? 2);
+    this.maxChildren = Math.max(1, o.maxChildren ?? 8);
     o.store.markAllDormant();
     for (const [agent, ad] of this.adapters) {
       const last = o.store.latestEvent("rate_limit", agent);
@@ -127,10 +157,15 @@ export class SessionManager extends EventEmitter {
     return a;
   }
 
-  createSession(p: { cwd: string; name?: string; model?: string; devMode?: boolean; agent?: string; role?: string }): SessionRow {
+  /**
+   * Internal create path. The HTTP API only ever passes role chat (server.ts); worker rows come from spawnSubsession
+   * (and from tests/scripts that call the manager directly).
+   */
+  createSession(p: { cwd: string; name?: string; model?: string; devMode?: boolean; agent?: string; role?: string;
+    parentSessionId?: string; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null; createdBy?: string }): SessionRow {
     const agent = (p.agent || "claude") as AgentKind;
     const adapter = this.adapterFor(agent);
-    const role = (p.role || (agent === "codex" ? "worker" : "chat")) as Role;
+    const role = (p.role || "chat") as Role;
     if (!["chat", "worker", "maestro"].includes(role)) throw new Error(`invalid role '${role}'`);
     if (role === "maestro") throw new Error("the Maestro role is not available yet (milestone M4)");
     const devMode = role === "chat" && !!p.devMode;
@@ -138,9 +173,123 @@ export class SessionManager extends EventEmitter {
     const cwd = path.resolve(p.cwd);
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error(`not a directory: ${cwd}`);
     const model = p.model || this.o.defaultModels?.[agent] || (agent === "claude" ? this.o.defaultModel : undefined);
-    const s = this.o.store.createSession({ cwd, name: p.name || path.basename(cwd), model, devMode, agent, role });
+    const s = this.o.store.createSession({ cwd, name: p.name || path.basename(cwd), model, devMode, agent, role,
+      parentSessionId: p.parentSessionId ?? null, projectId: p.projectId, wakeWhenDone: p.wakeWhenDone, worktree: p.worktree ?? null,
+      branch: p.branch ?? null, createdBy: p.createdBy });
     this.publish({ kind: "session", session: s });
     return s;
+  }
+
+  /** Live children = not dormant / error / archived (finished ones can be stopped to free the slot). */
+  private liveChildren(id: string) {
+    return this.o.store.children(id).filter((c) => !["dormant", "error", "archived"].includes(c.status));
+  }
+
+  /**
+   * spawn_subsession (design §5.1): worker child in the caller's project, optional git worktree, first message = task.
+   * Non-blocking: returns once the row exists and the first turn is queued.
+   */
+  spawnSubsession(callerId: string, a: SpawnArgs) {
+    const caller = this.o.store.getSession(callerId);
+    if (!caller) throw new Error("no such session");
+    if (caller.role !== "chat") throw new Error(`${caller.role} sessions cannot spawn sub-sessions`);
+    const depth = this.o.store.depth(caller.id) + 1;
+    if (depth > this.maxDepth) throw new Error(`sub-session depth limit reached (max ${this.maxDepth}, MAESTRO_MAX_DEPTH)`);
+    const live = this.liveChildren(caller.id);
+    if (live.length >= this.maxChildren) {
+      throw new Error(`too many live sub-sessions (${live.length}/${this.maxChildren}, MAESTRO_MAX_CHILDREN); stop_session finished ones first`);
+    }
+    const agent = (a.agent || caller.agent) as AgentKind;
+    if (!this.adapters.has(agent)) throw new Error(`unknown agent '${a.agent}' (use claude or codex)`);
+    const model = a.model?.trim() || (agent === caller.agent ? caller.model ?? undefined : undefined);
+    const project = this.o.store.getProject(caller.project_id);
+    if (!project) throw new Error("caller has no project");
+    let name = a.name?.trim();
+    if (name) {
+      if (!SUBSESSION_NAME.test(name)) throw new Error(`invalid name '${name}': letters, digits, '.', '_', '-' only, max 40, starting with a letter or digit`);
+      const clash = this.o.store.sessionByName(project.id, name);
+      if (clash) throw new Error(`name '${name}' is already used by session ${clash.id} in this project; pick another name`);
+    } else {
+      do name = `sub-${crypto.randomBytes(3).toString("hex")}`; while (this.o.store.sessionByName(project.id, name));
+    }
+    const isGit = !!gitToplevel(project.path);
+    const useWt = isGit && a.worktree !== false;
+    const wt = useWt ? createWorktree(project.path, name) : null; // throws a clean error on collisions
+    const s = this.createSession({ cwd: wt?.cwd ?? project.path, name, model, agent, role: "worker", parentSessionId: caller.id,
+      projectId: project.id, wakeWhenDone: !!a.wakeWhenDone, worktree: wt?.path ?? null, branch: wt?.branch ?? null,
+      createdBy: `session:${caller.id}` });
+    this.record(caller.id, { kind: "status", payload: { spawned: { id: s.id, name, agent, model: s.model, worktree: wt?.path ?? null, branch: wt?.branch ?? null,
+      wake_when_done: !!a.wakeWhenDone } } });
+    this.sendMessage(s.id, a.task, "tool:spawn_subsession");
+    const st = this.o.store.getSession(s.id)!;
+    return { session_id: s.id, name, agent, model: st.model, status: st.status === "queued" ? "queued" : "started", cwd: st.cwd,
+      worktree: wt?.path ?? null, branch: wt?.branch ?? null,
+      ...(a.worktree === true && !isGit ? { note: "project is not a git repository: running in the project dir" } : {}),
+      ...(wt ? { note: `worktree from HEAD ${wt.base.slice(0, 10)}; uncommitted changes of the main tree are not in it` } : {}) };
+  }
+
+  /** report_result: stored on the row (latest wins) + a status event (searchable). */
+  reportResult(id: string, r: Report) {
+    this.o.store.updateSession(id, { report: JSON.stringify({ ...r, ts: new Date().toISOString() }) });
+    this.record(id, { kind: "status", trigger: "tool:report_result", payload: { report: r }, text: `report ${r.status}: ${r.summary}`.slice(0, 2000) });
+    this.publish({ kind: "session", session: this.o.store.getSession(id)! });
+    const live = this.live.get(id);
+    if (live) live.notified = false; // the notice for this turn should carry the report
+  }
+
+  /** MCP identity: session row for a live per-session token, else null. */
+  mcpCaller(token: string): SessionRow | null {
+    const id = token ? this.mcpTokens.get(token) : undefined;
+    return id ? this.o.store.getSession(id) ?? null : null;
+  }
+
+  private mintToken(id: string): string {
+    this.revokeToken(id);
+    const t = crypto.randomBytes(32).toString("base64url");
+    this.mcpTokens.set(t, id);
+    this.tokenOf.set(id, t);
+    return t;
+  }
+
+  private revokeToken(id: string) {
+    const t = this.tokenOf.get(id);
+    if (t) { this.mcpTokens.delete(t); this.tokenOf.delete(id); }
+  }
+
+  /**
+   * wake_when_done (design §5.1): one short user message into the parent (trigger "wake"), which wakes it if dormant
+   * (normal queue / concurrency rules). Never sent for stops the parent itself caused.
+   */
+  private notifyParent(childId: string, outcome: "done" | "error" | "stopped") {
+    const c = this.o.store.getSession(childId);
+    if (!c?.parent_session_id || !c.wake_when_done) return;
+    const parent = this.o.store.getSession(c.parent_session_id);
+    if (!parent || parent.status === "archived") return;
+    let rep: any = null;
+    try { rep = c.report ? JSON.parse(c.report) : null; } catch {}
+    const last = this.o.store.lastEventOf(c.id, ["assistant_msg"])?.text ?? "";
+    let body = rep ? `${rep.status}: ${rep.summary}` : outcome === "done" ? last || "(no reply)" : outcome === "error" ? "the turn failed or the process died" : "stopped by the user";
+    body = body.replace(/\s+/g, " ").trim();
+    if (body.length > NOTICE_SUMMARY_MAX) body = body.slice(0, NOTICE_SUMMARY_MAX - 1) + "…";
+    const verb = rep ? (rep.status === "done" ? "finished" : rep.status) : outcome === "done" ? "finished a turn" : outcome;
+    const text = `[subsession ${c.name} ${verb}] ${body} (id ${c.id}; read_session for more)`;
+    try { this.sendMessage(parent.id, text, "wake"); }
+    catch (e: any) { this.record(c.id, { kind: "error", payload: { wake_parent_failed: e.message } }); }
+  }
+
+  /** Stop a session and every descendant (children first). Returns the sessions that were stopped/unqueued. */
+  async stopTree(id: string, reason: StopReason = "cascade"): Promise<SessionRow[]> {
+    const root = this.o.store.getSession(id);
+    if (!root) throw new Error("no such session");
+    const all = [...this.o.store.descendants(id).reverse(), root];
+    const stopped: SessionRow[] = [];
+    for (const s of all) {
+      const l = this.live.get(s.id);
+      if (!l && !this.waitlist.includes(s.id)) continue;
+      await this.stopProcess(s.id, s.id === id ? reason : "cascade");
+      stopped.push(s);
+    }
+    return stopped;
   }
 
   toolInfo(s: SessionRow) {
@@ -148,6 +297,7 @@ export class SessionManager extends EventEmitter {
     const ad = this.adapters.get(s.agent);
     const t = ad?.toolset({ role: s.role, profile, cwd: s.cwd });
     return {
+      mcp_tools: this.o.mcpUrl ? toolsForRole(s.role).map((n) => `${MCP_SERVER_NAME}.${n}`) : [],
       agent: s.agent,
       role: s.role,
       profile,
@@ -178,24 +328,25 @@ export class SessionManager extends EventEmitter {
     return n;
   }
 
-  private spec(s: SessionRow): SessionSpec {
+  private spec(s: SessionRow, token: string | null): SessionSpec {
     const profile = profileOf(s);
-    return { sessionId: s.id, cwd: s.cwd, role: s.role, profile, model: s.model, nativeId: s.native_id, mcpServers: [],
-      // G5: short fixed text; memory pointer arrives in M5.
-      instructions: `You are running inside Maestro session "${s.name}" (agent ${s.agent}, role ${s.role}, profile ${profile}). Work only in ${s.cwd}.` };
+    const tools = toolsForRole(s.role);
+    const mcpServers = this.o.mcpUrl && token && tools.length ? [{ name: MCP_SERVER_NAME, url: this.o.mcpUrl, token, tools }] : [];
+    return { sessionId: s.id, cwd: s.cwd, role: s.role, profile, model: s.model, nativeId: s.native_id, mcpServers,
+      instructions: instructionsFor(s, profile, mcpServers.length > 0, s.parent_session_id ? this.o.store.getSession(s.parent_session_id)?.name ?? null : null) };
   }
 
-  sendMessage(id: string, text: string) {
+  sendMessage(id: string, text: string, trigger = "user") {
     const s = this.o.store.getSession(id);
     if (!s) throw new Error("no such session");
     if (s.status === "archived") throw new Error("session archived");
     let live = this.live.get(id);
     if (!live) {
-      live = { adapter: this.adapterFor(s.agent), handle: null, starting: false, queue: [], turnActive: false, raw: null,
+      live = { adapter: this.adapterFor(s.agent), handle: null, starting: false, queue: [], notified: false, turnActive: false, raw: null,
         idleTimer: null, lastActive: Date.now(), stopReason: null };
       this.live.set(id, live);
     }
-    live.queue.push(text);
+    live.queue.push({ text, trigger });
     live.lastActive = Date.now();
     this.clearIdle(live);
     if (live.handle?.alive) { this.pump(id, live); return; }
@@ -223,18 +374,21 @@ export class SessionManager extends EventEmitter {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     live.raw = fs.createWriteStream(path.join(dir, "raw.jsonl"), { flags: "a" });
     const sink = (e: AdapterEvent) => this.onAdapterEvent(s.id, live, e);
-    const spec = this.spec(s);
+    const spec = this.spec(s, this.o.mcpUrl ? this.mintToken(s.id) : null);
     const p = wake ? live.adapter.resume({ ...spec, nativeId: s.native_id! }, sink) : live.adapter.start(spec, sink);
+    this.pendingStarts.add(p);
+    p.finally(() => this.pendingStarts.delete(p)).catch(() => {});
     p.then((handle) => {
       live.starting = false;
       live.handle = handle;
-      if (this.shuttingDown) { handle.stop().catch(() => {}); return; }
+      if (this.shuttingDown) return; // shutdown() stops it after awaiting pendingStarts
       this.record(s.id, { kind: "status", payload: { ...handle.describe(), ...(wake ? { lifecycle: "woke" } : {}) } });
       if (live.queue.length) this.pump(s.id, live);
       else { this.setStatus(s.id, "idle"); this.armIdle(s.id, live); }
     }).catch((err: Error) => {
       live.starting = false;
       live.queue.length = 0;
+      this.revokeToken(s.id);
       live.raw?.end(); live.raw = null;
       if (this.live.get(s.id) === live) this.live.delete(s.id);
       this.record(s.id, { kind: "error", payload: { start_failed: err.message, agent: s.agent, wake } });
@@ -287,11 +441,12 @@ export class SessionManager extends EventEmitter {
 
   private pump(id: string, live: Live) {
     if (live.turnActive || !live.queue.length || !live.handle?.alive) return;
-    const text = live.queue.shift()!;
+    const { text, trigger } = live.queue.shift()!;
     live.turnActive = true;
+    live.notified = false;
     live.lastActive = Date.now();
     this.clearIdle(live);
-    this.record(id, { kind: "user_msg", trigger: "user", payload: { text }, text });
+    this.record(id, { kind: "user_msg", trigger, payload: { text }, text });
     try { live.handle.send(text); }
     catch (e: any) {
       live.turnActive = false;
@@ -321,13 +476,13 @@ export class SessionManager extends EventEmitter {
     const s = this.o.store.getSession(id);
     if (!s) throw new Error("no such session");
     if (s.role !== "chat") throw new Error("dev mode only applies to chat sessions");
-    await this.stopProcess(id);
+    await this.stopProcess(id, "dev-mode");
     this.o.store.updateSession(id, { dev_mode: enabled ? 1 : 0, permission_profile: enabled ? "dev" : "chat" });
     this.record(id, { kind: "status", payload: { dev_mode: enabled, note: "process restarts with --resume on next message" } });
     this.publish({ kind: "session", session: this.o.store.getSession(id)! });
   }
 
-  async stopProcess(id: string) {
+  async stopProcess(id: string, reason: StopReason = "user") {
     const qi = this.waitlist.indexOf(id);
     if (qi >= 0) {
       this.waitlist.splice(qi, 1);
@@ -338,7 +493,7 @@ export class SessionManager extends EventEmitter {
     }
     const live = this.live.get(id);
     if (live?.handle?.alive) {
-      live.stopReason ??= "user";
+      live.stopReason ??= reason;
       this.clearIdle(live);
       await live.handle.stop();
     }
@@ -347,6 +502,7 @@ export class SessionManager extends EventEmitter {
   async shutdown() {
     this.shuttingDown = true;
     for (const l of this.live.values()) this.clearIdle(l);
+    await Promise.allSettled([...this.pendingStarts]); // a handle still starting would otherwise outlive the store
     await Promise.all([...this.live.keys()].map((id) => this.stopProcess(id)));
     await Promise.all([...this.adapters.values()].map((a) => a.shutdown().catch(() => {})));
   }
@@ -404,6 +560,7 @@ export class SessionManager extends EventEmitter {
         live.turnActive = false;
         live.lastActive = Date.now();
         this.setStatus(id, this.hasApprovals(id) ? "awaiting_input" : e.isError ? "error" : "idle");
+        if (!live.queue.length && !this.hasApprovals(id) && !live.notified) { live.notified = true; this.notifyParent(id, e.isError ? "error" : "done"); }
         this.pump(id, live);
         this.armIdle(id, live);
         if (this.waitlist.length) this.evictIdle(); // this session may now be idle and give its slot away
@@ -414,16 +571,35 @@ export class SessionManager extends EventEmitter {
         for (const k of dropped) this.approvals.delete(k);
         if (dropped.length) this.publish({ kind: "approvals", approvals: this.listApprovals() });
         this.clearIdle(live);
+        const wasTurn = live.turnActive;
         live.turnActive = false;
         live.queue.length = 0;
         live.handle = null;
+        this.revokeToken(id);
         live.raw?.end(); live.raw = null;
         if (this.live.get(id) === live) this.live.delete(id);
         this.record(id, { kind: "status", payload: { ...(e.payload as object), ...(live.stopReason ? { reason: live.stopReason } : {}) } });
         this.setStatus(id, e.crashed ? "error" : "dormant");
+        // children of a stopped/dormant parent keep running (design §4); only the child -> parent notice happens here
+        if (!live.notified && (e.crashed || (live.stopReason === "user" && wasTurn))) { live.notified = true; this.notifyParent(id, e.crashed ? "error" : "stopped"); }
         this.startNext();
         return;
       }
     }
   }
+}
+
+/** Short per-role instructions (G5: <= 2K chars; asserted in tests). */
+export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | "cwd" | "branch">, profile: PermissionProfile, mcp: boolean, parentName: string | null): string {
+  const head = `You are running inside Maestro session "${s.name}" (agent ${s.agent}, role ${s.role}, profile ${profile}).`;
+  if (s.role === "worker") {
+    return [head, `You are a worker sub-session${parentName ? ` started by session "${parentName}"` : ""}. Work only in ${s.cwd}${s.branch ? ` (git worktree on branch ${s.branch}; commit there if useful)` : ""}.`,
+      "Never run git push and never touch files outside this directory. Writes and commands may need the user's approval; wait for it.",
+      mcp ? `When the task is finished, failed or blocked, call the report_result tool of the ${MCP_SERVER_NAME} MCP server once with status and a short summary: that is how your result reaches your parent.` : ""].filter(Boolean).join(" ");
+  }
+  if (!mcp) return `${head} Work only in ${s.cwd}.`;
+  return [head, `Project: ${s.cwd}.`, profile === "chat" ? "You have no file or shell tools." : "Dev mode: you also have file and shell tools.",
+    `To read or change code, run commands or do other project work, delegate with the ${MCP_SERVER_NAME} tool spawn_subsession (one clear, self-contained task each; in a git project it runs in its own worktree and branch).`,
+    "Set wake_when_done:true to get a short message when it finishes; otherwise check with list_children / read_session. Use send_to_session for follow-ups and stop_session to stop one.",
+    "Each sub-session costs quota: do not spawn for things you can answer yourself."].join(" ");
 }

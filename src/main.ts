@@ -1,5 +1,5 @@
 import http from "node:http";
-import { APP_NAME, loadConfig } from "./config.ts";
+import { APP_NAME, MCP_PATH, loadConfig } from "./config.ts";
 import { Store } from "./db.ts";
 import { SessionManager } from "./session-manager.ts";
 import { createHandler } from "./server.ts";
@@ -15,7 +15,9 @@ if (await tcpProbe("127.0.0.1", cfg.port, 500)) {
 
 const store = new Store(cfg.dbPath, { log: (m) => console.log(`[${APP_NAME}] ${m}`) });
 const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg.claudeBin, codexBin: cfg.codexBin,
-  defaultModel: cfg.defaultModel, defaultModels: { codex: cfg.codexDefaultModel }, idleMs: cfg.idleMinutes * 60_000, maxRunning: cfg.maxRunning });
+  defaultModel: cfg.defaultModel, defaultModels: { codex: cfg.codexDefaultModel }, idleMs: cfg.idleMinutes * 60_000, maxRunning: cfg.maxRunning,
+  // The CLIs run on this host and always reach the MCP endpoint over loopback (bound below).
+  mcpUrl: `http://127.0.0.1:${cfg.port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren });
 const handler = createHandler({ store, manager, token });
 
 // Bind only loopback + the Tailscale address; never 0.0.0.0 (design §8.2).
@@ -36,7 +38,8 @@ for (const host of hosts) {
 }
 
 console.log(`[${APP_NAME}] data dir: ${cfg.dataDir} (schema v${store.migration.to})`);
-console.log(`[${APP_NAME}] idle -> dormant after ${cfg.idleMinutes} min; max ${cfg.maxRunning} live sessions`);
+console.log(`[${APP_NAME}] idle -> dormant after ${cfg.idleMinutes} min; max ${cfg.maxRunning} live sessions; sub-sessions: depth ${cfg.maxDepth}, ${cfg.maxChildren} live children per parent`);
+console.log(`[${APP_NAME}] MCP server '${APP_NAME}' at http://127.0.0.1:${cfg.port}${MCP_PATH} (per-session tokens)`);
 console.log(`[${APP_NAME}] token file: ${cfg.tokenPath} (0600)${created ? " - generated now" : ""}`);
 if (created) console.log(`[${APP_NAME}] token: ${token}`);
 for (const s of servers) {

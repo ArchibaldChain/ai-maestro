@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ClaudeRunner, PROFILE_TOOLS, type RunnerEvent } from "../claude-runner.ts";
+import { ClaudeRunner, MCP_TOKEN_ENV, PROFILE_TOOLS, type RunnerEvent } from "../claude-runner.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
 } from "./types.ts";
@@ -146,20 +146,28 @@ export class ClaudeAdapter implements AgentAdapter {
   validate(_spec: Pick<SessionSpec, "role" | "profile">) { /* all roles supported */ }
 
   toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
-    return { profile: spec.profile, configured_tools: [...PROFILE_TOOLS[spec.profile]], mcp_servers: [] };
+    return { profile: spec.profile, configured_tools: [...PROFILE_TOOLS[spec.profile]], mcp_servers: ["maestro-ai (strict: no other MCP server)"] };
   }
 
   private open(spec: SessionSpec, resumeId: string | null, sink: Sink): AgentSession {
     let mcpConfigPath: string | null = null;
+    const extraEnv: Record<string, string> = {};
+    const allowedTools: string[] = [];
     if (spec.mcpServers?.length) {
+      if (spec.mcpServers.length > 1) throw new Error("only one MCP server (maestro-ai) is supported per session");
+      const m = spec.mcpServers[0];
       const dir = path.join(this.o.dataDir, "run");
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       mcpConfigPath = path.join(dir, `mcp-${spec.sessionId}.json`);
-      const mcpServers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { command: m.command, args: m.args ?? [], env: m.env ?? {} }]));
+      // OBSERVED (2.1.329): --mcp-config expands ${VAR} in headers from the CLI's own env, so the file carries only the
+      // placeholder and the token lives in this child's env (never on disk, never in the recorded args).
+      const mcpServers = { [m.name]: { type: "http", url: m.url, headers: { Authorization: `Bearer \${${MCP_TOKEN_ENV}}` } } };
       fs.writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers }), { mode: 0o600 });
+      extraEnv[MCP_TOKEN_ENV] = m.token;
+      for (const t of m.tools) allowedTools.push(`mcp__${m.name}__${t}`);
     }
     const runner = new ClaudeRunner({ claudeBin: this.o.claudeBin, cwd: spec.cwd, profile: spec.profile, model: spec.model,
-      resumeId, baseEnv: this.o.baseEnv, appendSystemPrompt: spec.instructions || null, mcpConfigPath });
+      resumeId, baseEnv: this.o.baseEnv, appendSystemPrompt: spec.instructions || null, mcpConfigPath, allowedTools, extraEnv });
     const s = new ClaudeSession(runner, sink);
     runner.start();
     return s;

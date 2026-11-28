@@ -8,8 +8,10 @@ import path from "node:path";
  */
 export const APP_NAME = "maestro-ai";
 
-/** MCP server name (tools appear as mcp__<MCP_SERVER_NAME>__<tool>). Server itself arrives in M3. */
+/** MCP server name (tools appear as mcp__<MCP_SERVER_NAME>__<tool>). Served by the daemon at MCP_PATH (M3). */
 export const MCP_SERVER_NAME = APP_NAME;
+/** Streamable-HTTP MCP endpoint on the daemon's own listeners; auth = per-session bearer token (never the UI token). */
+export const MCP_PATH = "/mcp";
 
 export const COOKIE_NAME = `${APP_NAME}_token`;
 
@@ -43,6 +45,10 @@ export interface Config {
   idleMinutes: number;
   /** Max live sessions (Claude processes + loaded Codex threads); overflow queues. */
   maxRunning: number;
+  /** Max sub-session depth below a top-level session (1 = children only). */
+  maxDepth: number;
+  /** Max live (not dormant/error/archived) children per parent. */
+  maxChildren: number;
 }
 
 function num(v: string | undefined, def: number, min: number): number {
@@ -64,5 +70,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     codexDefaultModel: env.MAESTRO_CODEX_DEFAULT_MODEL || undefined,
     idleMinutes: num(env.MAESTRO_IDLE_MINUTES, 60, 0.01),
     maxRunning: Math.floor(num(env.MAESTRO_MAX_RUNNING, 6, 1)),
+    maxDepth: Math.floor(num(env.MAESTRO_MAX_DEPTH, 2, 1)),
+    maxChildren: Math.floor(num(env.MAESTRO_MAX_CHILDREN, 8, 1)),
   };
 }

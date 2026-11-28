@@ -37,9 +37,16 @@ export interface RunnerOptions {
   appendSystemPrompt?: string | null;
   /** --mcp-config file (always together with --strict-mcp-config). */
   mcpConfigPath?: string | null;
+  /** --allowedTools: MCP tools that run without a permission prompt (mcp__maestro-ai__<tool>). */
+  allowedTools?: string[];
+  /** Extra env for the child only (e.g. the per-session MCP token referenced as ${MAESTRO_MCP_TOKEN} in the MCP config). */
+  extraEnv?: Record<string, string>;
 }
 
-export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath">): string[] {
+/** Env var the Claude MCP config references for the per-session bearer token (the file itself holds no secret). */
+export const MCP_TOKEN_ENV = "MAESTRO_MCP_TOKEN";
+
+export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath" | "allowedTools">): string[] {
   const args = [
     "-p",
     "--input-format", "stream-json",
@@ -53,6 +60,8 @@ export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "re
   if (o.resumeId) args.push("--resume", o.resumeId);
   if (o.mcpConfigPath) args.push("--mcp-config", o.mcpConfigPath);
   if (o.appendSystemPrompt) args.push("--append-system-prompt", o.appendSystemPrompt);
+  // variadic too: one comma-joined value, never last-but-positional (the prompt goes over stdin)
+  if (o.allowedTools?.length) args.push("--allowedTools", o.allowedTools.join(","));
   // --tools is variadic: keep it last and pass one comma-joined value. The prompt goes over
   // stdin (stream-json), so nothing positional follows that could be swallowed.
   args.push("--tools", PROFILE_TOOLS[o.profile].join(","));
@@ -121,7 +130,8 @@ export class ClaudeRunner extends EventEmitter {
 
   start() {
     if (this.child) throw new Error("runner already started");
-    const env = buildChildEnv(this.opts.baseEnv ?? process.env);
+    const env = { ...buildChildEnv(this.opts.baseEnv ?? process.env), ...(this.opts.extraEnv ?? {}) };
+    assertSafeEnv(env);
     const child = spawn(this.opts.claudeBin, this.args, {
       cwd: this.opts.cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true, // own process group
     });

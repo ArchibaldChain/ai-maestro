@@ -16,7 +16,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CODEX = path.join(here, "fake-codex.mjs");
 const FAKE_CLAUDE = path.join(here, "fake-claude.mjs");
 
-function setup(o: { idleMs?: number; maxRunning?: number } = {}) {
+function setup(o: { idleMs?: number; maxRunning?: number; mcpUrl?: string } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-cx-"));
   const proj = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-cxp-"));
   const codexLog = path.join(dir, "codex.log"), claudeLog = path.join(dir, "claude.log");
@@ -27,7 +27,7 @@ function setup(o: { idleMs?: number; maxRunning?: number } = {}) {
   const baseEnv = { ...process.env, CODEX_HOME: realHome, FAKE_CODEX_LOG: codexLog, FAKE_CODEX_STATE: path.join(dir, "codex-state.json"),
     FAKE_CLAUDE_LOG: claudeLog, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak" };
   const store = new Store(path.join(dir, "t.db"));
-  const mk = () => new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE, idleMs: o.idleMs, maxRunning: o.maxRunning,
+  const mk = () => new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE, idleMs: o.idleMs, maxRunning: o.maxRunning, mcpUrl: o.mcpUrl,
     adapters: createAdapterRegistry({ dataDir: dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, baseEnv, codexRestartDelayMs: 50 }) });
   const manager = mk();
   const msgs: LiveMessage[] = [];
@@ -69,7 +69,7 @@ test("codex worker: refuses maestro role, streams, approvals allow/deny, auto-ac
   try {
     assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "codex", role: "maestro" }), /M4/);
     assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "gemini" }), /unknown agent/);
-    const s = t.manager.createSession({ cwd: t.proj, agent: "codex", model: "gpt-mini" });
+    const s = t.manager.createSession({ cwd: t.proj, agent: "codex", model: "gpt-mini", role: "worker" });
     assert.equal(s.role, "worker"); assert.equal(s.permission_profile, "worker"); assert.equal(s.agent, "codex");
     assert.equal(t.manager.toolInfo(s).capabilities!.supportsHardToolBlock, true);
 
@@ -140,7 +140,7 @@ test("codex worker: refuses maestro role, streams, approvals allow/deny, auto-ac
 test("codex app-server dies mid-turn: turn marked failed, server restarted, thread resumed with context", async () => {
   const t = setup();
   try {
-    const s = t.manager.createSession({ cwd: t.proj, agent: "codex" });
+    const s = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker" });
     t.manager.sendMessage(s.id, "the word is OSPREY");
     await t.reply(s.id, "echo: the word is OSPREY");
     t.manager.sendMessage(s.id, "DIE now");
@@ -160,7 +160,7 @@ test("codex app-server dies mid-turn: turn marked failed, server restarted, thre
 test("idle -> dormant -> wake (codex thread/resume and claude --resume), context kept, daemon restart -> wake", async () => {
   const t = setup({ idleMs: 150 });
   try {
-    const cx = t.manager.createSession({ cwd: t.proj, agent: "codex" });
+    const cx = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker" });
     const cl = t.manager.createSession({ cwd: t.proj, agent: "claude", name: "cl" });
     t.manager.sendMessage(cx.id, "remember HERON");
     t.manager.sendMessage(cl.id, "hi");
@@ -201,8 +201,8 @@ test("idle -> dormant -> wake (codex thread/resume and claude --resume), context
 test("concurrency cap: overflow queued FIFO, idle LRU session evicted to dormant, busy sessions never evicted", async () => {
   const t = setup({ maxRunning: 1 });
   try {
-    const a = t.manager.createSession({ cwd: t.proj, agent: "codex", name: "a" });
-    const b = t.manager.createSession({ cwd: t.proj, agent: "codex", name: "b" });
+    const a = t.manager.createSession({ cwd: t.proj, agent: "codex", name: "a", role: "worker" });
+    const b = t.manager.createSession({ cwd: t.proj, agent: "codex", name: "b", role: "worker" });
     const c = t.manager.createSession({ cwd: t.proj, agent: "claude", name: "c" });
     t.manager.sendMessage(a.id, "SLOW one");
     await t.status(a.id, "running");
@@ -224,7 +224,7 @@ test("concurrency cap: overflow queued FIFO, idle LRU session evicted to dormant
   } finally { await t.manager.shutdown(); t.store.close(); }
 });
 
-test("HTTP: agent + role on create, codex chat allowed, maestro refused with 400, state exposes quota per agent and capabilities", async () => {
+test("HTTP: chat-only create (worker/maestro 400), codex chat default, state exposes quota per agent and capabilities", async () => {
   const t = setup();
   const srv = http.createServer(createHandler({ store: t.store, manager: t.manager, token: "tk" }));
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -233,14 +233,18 @@ test("HTTP: agent + role on create, codex chat allowed, maestro refused with 400
   try {
     const bad = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "maestro" }) });
     assert.equal(bad.status, 400);
-    assert.match((await bad.json()).error, /M4/);
+    assert.match((await bad.json()).error, /chat sessions/);
+    const worker = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "worker" }) });
+    assert.equal(worker.status, 400);
+    assert.match((await worker.json()).error, /spawn_subsession/);
+    const dev = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", devMode: true }) });
+    assert.equal(dev.status, 400); // Codex chat has no dev mode
     const chat = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "chat" }) });
     assert.equal(chat.status, 201);
-    assert.deepEqual((await chat.json()).toolset.mcp_servers, []);
-    const ok = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", role: "worker", model: "gpt-fake" }) });
+    const ok = await fetch(base + "/api/sessions", { method: "POST", headers: h, body: JSON.stringify({ cwd: t.proj, agent: "codex", model: "gpt-fake" }) });
     assert.equal(ok.status, 201);
     const s = await ok.json();
-    assert.equal(s.agent, "codex"); assert.equal(s.toolset.sandbox, "workspace-write"); assert.equal(s.node_id, "local");
+    assert.equal(s.agent, "codex"); assert.equal(s.role, "chat"); assert.equal(s.toolset.profile, "chat"); assert.equal(s.node_id, "local");
     const done = t.next((m) => m.kind === "event" && m.event.session_id === s.id && m.event.kind === "usage");
     await fetch(base + `/api/sessions/${s.id}/messages`, { method: "POST", headers: h, body: JSON.stringify({ text: "find FALCON" }) });
     await done;
@@ -294,7 +298,7 @@ test("codex chat: isolated app-server (own CODEX_HOME, no API key), deny profile
     assert.equal(cs.cwd, path.join(t.dir, "sessions", c.id, "cwd")); // the denied project dir is never the thread cwd (real codex fails to start)
     assert.deepEqual(cs.config.permissions.chat.filesystem, { ":root": "read", [t.proj]: "deny", [fs.realpathSync(t.proj)]: "deny" });
     assert.deepEqual(cs.config.features, { apps: false, plugins: false });
-    assert.equal(cs.config.mcp_servers, undefined); // no maestro-ai MCP server exists yet in M2
+    assert.equal(cs.config.mcp_servers, undefined); // no mcpUrl configured in this setup: nothing injected
     assert.equal(starts[0].params.sandbox, "workspace-write"); // worker path unchanged
     assert.equal(starts[0].params.config, undefined);
     const dir = iso.codexHome;
@@ -365,5 +369,34 @@ test("codex isolated home: stale homes of dead daemons removed at startup, live 
     assert.ok(spawns.length >= 2 && last.codexHome !== first);
     assert.equal(last.home.auth, '{"tokens":"rotated"}');
     assert.equal(fs.existsSync(first), false, "dead process's home removed");
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex: maestro-ai MCP injected per thread (streamable HTTP + per-session bearer header) for chat and worker; chat isolation accepts it", async () => {
+  const t = setup({ mcpUrl: "http://127.0.0.1:1/mcp" });
+  try {
+    const c = t.manager.createSession({ cwd: t.proj, agent: "codex" });
+    assert.equal(c.role, "chat"); // Codex default is chat now (manual sessions are chat only)
+    const w = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker", name: "w" });
+    t.manager.sendMessage(c.id, "SRVSTART:maestro-ai hi");
+    await t.reply(c.id, "echo: SRVSTART:maestro-ai hi");
+    await t.status(c.id, "idle");
+    const ct = (t.manager as any).tokenOf.get(c.id);
+    t.manager.sendMessage(w.id, "hi w");
+    await t.reply(w.id, "echo: hi w");
+    const wt = (t.manager as any).tokenOf.get(w.id);
+    await new Promise((r) => setTimeout(r, 200));
+    const starts = t.codexCalls().filter((x) => x.method === "thread/start");
+    const chatStart = starts.find((x) => x.params.config?.default_permissions === "chat");
+    const workerStart = starts.find((x) => x.params.sandbox === "workspace-write");
+    assert.deepEqual(chatStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${ct}` } } });
+    assert.deepEqual(workerStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${wt}` } } });
+    assert.ok(ct && wt && ct !== wt);
+    assert.ok(!lastErr(t, c.id).includes("Isolation violated"));
+    assert.match(chatStart.params.developerInstructions, /spawn_subsession/);
+    assert.match(workerStart.params.developerInstructions, /report_result/);
+    // nothing we persist carries the token
+    const persisted = JSON.stringify(t.store.eventsAfter(0)) + fs.readFileSync(path.join(t.dir, "sessions", c.id, "raw.jsonl"), "utf8");
+    assert.ok(!persisted.includes(ct) && !persisted.includes(wt));
   } finally { await t.manager.shutdown(); t.store.close(); }
 });

@@ -17,7 +17,11 @@ export interface Capabilities {
   supportsHardToolBlock: boolean;
 }
 
-export interface McpServerSpec { name: string; command: string; args?: string[]; env?: Record<string, string> }
+/**
+ * MCP server injected into one session: the daemon's own streamable-HTTP endpoint (M3). `token` is the per-session
+ * credential that identifies the caller; adapters must never write it to a file, an event or a log line.
+ */
+export interface McpServerSpec { name: string; url: string; token: string; /** tool names to pre-approve (no prompt) */ tools: string[] }
 
 export interface SessionSpec {
   sessionId: string;
@@ -27,7 +31,7 @@ export interface SessionSpec {
   model?: string | null;
   /** Native session/thread id to resume (Claude session_id / Codex thread_id); null = fresh start. */
   nativeId?: string | null;
-  /** MCP servers to inject for this session only (M3+: our own maestro-ai server). */
+  /** MCP servers to inject for this session only (M3: exactly our own maestro-ai server). */
   mcpServers?: McpServerSpec[];
   /** Short per-session instructions incl. memory pointer (§7.2; G5: <= 2K chars). */
   instructions?: string;

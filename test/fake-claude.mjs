@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // Fake `claude -p --input-format stream-json --output-format stream-json` for tests.
 // Emits event shapes copied from real 2.1.329 output (docs/m0-samples, probe runs).
-// Trigger words in the user message: WRITE -> can_use_tool round trip; CRASH -> exit 3; GARBAGE -> non-JSON line.
+// Trigger words in the user message: WRITE -> can_use_tool round trip (writes out.txt in cwd on allow); CRASH -> exit 3;
+// GARBAGE -> non-JSON line; SLOW -> 400 ms turn. Only the text before the first "MCPCALL:" is scanned for these words.
+// MCPCALL:<tool> <json args to end of message> -> calls the tool on the server from --mcp-config (streamable HTTP, ${VAR}
+// expanded from env like the real CLI) and replies "mcp <tool>: <result text>".  MCPLIST -> replies with the tool names.
 import fs from "node:fs";
 import readline from "node:readline";
 import crypto from "node:crypto";
@@ -28,14 +31,34 @@ rl.on("line", (line) => {
 });
 rl.on("close", () => busy.then(() => process.exit(0)));
 
+function mcpServer() {
+  const f = argVal("--mcp-config");
+  if (!f) throw new Error("no --mcp-config");
+  const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
+  const [name, srv] = Object.entries(cfg.mcpServers)[0];
+  const headers = Object.fromEntries(Object.entries(srv.headers ?? {}).map(([k, v]) => [k, String(v).replace(/\$\{(\w+)\}/g, (_, n) => process.env[n] ?? "")]));
+  let id = 0;
+  const rpc = async (method, params) => {
+    const r = await fetch(srv.url, { method: "POST", headers: { ...headers, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) });
+    if (r.status !== 200) throw new Error(`mcp http ${r.status}`);
+    const j = await r.json();
+    if (j.error) throw new Error(j.error.message);
+    return j.result;
+  };
+  return { name, rpc };
+}
+
 async function turn(text) {
+  const pre = text.split("MCPCALL:")[0];
   out({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools, mcp_servers: [], model: argVal("--model") || "claude-fake",
     permissionMode: "default", apiKeySource: "none", claude_code_version: "2.1.329" });
-  if (text.includes("CRASH")) { process.stderr.write("fake crash\n"); process.exit(3); }
-  if (text.includes("GARBAGE")) process.stdout.write("this is not json\n");
+  if (pre.includes("CRASH")) { process.stderr.write("fake crash\n"); process.exit(3); }
+  if (pre.includes("GARBAGE")) process.stdout.write("this is not json\n");
+  if (pre.includes("SLOW")) await new Promise((r) => setTimeout(r, 400));
   const denials = [];
   let reply = `echo: ${text}`;
-  if (text.includes("WRITE")) {
+  if (pre.includes("WRITE")) {
     const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
     const input = { file_path: process.cwd() + "/out.txt", content: "hi" };
     out({ type: "assistant", message: { id: "msg_1", role: "assistant", content: [{ type: "tool_use", id: toolUseId, name: "Write", input }] }, parent_tool_use_id: null, session_id: sessionId });
@@ -47,6 +70,7 @@ async function turn(text) {
     });
     if (process.env.FAKE_CLAUDE_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ decision }) + "\n");
     if (decision.behavior === "allow") {
+      fs.writeFileSync(input.file_path, "hi\n");
       out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, content: "File created successfully" }] }, parent_tool_use_id: null, session_id: sessionId });
       reply = "done: allowed";
     } else {
@@ -54,6 +78,24 @@ async function turn(text) {
       denials.push({ tool_name: "Write", tool_use_id: toolUseId, tool_input: input });
       reply = "done: denied";
     }
+  }
+  const call = /MCPCALL:(\w+) ([\s\S]*)$/.exec(text);
+  if (call || text.includes("MCPLIST")) {
+    try {
+      const m = mcpServer();
+      await m.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
+      if (call) {
+        const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
+        const args = JSON.parse(call[2]);
+        out({ type: "assistant", message: { id: "msg_m", role: "assistant", content: [{ type: "tool_use", id: toolUseId, name: `mcp__${m.name}__${call[1]}`, input: args }] }, parent_tool_use_id: null, session_id: sessionId });
+        const r = await m.rpc("tools/call", { name: call[1], arguments: args });
+        const t = r.content.map((c) => c.text).join("");
+        out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: !!r.isError, content: t }] }, parent_tool_use_id: null, session_id: sessionId });
+        reply = `mcp ${call[1]}: ${r.isError ? "ERROR " : ""}${t}`;
+      } else {
+        reply = "tools: " + (await m.rpc("tools/list", {})).tools.map((x) => x.name).join(",");
+      }
+    } catch (e) { reply = `mcp failed: ${e.message}`; }
   }
   for (const chunk of [reply.slice(0, 3), reply.slice(3)]) {
     out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: chunk } }, session_id: sessionId, parent_tool_use_id: null });

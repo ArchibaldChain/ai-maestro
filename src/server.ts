@@ -2,7 +2,8 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COOKIE_NAME } from "./config.ts";
+import { COOKIE_NAME, MCP_PATH } from "./config.ts";
+import { createMcpHandler } from "./mcp.ts";
 import { tokenEquals } from "./net.ts";
 import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
 import { ModelCatalog } from "./models.ts";
@@ -55,6 +56,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
   const { store, manager, token } = deps;
   const models = deps.models ?? new ModelCatalog({ adapters: manager.adapters });
   const fsRoots = deps.fsRoots ?? resolveRoots(process.env.MAESTRO_FS_ROOTS);
+  const mcp = createMcpHandler({ store, manager });
 
   const authed = (req: http.IncomingMessage) => {
     const h = req.headers.authorization;
@@ -67,6 +69,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
     const s = store.getSession(id);
     if (!s) throw new HttpError(404, "no such session");
     return { ...s, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
+      report: s.report ? JSON.parse(s.report) : null,
       toolset: manager.toolInfo(s), runtime: manager.runtimeInfo(s.id) };
   };
 
@@ -111,6 +114,9 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         return send(res, 200, { ok: true });
       }
 
+      // MCP endpoint: per-session bearer tokens only (the UI token and cookie mean nothing here).
+      if (p === MCP_PATH) return await mcp(req, res);
+
       if (!p.startsWith("/api/")) throw new HttpError(404, "not found");
       if (!authed(req)) throw new HttpError(401, "unauthorized");
 
@@ -150,11 +156,15 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       if (req.method === "POST" && p === "/api/sessions") {
         const b = await readJson(req);
         if (typeof b.cwd !== "string" || !b.cwd) throw new HttpError(400, "cwd required");
+        // Product rule (M3): people create chat sessions only; workers are created by a chat session via spawn_subsession.
+        if (b.role !== undefined && b.role !== null && b.role !== "chat") {
+          throw new HttpError(400, `role '${b.role}' cannot be created here: manually created sessions are chat sessions; worker sessions are started by a chat session with the spawn_subsession tool`);
+        }
         const model = typeof b.model === "string" ? b.model.trim() : undefined;
         const bad = await models.validate(b.agent ?? "claude", model);
         if (bad) throw new HttpError(400, bad);
         let s;
-        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: b.role }); }
+        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: "chat" }); }
         catch (e: any) { throw new HttpError(400, e.message); }
         return send(res, 201, sessionView(s.id));
       }
@@ -188,6 +198,9 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           return send(res, 200, sessionView(id));
         }
         if (req.method === "POST" && sub === "/stop") {
+          // {cascade:true}: also stop every descendant. Default: this session only (its children keep running, §4).
+          const b = String(req.headers["content-type"] ?? "").startsWith("application/json") ? await readJson(req) : {};
+          if (b.cascade) return send(res, 200, { ok: true, stopped: (await manager.stopTree(id, "user")).map((x) => x.id) });
           await manager.stopProcess(id);
           return send(res, 200, { ok: true });
         }

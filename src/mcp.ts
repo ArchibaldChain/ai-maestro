@@ -1,0 +1,297 @@
+import type http from "node:http";
+import { MCP_SERVER_NAME } from "./config.ts";
+import type { EventRow, Role, SessionRow, Store } from "./db.ts";
+import type { SessionManager } from "./session-manager.ts";
+
+/**
+ * The daemon's own MCP server "maestro-ai" (design §2, §5), streamable HTTP at MCP_PATH on the daemon's listeners.
+ * - Every request carries `Authorization: Bearer <per-session token>`; the token maps to exactly one live session
+ *   (minted when its process/thread starts, revoked when it exits, memory only). The UI token is not accepted here and
+ *   session tokens are not accepted by /api (server.ts).
+ * - Stateless JSON responses (no SSE stream, no Mcp-Session-Id): GET/DELETE answer 405, which the spec allows.
+ * - Tool sets per role (design §5.5): chat = spawn group + search_history; worker = report_result only.
+ * - Every target session is checked deterministically against the caller's descendants (parent_session_id chain).
+ * - G4: every tool result is <= MAX_RESULT chars.
+ */
+
+export const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+export const MAX_RESULT = 2000;
+const SERVER_VERSION = "0.3.0";
+
+interface ToolDef { name: string; description: string; inputSchema: Record<string, unknown> }
+
+const idArg = { session_id: { type: "string", description: "Sub-session id (from spawn_subsession / list_children)" } };
+
+export const TOOLS: Record<string, ToolDef> = {
+  spawn_subsession: {
+    name: "spawn_subsession",
+    description: "Start a worker sub-session (read/write tools, approvals go to the user) on a task. Returns its id at once; it runs in the background. In a git project it gets its own worktree + branch by default.",
+    inputSchema: { type: "object", required: ["task"], additionalProperties: false, properties: {
+      task: { type: "string", description: "Complete instructions; this is the worker's first message" },
+      agent: { type: "string", enum: ["claude", "codex"], description: "Default: same as yours" },
+      model: { type: "string", description: "Default: yours (same agent) or the agent default" },
+      name: { type: "string", description: "Short unique name (letters, digits, . _ -); also the worktree/branch name" },
+      worktree: { type: "boolean", description: "Git projects: own worktree (default true)" },
+      wake_when_done: { type: "boolean", description: "Get a short message when it finishes a turn (default false: poll list_children/read_session)" },
+    } },
+  },
+  list_children: {
+    name: "list_children",
+    description: "List your sub-sessions: id, name, agent, status, needs_input, last report line.",
+    inputSchema: { type: "object", additionalProperties: false, properties: { recursive: { type: "boolean", description: "Include deeper descendants" } } },
+  },
+  read_session: {
+    name: "read_session",
+    description: "Read a descendant: summary (report + last reply) by default; full:true pages through the transcript (pass next_cursor as after_seq).",
+    inputSchema: { type: "object", required: ["session_id"], additionalProperties: false, properties: {
+      ...idArg, full: { type: "boolean" }, after_seq: { type: "integer", description: "Cursor for full:true" } } },
+  },
+  send_to_session: {
+    name: "send_to_session",
+    description: "Queue a message to a descendant (wakes it if dormant; runs after its current turn).",
+    inputSchema: { type: "object", required: ["session_id", "message"], additionalProperties: false, properties: { ...idArg, message: { type: "string" } } },
+  },
+  stop_session: {
+    name: "stop_session",
+    description: "Interrupt and stop a descendant and all of its own sub-sessions (process stops, data kept; send_to_session wakes it again).",
+    inputSchema: { type: "object", required: ["session_id"], additionalProperties: false, properties: { ...idArg } },
+  },
+  search_history: {
+    name: "search_history",
+    description: "Full-text search over your own and your descendants' history. Returns short snippets with seq.",
+    inputSchema: { type: "object", required: ["query"], additionalProperties: false, properties: {
+      query: { type: "string" }, session_id: { type: "string", description: "Limit to yourself or one descendant" },
+      limit: { type: "integer", minimum: 1, maximum: 20, description: "Default 5" } } },
+  },
+  report_result: {
+    name: "report_result",
+    description: "Report your final result to the session that spawned you. Call once when the task is done, failed or blocked.",
+    inputSchema: { type: "object", required: ["status", "summary"], additionalProperties: false, properties: {
+      status: { type: "string", enum: ["done", "failed", "blocked"] },
+      summary: { type: "string", description: "What you did / found, a few sentences" },
+      files_changed: { type: "array", items: { type: "string" } },
+    } },
+  },
+};
+
+export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "search_history"];
+/** Design §5.5 gives workers only report_result; it is silent on workers spawning, so they cannot (no nested spawn in M3 step 1). */
+export const WORKER_TOOLS = ["report_result"];
+
+export function toolsForRole(role: Role): string[] {
+  if (role === "chat") return CHAT_TOOLS;
+  if (role === "worker") return WORKER_TOOLS;
+  return []; // maestro: M4
+}
+
+export class ToolError extends Error {}
+
+const clip = (s: unknown, n: number) => {
+  const t = typeof s === "string" ? s : JSON.stringify(s ?? "");
+  return t.length > n ? t.slice(0, Math.max(0, n - 1)) + "…" : t;
+};
+const oneLine = (s: unknown, n: number) => clip(String(s ?? "").replace(/\s+/g, " ").trim(), n);
+
+/** G4 guard: compact JSON, shrinking the longest string fields until it fits. */
+export function fitResult(obj: unknown, max = MAX_RESULT): string {
+  let s = JSON.stringify(obj);
+  if (s.length <= max) return s;
+  const copy = JSON.parse(s);
+  for (let budget = 600; budget >= 20 && s.length > max; budget = Math.floor(budget * 0.6)) {
+    const walk = (v: any): any => {
+      if (typeof v === "string") return clip(v, budget);
+      if (Array.isArray(v)) return v.map(walk);
+      if (v && typeof v === "object") { for (const k of Object.keys(v)) v[k] = walk(v[k]); }
+      return v;
+    };
+    walk(copy);
+    s = JSON.stringify(copy);
+  }
+  if (s.length > max) s = JSON.stringify({ truncated: true, text: s.slice(0, max - 40) });
+  return s.slice(0, max);
+}
+
+function reportOf(s: SessionRow): any { try { return s.report ? JSON.parse(s.report) : null; } catch { return null; } }
+
+function lastReply(store: Store, s: SessionRow): string | null {
+  const e = store.lastEventOf(s.id, ["assistant_msg"]);
+  return e?.text ?? null;
+}
+
+export interface McpDeps { store: Store; manager: SessionManager }
+
+export class McpTools {
+  private readonly store: Store;
+  private readonly manager: SessionManager;
+  constructor(d: McpDeps) { this.store = d.store; this.manager = d.manager; }
+
+  list(caller: SessionRow): ToolDef[] { return toolsForRole(caller.role).map((n) => TOOLS[n]); }
+
+  private target(caller: SessionRow, id: unknown): SessionRow {
+    if (typeof id !== "string" || !id) throw new ToolError("session_id required");
+    const t = this.store.getSession(id);
+    // same message for "missing" and "not yours": do not leak which ids exist
+    if (!t || t.status === "archived" || !this.store.isDescendant(t.id, caller.id)) throw new ToolError(`no sub-session ${id} under this session (you can only operate on your own descendants)`);
+    return t;
+  }
+
+  private needsInput(id: string) { return this.manager.listApprovals().some((a) => a.sessionId === id); }
+
+  private row(s: SessionRow, depth?: number) {
+    const r = reportOf(s);
+    return { id: s.id, name: s.name, agent: s.agent, status: s.status, ...(this.needsInput(s.id) ? { needs_input: true } : {}),
+      ...(depth && depth > 1 ? { depth } : {}), ...(r ? { report: `${r.status}: ${oneLine(r.summary, 100)}` } : {}) };
+  }
+
+  async call(caller: SessionRow, name: string, args: any): Promise<string> {
+    if (!toolsForRole(caller.role).includes(name)) throw new ToolError(`tool '${name}' is not available to ${caller.role} sessions`);
+    args = args && typeof args === "object" ? args : {};
+    switch (name) {
+      case "spawn_subsession": {
+        if (typeof args.task !== "string" || !args.task.trim()) throw new ToolError("task required");
+        try {
+          return fitResult(this.manager.spawnSubsession(caller.id, { task: args.task, agent: args.agent, model: args.model, name: args.name,
+            worktree: args.worktree, wakeWhenDone: !!args.wake_when_done }));
+        } catch (e: any) { throw new ToolError(e.message); }
+      }
+      case "list_children": {
+        const rows = args.recursive
+          ? this.store.descendants(caller.id).map((s) => this.row(s, this.store.depth(s.id) - this.store.depth(caller.id)))
+          : this.store.children(caller.id).map((s) => this.row(s));
+        const out: any[] = [];
+        let size = 40;
+        for (const r of rows) { const n = JSON.stringify(r).length + 1; if (size + n > MAX_RESULT - 60) break; out.push(r); size += n; }
+        return fitResult({ children: out, ...(out.length < rows.length ? { more: rows.length - out.length } : {}) });
+      }
+      case "read_session": {
+        const t = this.target(caller, args.session_id);
+        if (!args.full) {
+          const r = reportOf(t);
+          return fitResult({ id: t.id, name: t.name, agent: t.agent, model: t.model, status: t.status, needs_input: this.needsInput(t.id),
+            cwd: t.cwd, branch: t.branch, report: r ? { status: r.status, summary: clip(r.summary, 700), files_changed: (r.files_changed ?? []).slice(0, 20) } : null,
+            last_reply: clip(lastReply(this.store, t) ?? "", r ? 500 : 1100) });
+        }
+        const after = Number.isFinite(Number(args.after_seq)) ? Number(args.after_seq) : 0;
+        const lines: string[] = [];
+        let size = 0, last = after, more = false;
+        for (const e of this.store.eventsAfter(after, t.id, 500)) {
+          const l = transcriptLine(e);
+          last = e.seq;
+          if (!l) continue;
+          if (size + l.length > 1600) { more = true; last = e.seq - 1; break; }
+          lines.push(l); size += l.length + 1;
+        }
+        return fitResult({ id: t.id, name: t.name, status: t.status, lines, next_cursor: more ? last : null });
+      }
+      case "send_to_session": {
+        const t = this.target(caller, args.session_id);
+        if (typeof args.message !== "string" || !args.message.trim()) throw new ToolError("message required");
+        if (args.message.length > 20_000) throw new ToolError("message too long (max 20000 chars)");
+        const wasDormant = t.status === "dormant";
+        try { this.manager.sendMessage(t.id, args.message, "tool:send_to_session"); } catch (e: any) { throw new ToolError(e.message); }
+        return fitResult({ queued: true, session_id: t.id, status: this.store.getSession(t.id)!.status, ...(wasDormant ? { note: "was dormant: woken (resume)" } : {}) });
+      }
+      case "stop_session": {
+        const t = this.target(caller, args.session_id);
+        const stopped = await this.manager.stopTree(t.id, "parent");
+        return fitResult({ stopped: stopped.map((s) => s.name) });
+      }
+      case "search_history": {
+        if (typeof args.query !== "string" || !args.query.trim()) throw new ToolError("query required");
+        const ids = args.session_id ? [args.session_id === caller.id ? caller.id : this.target(caller, args.session_id).id]
+          : [caller.id, ...this.store.descendants(caller.id).map((s) => s.id)];
+        const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 20);
+        const hits = this.store.search(args.query, { sessionIds: ids, limit });
+        const per = Math.max(60, Math.floor((MAX_RESULT - 80) / Math.max(1, hits.length)) - 90);
+        return fitResult({ hits: hits.map((h: any) => ({ seq: h.seq, ts: h.ts, session: h.session_name, kind: h.kind, snippet: clip(h.snippet, Math.min(per, 500)) })) });
+      }
+      case "report_result": {
+        if (!["done", "failed", "blocked"].includes(args.status)) throw new ToolError("status must be done, failed or blocked");
+        if (typeof args.summary !== "string" || !args.summary.trim()) throw new ToolError("summary required");
+        const files = Array.isArray(args.files_changed) ? args.files_changed.filter((f: unknown) => typeof f === "string").slice(0, 100) : [];
+        this.manager.reportResult(caller.id, { status: args.status, summary: clip(args.summary, 4000), files_changed: files });
+        const parent = caller.parent_session_id ? this.store.getSession(caller.parent_session_id) : null;
+        return fitResult({ recorded: true, parent: parent?.name ?? null,
+          note: parent ? (caller.wake_when_done ? "your parent is notified when this turn ends" : "your parent reads it with list_children/read_session") : "no parent session" });
+      }
+    }
+    throw new ToolError(`unknown tool ${name}`);
+  }
+}
+
+function transcriptLine(e: EventRow): string | null {
+  const p = (() => { try { return JSON.parse(e.payload); } catch { return {}; } })();
+  switch (e.kind) {
+    case "user_msg": return `#${e.seq} user${e.trigger && e.trigger !== "user" ? ` (${e.trigger})` : ""}: ${clip(p.text ?? e.text, 400)}`;
+    case "assistant_msg": return `#${e.seq} assistant: ${clip(p.text ?? e.text, 500)}`;
+    case "tool_use": return `#${e.seq} tool ${p.name}: ${oneLine(JSON.stringify(p.input ?? {}), 160)}`;
+    case "tool_result": return `#${e.seq} result${p.is_error ? " (error)" : ""}: ${oneLine(p.content, 160)}`;
+    case "approval_resp": return `#${e.seq} approval ${p.tool_name}: ${p.behavior}`;
+    case "error": return `#${e.seq} error: ${oneLine(e.text ?? JSON.stringify(p), 200)}`;
+    case "status": return p.report ? `#${e.seq} report ${p.report.status}: ${oneLine(p.report.summary, 300)}` : null;
+    default: return null;
+  }
+}
+
+// ---------------------------------------------------------------- JSON-RPC over streamable HTTP
+
+type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
+
+export function createMcpHandler(d: McpDeps) {
+  const tools = new McpTools(d);
+  const send = (res: http.ServerResponse, status: number, body?: unknown, extra: Record<string, string> = {}) => {
+    res.writeHead(status, { "cache-control": "no-store", ...(body !== undefined ? { "content-type": "application/json" } : {}), ...extra });
+    res.end(body !== undefined ? JSON.stringify(body) : undefined);
+  };
+
+  const handleOne = async (caller: SessionRow, m: Rpc): Promise<unknown | null> => {
+    const isNotification = m.id === undefined || m.id === null;
+    const ok = (result: unknown) => ({ jsonrpc: "2.0", id: m.id, result });
+    const err = (code: number, message: string) => ({ jsonrpc: "2.0", id: m.id ?? null, error: { code, message } });
+    if (typeof m?.method !== "string") return isNotification ? null : err(-32600, "invalid request");
+    if (isNotification) return null; // notifications/initialized, cancelled, ...
+    switch (m.method) {
+      case "initialize": {
+        const want = m.params?.protocolVersion;
+        return ok({ protocolVersion: MCP_PROTOCOL_VERSIONS.includes(want) ? want : MCP_PROTOCOL_VERSIONS[0],
+          capabilities: { tools: { listChanged: false } }, serverInfo: { name: MCP_SERVER_NAME, version: SERVER_VERSION } });
+      }
+      case "ping": return ok({});
+      case "tools/list": return ok({ tools: tools.list(caller) });
+      case "tools/call": {
+        const name = String(m.params?.name ?? "");
+        // re-read: role/status may have changed since the token was minted
+        const fresh = d.store.getSession(caller.id) ?? caller;
+        try {
+          const text = await tools.call(fresh, name, m.params?.arguments);
+          return ok({ content: [{ type: "text", text }] });
+        } catch (e: any) {
+          if (!(e instanceof ToolError)) console.error(`[mcp] ${name}:`, e);
+          return ok({ content: [{ type: "text", text: clip(`Error: ${e.message}`, MAX_RESULT) }], isError: true });
+        }
+      }
+      default: return err(-32601, `method not found: ${m.method}`);
+    }
+  };
+
+  return async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    // DNS-rebinding guard: the CLIs never send Origin; browsers always do on cross-origin POSTs.
+    if (req.headers.origin) return send(res, 403, { error: "origin not allowed" });
+    const h = req.headers.authorization;
+    const caller = h?.startsWith("Bearer ") ? d.manager.mcpCaller(h.slice(7).trim()) : null;
+    if (!caller) return send(res, 401, { error: "unknown or expired session token" });
+    if (req.method !== "POST") return send(res, 405, { error: "only POST (no SSE stream)" }, { allow: "POST" });
+    let size = 0;
+    const chunks: Buffer[] = [];
+    for await (const c of req) { size += (c as Buffer).length; if (size > 1_000_000) return send(res, 413, { error: "body too large" }); chunks.push(c as Buffer); }
+    let msg: any;
+    try { msg = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+    catch { return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
+    if (Array.isArray(msg)) {
+      const out = (await Promise.all(msg.map((x) => handleOne(caller, x)))).filter((x) => x !== null);
+      return out.length ? send(res, 200, out) : send(res, 202);
+    }
+    const r = await handleOne(caller, msg);
+    return r === null ? send(res, 202) : send(res, 200, r);
+  };
+}
