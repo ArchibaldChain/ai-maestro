@@ -249,7 +249,7 @@ turn/start{threadId, input:[{type:"text", text}]}
 
 ### C.9 S5c：按 thread / 按进程关掉用户 MCP、apps、plugins —— 结论：**隔离 CODEX_HOME 可行**（OBSERVED，codex 0.154.0；原始证据在会话 scratchpad `s5c/`，未入库）
 
-- 仅靠 `thread/start.config.mcp_servers` 的 `{enabled:false}` 覆盖、`features`（`apps`/`plugins`）等 thread 配置，在真实 `CODEX_HOME` 下仍会看到用户的 MCP / `codex_apps` 启动（见 `h_base`/`h_T2` 日志）；可靠做法是给 app-server 进程一个只含 `auth.json` 副本 + `[features] apps=false plugins=false` 的临时 `CODEX_HOME`（`D_apps_default` 对照），再配 thread 的 deny profile 与 `features`。
+- 真实 `CODEX_HOME` 下 app-server 会启动用户的 MCP / `codex_apps` / 其他（`h_base`、`D_apps_default` 日志）；已验证的配方是：给 app-server 进程一个只含 `auth.json` 副本 + `[features] apps=false plugins=false` 的临时 `CODEX_HOME`，thread 再配 deny profile 与 `features`（各 thread 配置变体的逐项对照见 scratchpad `cfg_*.json` / `*.log`，此处不逐项复述）。
 - 落地与真实 e2e 见 design.md §6.2；e2e 额外发现：thread cwd 不能是被 deny 的目录（AGENTS.md 读取失败），被批准的 commandExecution 没有 `item/completed`。
 - 未测：`--disable shell_tool`、`web__run`、multi_agent 子 agent 是否继承 deny。
 
