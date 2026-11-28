@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import readline from "node:readline";
 import { assertSafeArgs, buildChildEnv } from "../claude-runner.ts";
+import { createIsolatedCodexHome, type IsolatedHome } from "./codex-home.ts";
 
 /**
  * One shared `codex app-server` process (stdio, newline-delimited JSON-RPC; m0-results C.6).
@@ -16,6 +17,8 @@ export interface ThreadHandler {
   onServerDown(willRestart: boolean): void;
   /** Server restarted (new generation); resume the thread. */
   onServerUp(): Promise<void>;
+  /** Isolated mode: an MCP server outside allowedMcpServers started on this thread. */
+  onViolation?(serverName: string): void;
 }
 
 export interface AppServerOptions {
@@ -27,6 +30,10 @@ export interface AppServerOptions {
   maxRestarts?: number;
   restartWindowMs?: number;
   clientVersion?: string;
+  /** Run with CODEX_HOME = a fresh per-process temp copy (auth.json + apps/plugins off) under `root`; deleted when the process stops. */
+  isolatedHome?: { root: string; realHome: string };
+  /** When set, any mcpServer/startupStatus/updated for another server name is a violation (emits "violation"). */
+  allowedMcpServers?: string[];
 }
 
 export class RpcError extends Error {
@@ -43,9 +50,12 @@ export class CodexAppServer extends EventEmitter {
   private threads = new Map<string, ThreadHandler>();
   private stopping = false;
   private restarts: number[] = [];
+  private home: IsolatedHome | null = null;
+  /** threadId -> first disallowed MCP server seen (also for threads not registered yet). */
+  private violations = new Map<string, string>();
   /** Increments on every (re)start; approval request ids are namespaced by it. */
   generation = 0;
-  readonly o: Required<Omit<AppServerOptions, "baseEnv" | "cwd">> & Pick<AppServerOptions, "baseEnv" | "cwd">;
+  readonly o: Required<Omit<AppServerOptions, "baseEnv" | "cwd" | "isolatedHome" | "allowedMcpServers">> & Pick<AppServerOptions, "baseEnv" | "cwd" | "isolatedHome" | "allowedMcpServers">;
 
   constructor(o: AppServerOptions) {
     super();
@@ -54,9 +64,11 @@ export class CodexAppServer extends EventEmitter {
 
   get alive() { return !!this.child && this.child.exitCode == null && this.child.signalCode == null; }
   get pid() { return this.child?.pid; }
+  get homeDir() { return this.home?.dir ?? null; }
+  violationFor(threadId: string) { return this.violations.get(threadId); }
 
   register(threadId: string, h: ThreadHandler) { this.threads.set(threadId, h); }
-  unregister(threadId: string) { this.threads.delete(threadId); }
+  unregister(threadId: string) { this.threads.delete(threadId); this.violations.delete(threadId); }
 
   /** Lazily start + initialize. */
   ensure(): Promise<void> {
@@ -72,7 +84,17 @@ export class CodexAppServer extends EventEmitter {
     const args = ["app-server"];
     assertSafeArgs(args);
     const env = buildChildEnv(this.o.baseEnv ?? process.env);
-    const child = spawn(this.o.codexBin, args, { cwd: this.o.cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    let home: IsolatedHome | null = null;
+    if (this.o.isolatedHome) {
+      home = createIsolatedCodexHome(this.o.isolatedHome.root, this.o.isolatedHome.realHome); // credential copy refreshed per start
+      env.CODEX_HOME = home.dir;
+    }
+    this.home = home;
+    let child: ChildProcess;
+    try { child = spawn(this.o.codexBin, args, { cwd: this.o.cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true }); }
+    catch (e) { home?.cleanup(); this.home = null; throw e; }
+    child.once("close", () => home?.cleanup());
+    child.once("error", () => home?.cleanup());
     this.child = child;
     this.generation++;
     const gen = this.generation;
@@ -94,6 +116,7 @@ export class CodexAppServer extends EventEmitter {
   private onClose(gen: number, code: number | null, signal: string | null) {
     if (gen !== this.generation) return;
     this.child = null;
+    this.home = null;
     for (const [id, p] of this.pending) { clearTimeout(p.timer); p.reject(new Error(`codex app-server exited (${p.method})`)); this.pending.delete(id); }
     this.emit("exit", { code, signal, intentional: this.stopping });
     if (this.stopping) return;
@@ -150,6 +173,12 @@ export class CodexAppServer extends EventEmitter {
       return;
     }
     if (m.method) {
+      if (m.method === "mcpServer/startupStatus/updated" && this.o.allowedMcpServers && !this.o.allowedMcpServers.includes(m.params?.name)) {
+        const tid = String(m.params?.threadId ?? "");
+        if (!this.violations.has(tid)) this.violations.set(tid, String(m.params?.name));
+        this.emit("violation", { threadId: tid, name: m.params?.name });
+        this.threads.get(tid)?.onViolation?.(String(m.params?.name));
+      }
       const h = m.params?.threadId ? this.threads.get(m.params.threadId) : undefined;
       if (h) h.onNotification(m.method, m.params, line);
       else this.emit("notification", m.method, m.params, line);
@@ -168,7 +197,7 @@ export class CodexAppServer extends EventEmitter {
     this.stopping = true;
     this.threads.clear();
     const child = this.child;
-    if (!child || !this.alive) return Promise.resolve();
+    if (!child || !this.alive) { this.home?.cleanup(); this.home = null; return Promise.resolve(); }
     return new Promise((resolve) => {
       child.once("close", () => resolve());
       try { child.stdin!.end(); } catch {}
