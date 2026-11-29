@@ -1,11 +1,12 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
-> 变更记录：2026-11-29（十八）：按 m0-results.md J、K 的实验结果与用户决定合并整理（本条只改文档，**全部未实现**，除标明已存在的行为）。(1) **memory 简化（DEFERRED，不删除）**：session 不维护任何 memory；global / project memory 层、`memory_*` 工具、memory index 注入、proposed/confirmed 流程、模型写会话笔记（`update_session_notes` / `session_notes_get`、笔记文件与索引）、建 project 时“导入已有 memory”全部改为 **DEFERRED / 非当前目标**，原设计缩成“备选/暂缓”短文保留在 §3.1、§3.2、§7.1。项目规则 = 用户已有的 CLAUDE.md / AGENTS.md（CLI 自己读；maestro 从不写/改它们；maestro memory 不是它们的替代）。M5 缩为 **handoff brief + 额度提示**。handoff brief 完全由 daemon 生成、session 零负担：头部（session 行）、worktree 实时 `git diff --stat` / `git log`（worktree 不在时降级说明）、event log 最近 N 条（超预算先裁）、最新计划/清单快照（来自归一化 plan 事件）、“细节用 search_history” 指针、待回答问题；启动新 session 前给用户预览/编辑；上限 4K 还是约 6K 仍 UNDECIDED（§7.3）。**十六、十七中关于会话笔记的内容（更名、归属、schema、文件为真相、索引表、patch/冲突、磁盘布局中的 notes 目录、brief 读笔记）由本条取代为 DEFERRED**；十六 (2) 中“不建 Task 实体”与 (6) 中“daemon 生成、手动触发、预览/编辑、先裁最近消息”仍有效。(2) **plan mode 与计划/清单**：用 CLI 原生机制，不是安全边界；Claude 没有 `TodoWrite`（静默丢弃），清单工具是 `TaskCreate/TaskUpdate/TaskList/TaskGet`；`ExitPlanMode` 经 stdio 到达、input 为空、计划取自 assistant 文本；Codex 用 experimental plan 协作模式（`plan` item）；AgentAdapter 归一化为 `todo_list` 与 `plan_proposal` 两种事件，UI 渲染清单/计划（新 §6.9，§3.1、§9、§13.2）。(3) **subagent 给 session（DECIDED），chat 默认只读**：Claude chat = `Read,Glob,Grep,Agent,TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode`；dev / worker = `Read,Edit,Write,Bash,Glob,Grep,Agent,Task*`（+ExitPlanMode）；reviewer / tester 默认无 Agent。Claude subagent 继承改为 OBSERVED（J.1）。行为引导是软的（system prompt），“无 Edit/Write/Bash”是硬配置。**taint 规则**（DECIDED 方向，未实现）：自己直接读文件的 session 被标 tainted，其派生可写 worker 每次需用户批准，且不能批准子 session 的审批（§6.6）。**取代十四**的“chat session 永远不给代码读取工具”与十五 (3) 的“chat 不需要 subagent / developer、researcher 身份”。(4) **Codex chat profile 漏洞（OBSERVED，K.1）**：现行 `{":root":"read", project:"deny"}` 让整个文件系统可读（含 `~/.codex/auth.json`）；改为 allow 列表 `chat_ro` + cwd = 项目 + `on-request` + daemon 自动 decline；Codex dev/worker 改为写权限只到 worktree 与 J.4 精确 git 路径的 named profile（UNVERIFIED，需实验），过渡方案 = worker 结束后 daemon 在沙箱外提交；修正 §6.2 / §6.7 中“workspace-write 是被批准命令的底线”的说法（J.4）与 /tmp 默认可写。(5) **Claude Bash 与路径守卫**：Bash sandbox 本机不可用（J.3）；Bash = 短 allowlist + 询问；daemon 的 Read/Write/Edit/Glob/Grep 路径守卫（§6.7 步骤 2）。(6) **子进程 env 白名单（TODO，首个修复）**：§6.7、§8.4。(7) **worker 身份简化**：§6.8 重写为只有 `worker_role`（worker / reviewer / tester），去掉 developer / researcher / reader，新增评审独立性规则；**取代十四**中的身份表与“session.role 之外另建 DB 字段”的说法。(8) 其他：今天的 worker 没有 subagent；`send_to_session` + `wake_when_done` 已可复用长寿子 session；`spawn_subsession` 本身是否需用户批准仍 UNDECIDED；A2A / 自定义工具 / per-project 外部 MCP / web search / 浏览器 opt-in / 独立 OS 用户仍在 §12 未决列表。§1、§2、§3、§4、§5、§6、§7、§8.4、§9、§11、§12、§13.2 同步更新。
+> 变更记录：2026-11-29（十九）：用户**撤回十八 (3) 的一部分**（本条只改文档，**全部未实现**；J、K 的实验事实不变，m0-results.md K.6 第 1、3 条关于 chat 的建议由本条取代）。(1) **chat session（以及将来的 Maestro 角色）没有任何文件工具、没有 subagent（DECIDED，恢复十四的硬 profile）**：Claude chat 目标 `--tools` = `TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode`（这几个不碰文件；与 §6.9 一致）+ 只有 maestro-ai 自己的 MCP 工具；**无 Read/Glob/Grep/Edit/Write/Bash/Agent**。今天仍是 `--tools ""`。**UNVERIFIED**：只列这几个工具的显式列表是否与 `--tools ""` 同样不带入任何别的内置工具（须用 init `tools` 断言实测）。Codex chat：隔离 CODEX_HOME 照旧，**完全不读项目**；但现行 `{":root":"read", project:"deny"}` 让整个文件系统可读（K.1(a)，OBSERVED 漏洞），所以仍要换成 allow 列表，只是**不含项目**：`chat_min = {":minimal":"read", "<@openai/codex 包目录>":"read"}`，cwd = 今天的空 per-session 目录（S5c：cwd 不能被 deny），`on-request`，daemon 自动 decline 一切审批（§6.2；该形状本身 UNVERIFIED）。chat 看不到项目代码与用户文件，天然隔离 prompt injection。(2) **chat 怎么看代码**：委托给**只读子 session**（`worker_role=reviewer` 的权限集：无写、无 Bash、无网络、不能 spawn），可经 `send_to_session` + `wake_when_done` **长期复用**，启动成本只付一次；子 session 回答前应重新读文件（代码可能已变）；上下文变长时换新的。以后可选 daemon 工具 `ask_project_reader(question)`（找或建该子 session；UNDECIDED，未建）。仍**没有**专门的 reader 角色。评审独立性规则不变（§6.8）。(3) **subagent 只在 sub-session（worker）里**：`worker_role=worker` 默认带 `Agent`（审批行为见 J.1/K.2），reviewer / tester 默认无；今天的 worker 集合没有 Agent（OBSERVED），加入是尚未做的代码改动。subagent 在所属 session 的进程内运行（Codex：同一 app-server 里的子 thread，OBSERVED；Claude：由共享 stdio 通道推断为同一进程，未按 pid 验证），不占 `MAESTRO_MAX_RUNNING` 名额、不进 DB / 树、随 session 结束。(4) **taint 规则不再需要**（chat 自己从不读文件）：从 §6.4、§6.6、§6.7 的现行计划中移除，只作为将来可选“chat 只读模式”的 DEFERRED 备选保留短说明；其余规则保留：(b) 父批准级永远不覆盖 (c) 仅用户级；worker 读到注入文本后的写入由用户审批把关；chat 父 session 自己没读过不可信内容（只看报告/摘要），经摘要传递的剩余风险已接受。chat 的可选“只读模式”开关记为 UNDECIDED（§12）。(5) §6.9 保留；chat 没有文件工具，Claude plan mode 写 `~/.claude/plans/*.md` 必然失败，计划文本取自 assistant 消息（K.3 已 OBSERVED）。(6) X5 成本仍为 OBSERVED（带限定）；新增推断：长期复用的只读子 session 可摊薄启动与 cache 成本（UNVERIFIED，未测）。(7) 十八其余内容不变。§5.5、§6（表、§6.0–§6.2、§6.4、§6.6–§6.9）、§7.1、§7.2、§11、§12 同步更新。
+> 变更记录：2026-11-29（十八）：〔(3) 中“chat 默认只读、chat `--tools` = Read,Glob,Grep,Agent,…”、“subagent 给 session（含 chat）”、taint 规则、“取代十四”的部分，以及 (4) 中 `chat_ro` 含项目读与“cwd = 项目”，已被十九取代；其余仍有效〕按 m0-results.md J、K 的实验结果与用户决定合并整理（本条只改文档，**全部未实现**，除标明已存在的行为）。(1) **memory 简化（DEFERRED，不删除）**：session 不维护任何 memory；global / project memory 层、`memory_*` 工具、memory index 注入、proposed/confirmed 流程、模型写会话笔记（`update_session_notes` / `session_notes_get`、笔记文件与索引）、建 project 时“导入已有 memory”全部改为 **DEFERRED / 非当前目标**，原设计缩成“备选/暂缓”短文保留在 §3.1、§3.2、§7.1。项目规则 = 用户已有的 CLAUDE.md / AGENTS.md（CLI 自己读；maestro 从不写/改它们；maestro memory 不是它们的替代）。M5 缩为 **handoff brief + 额度提示**。handoff brief 完全由 daemon 生成、session 零负担：头部（session 行）、worktree 实时 `git diff --stat` / `git log`（worktree 不在时降级说明）、event log 最近 N 条（超预算先裁）、最新计划/清单快照（来自归一化 plan 事件）、“细节用 search_history” 指针、待回答问题；启动新 session 前给用户预览/编辑；上限 4K 还是约 6K 仍 UNDECIDED（§7.3）。**十六、十七中关于会话笔记的内容（更名、归属、schema、文件为真相、索引表、patch/冲突、磁盘布局中的 notes 目录、brief 读笔记）由本条取代为 DEFERRED**；十六 (2) 中“不建 Task 实体”与 (6) 中“daemon 生成、手动触发、预览/编辑、先裁最近消息”仍有效。(2) **plan mode 与计划/清单**：用 CLI 原生机制，不是安全边界；Claude 没有 `TodoWrite`（静默丢弃），清单工具是 `TaskCreate/TaskUpdate/TaskList/TaskGet`；`ExitPlanMode` 经 stdio 到达、input 为空、计划取自 assistant 文本；Codex 用 experimental plan 协作模式（`plan` item）；AgentAdapter 归一化为 `todo_list` 与 `plan_proposal` 两种事件，UI 渲染清单/计划（新 §6.9，§3.1、§9、§13.2）。(3) **subagent 给 session（DECIDED），chat 默认只读**：Claude chat = `Read,Glob,Grep,Agent,TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode`；dev / worker = `Read,Edit,Write,Bash,Glob,Grep,Agent,Task*`（+ExitPlanMode）；reviewer / tester 默认无 Agent。Claude subagent 继承改为 OBSERVED（J.1）。行为引导是软的（system prompt），“无 Edit/Write/Bash”是硬配置。**taint 规则**（DECIDED 方向，未实现）：自己直接读文件的 session 被标 tainted，其派生可写 worker 每次需用户批准，且不能批准子 session 的审批（§6.6）。**取代十四**的“chat session 永远不给代码读取工具”与十五 (3) 的“chat 不需要 subagent / developer、researcher 身份”。(4) **Codex chat profile 漏洞（OBSERVED，K.1）**：现行 `{":root":"read", project:"deny"}` 让整个文件系统可读（含 `~/.codex/auth.json`）；改为 allow 列表 `chat_ro` + cwd = 项目 + `on-request` + daemon 自动 decline；Codex dev/worker 改为写权限只到 worktree 与 J.4 精确 git 路径的 named profile（UNVERIFIED，需实验），过渡方案 = worker 结束后 daemon 在沙箱外提交；修正 §6.2 / §6.7 中“workspace-write 是被批准命令的底线”的说法（J.4）与 /tmp 默认可写。(5) **Claude Bash 与路径守卫**：Bash sandbox 本机不可用（J.3）；Bash = 短 allowlist + 询问；daemon 的 Read/Write/Edit/Glob/Grep 路径守卫（§6.7 步骤 2）。(6) **子进程 env 白名单（TODO，首个修复）**：§6.7、§8.4。(7) **worker 身份简化**：§6.8 重写为只有 `worker_role`（worker / reviewer / tester），去掉 developer / researcher / reader，新增评审独立性规则；**取代十四**中的身份表与“session.role 之外另建 DB 字段”的说法。(8) 其他：今天的 worker 没有 subagent；`send_to_session` + `wake_when_done` 已可复用长寿子 session；`spawn_subsession` 本身是否需用户批准仍 UNDECIDED；A2A / 自定义工具 / per-project 外部 MCP / web search / 浏览器 opt-in / 独立 OS 用户仍在 §12 未决列表。§1、§2、§3、§4、§5、§6、§7、§8.4、§9、§11、§12、§13.2 同步更新。
 > 变更记录：2026-11-29（十七）：〔已被十八取代：会话笔记整体 DEFERRED〕会话笔记的真相源已决定（DECIDED，**未实现**，属 M5）：**文件为真相**，与 memory 一致。(1) 笔记内容只存在于 `~/.maestro-ai/memory/project/<key>/notes/<session-name>-<shortid>.md`；DB 表 `session_notes` 降级为**索引**（session_id、文件路径、updated_at、updated_by、一行 goal，供树上的行与 `list_children` 使用），与 `memory_index` 对 memory 的角色相同；内容不在 DB 中重复存放。§3.1 原先的全文 `session_notes` schema 替换为索引 schema（提案，未实现）。(2) 因用户可在 IDE 中编辑该文件：模型经 `update_session_notes` 的写入是按字段 patch，由 daemon 合并进文件（原子写：临时文件 + rename）；冲突（daemon 上次读取后文件已变）时用户编辑胜出，模型的 patch 在新内容上重放或以明确错误拒绝；2K 上限照旧。(3) 笔记文件采用简单固定格式（每个字段一个标题），便于 daemon 解析与 patch（格式为提案）；`files_changed` 由 daemon 从 git 重新生成，不由模型存。(4) DB 仍是 session 行、event log、审批的真实存储（它们不是文件）。(5) handoff brief 从文件读取笔记。(6) 删除 §12 中“笔记真相源 UNDECIDED”一条，并修正 §3.1、§3.2、§7.1、§7.3 中“DB 或文件 / 单向副本 / 副本或真相”的措辞；十六 (4) 的 UNDECIDED 由本条取代。本条只改文档，不涉及代码。
 > 变更记录：2026-11-29（十六）：〔会话笔记部分已被十八取代为 DEFERRED；handoff 由 daemon 生成等仍有效〕会话笔记（session notes）与 handoff brief 的设计决定（**全部未实现**，属 M5；DECIDED / UNDECIDED 见各条）。(1) **更名（DECIDED）**：“task record”改名为“会话笔记 / session notes”，涉及数据模型、工具名（`update_task_record` / `task_record_get` → `update_session_notes` / `session_notes_get`）、DB 表（`session_notes`）、UI 文案。原因：我们没有 Task 实体（刻意不做 kanban，§1），这份记录与 session 1:1，就是该 session 的工作笔记；“memory”留给长期、跨 session、经用户确认的知识，所以“session memory”这个名字被否决；§7.1 原先放在 memory 下的“session/role 层”改述为 session notes，不属于 memory 体系。(2) **归属（DECIDED）**：会话笔记属于长寿的 chat session（以及将来的 Maestro 角色）；**worker 不写笔记**，只用已实现的 `report_result`（存 `session.report`）。“task”（跨 session 的一件工作）是隐含的：由 parent/child 树 + `session.continued_from` 的 handoff 链表示；以后若真需要跨 session 共享状态（如 developer/reviewer/tester），再加 `task_id` 列并以根 session id 回填；现在 DECIDED：不建 Task 实体。(3) **笔记 schema（提案，未定稿）**：见 §3.1 `session_notes`。(4) **UNDECIDED**：笔记的真相源（DB + 单向可读副本，还是文件为真相），见 §3.1 与 §12。(5) **磁盘布局（DECIDED）**：替换原 §3.2 的 memory / tasks 路径，改为 `~/.maestro-ai/memory/{global,project/<key>}`，笔记放 `project/<key>/notes/`，见 §3.2。(6) **handoff brief（§7.3）**：由 daemon 按模板生成，不由模型写；明确数据来源、新 session 的接收方式、git 块实时取自 worktree；**预算问题**：笔记 + 最近消息 + git + 头部 + memory index 可能超过 4K 上限，裁剪顺序 DECIDED（先裁最近消息），上限取值 UNDECIDED（保持 4K 或提到约 6K）；笔记过期时 daemon 从 event log 生成草稿并标注；handoff 手动触发，生成后先给用户预览/编辑（DECIDED 方向）。(7) §1、§2、§3、§4、§5、§6、§7、§11 M5、§12 同步更新。本条只改文档，不涉及代码。
-> 变更记录：2026-11-29（十五）：〔(2) 的 Claude UNVERIFIED 已由 J.1 变为 OBSERVED；(3) 的策略已被十八取代〕记录 subagent 的用途、权限继承与策略（DECIDED，除标明 UNVERIFIED 处）。(1) subagent 是 CLI 内部的助手，有自己的上下文窗口：session 交给它一个聚焦任务（搜索、并行探索），只拿回摘要，用来省主上下文并做并行；它不在我们 DB 里、没有 session 身份，我们只读展示其活动；需要独立审批、独立模型、或在树上可见/可管理的工作，用 sub-session，不用 subagent。(2) 继承：Codex subagent 继承 session 的 deny profile 与审批策略（OBSERVED，S5c）；Claude **UNVERIFIED**——subagent 的工具调用（尤其 Bash）是否走我们的 stdio 审批、能否绕过 session 的 `--tools` 限制未验证；一次真实 dev mode session（haiku）的 UI 出现过 "Subagent activity"，所以 Claude subagent 至少在 dev mode 会出现，chat（`--tools ""`）下是否出现未检查。(3) 策略：chat 不需要 subagent（无工具）；developer / researcher 保持开启，但须先由实验确认继承审批与限制；受限身份（reviewer、tester）subagent 关闭直到继承被验证（Codex：feature flag；Claude：不提供 Agent 工具）；实验完成前，不得假定 Claude subagent 继承限制。(4) §6.7 步骤 0 的实验 4（Claude subagent Bash/审批继承）改为**最先做**的实验，并扩展为含各 `--tools` 集合下 Agent 是否可用、subagent 能否使用 session 被拒的工具。§6.4、§6.7、§6.8 同步更新。本条只改文档。
-> 变更记录：2026-11-29（十四）：〔chat 无代码读取工具与身份表已被十八取代〕解决 §5.5 与 §12 想法的冲突（DECIDED）：**chat session 永远不给代码读取工具**，§5.5 不变；要理解代码就派生只读 worker 并取其报告（代价：简单问题也多一个 session / 延迟 / 额度，已接受）；§12 的只读 `git_diff` / 路径受限读取工具改为仅可用于 worker 身份。新增 §6.8「Worker 身份（worker role）」（DECIDED 方向，**未实现**，排在后期 M4+，晚于分级审批与能力模型）：按 `spawn_subsession` 可选参数 `worker_role` 选命名能力包（developer / reviewer / tester / researcher），建立在 §6.7 能力模型之上，与 `session.role`（session 种类）分开存放；鼓励跨 vendor 评审。术语决定：worker 永远指 sub-session（我们的 DB 行、树上可见、自有 MCP 身份与工具 profile），CLI 内部 subagent（Claude Agent 工具、Codex multi_agent）不是 worker（§6.4 补充）。§6.4、§11、§12 同步更新。本条只改文档。
+> 变更记录：2026-11-29（十五）：〔(2) 的 Claude UNVERIFIED 已由 J.1 变为 OBSERVED；(3) 的策略已被十八、十九取代（“chat 不用 subagent”由十九恢复；developer / researcher 身份已取消）〕记录 subagent 的用途、权限继承与策略（DECIDED，除标明 UNVERIFIED 处）。(1) subagent 是 CLI 内部的助手，有自己的上下文窗口：session 交给它一个聚焦任务（搜索、并行探索），只拿回摘要，用来省主上下文并做并行；它不在我们 DB 里、没有 session 身份，我们只读展示其活动；需要独立审批、独立模型、或在树上可见/可管理的工作，用 sub-session，不用 subagent。(2) 继承：Codex subagent 继承 session 的 deny profile 与审批策略（OBSERVED，S5c）；Claude **UNVERIFIED**——subagent 的工具调用（尤其 Bash）是否走我们的 stdio 审批、能否绕过 session 的 `--tools` 限制未验证；一次真实 dev mode session（haiku）的 UI 出现过 "Subagent activity"，所以 Claude subagent 至少在 dev mode 会出现，chat（`--tools ""`）下是否出现未检查。(3) 策略：chat 不需要 subagent（无工具）；developer / researcher 保持开启，但须先由实验确认继承审批与限制；受限身份（reviewer、tester）subagent 关闭直到继承被验证（Codex：feature flag；Claude：不提供 Agent 工具）；实验完成前，不得假定 Claude subagent 继承限制。(4) §6.7 步骤 0 的实验 4（Claude subagent Bash/审批继承）改为**最先做**的实验，并扩展为含各 `--tools` 集合下 Agent 是否可用、subagent 能否使用 session 被拒的工具。§6.4、§6.7、§6.8 同步更新。本条只改文档。
+> 变更记录：2026-11-29（十四）：〔身份表已被十八取代；“chat 永远不给代码读取工具”曾被十八取代，十九恢复（读代码改为交给只读子 session，§5.5）〕解决 §5.5 与 §12 想法的冲突（DECIDED）：**chat session 永远不给代码读取工具**，§5.5 不变；要理解代码就派生只读 worker 并取其报告（代价：简单问题也多一个 session / 延迟 / 额度，已接受）；§12 的只读 `git_diff` / 路径受限读取工具改为仅可用于 worker 身份。新增 §6.8「Worker 身份（worker role）」（DECIDED 方向，**未实现**，排在后期 M4+，晚于分级审批与能力模型）：按 `spawn_subsession` 可选参数 `worker_role` 选命名能力包（developer / reviewer / tester / researcher），建立在 §6.7 能力模型之上，与 `session.role`（session 种类）分开存放；鼓励跨 vendor 评审。术语决定：worker 永远指 sub-session（我们的 DB 行、树上可见、自有 MCP 身份与工具 profile），CLI 内部 subagent（Claude Agent 工具、Codex multi_agent）不是 worker（§6.4 补充）。§6.4、§11、§12 同步更新。本条只改文档。
 > 变更记录：2026-11-29（十三）：新增 §6.7「运行身份、沙箱现状与限制/沙箱计划」，记录现状事实（daemon 与子进程以普通 OS 用户运行、Claude 无 OS 沙箱、内置工具与 MCP 工具的归属）、能力（capability）胶水层方向（已决定，未实现）、限制与沙箱的分步计划（顺序已决定，具体规则待步骤 0 实验后定）；§11 M3 第 2 步加指针；§12 新增一组未决想法（均不承诺）。本条只改文档，不涉及代码。
 > 变更记录：2026-11-28（十二）：M3 第 1 步落地（§11 M3 状态）。产品决定：**用户手动建的 session 只能是 chat**；worker 只由 session 经 `spawn_subsession` 创建（`POST /api/sessions` 对 role≠chat 返回 400；UI 去掉 Role 选择；Codex 默认 chat，无 dev mode）。daemon 自带 MCP server `maestro-ai`：streamable HTTP `POST /mcp`（与 Web UI 同一监听地址），**每 session 一个 bearer token**（内存中，进程/thread 启动时签发、退出时作废；与 UI token 互不通用）；Claude 经 `--mcp-config` 文件里的 `${MAESTRO_MCP_TOKEN}` 占位 + 子进程 env 传入，Codex 经 thread 级 `mcp_servers.<name>.http_headers`。工具按角色分配：chat = spawn_subsession / list_children / read_session / send_to_session / stop_session / search_history；worker = report_result（worker 不能再派生，§5.5 未授权）。目标 session 一律按 parent 链校验为调用者的后代。worktree：`<project>/.maestro-ai/worktrees/<name>`，分支 `maestro/<name>`，`.maestro-ai/` 写入 `.git/info/exclude`。schema v3：`session.report`、`session.branch`。上限 `MAESTRO_MAX_DEPTH`（默认 2）、`MAESTRO_MAX_CHILDREN`（默认 8 个活子 session）。停止策略：停父默认只停父（子继续跑），UI 另有 "Stop with N sub-sessions"（`POST /stop {cascade:true}`）；`stop_session` 总是连同目标的后代一起停。分级审批（§6.6）推迟到 M3 第 2 步。§2、§3.2、§4、§5.1、§5.4、§5.5、§6.2、§6.6、§9、§11 同步更新；实跑记录见 m0-results.md I。
 > 变更记录：2026-11-27（十一）：新建 session 表单的 model 由自由文本改为下拉（§9）：`GET /api/models?agent=claude|codex`；Codex 列表来自 app-server `model/list`（仅 hidden=false，内存缓存约 10 分钟，失败时返回空列表 + `error`，不缓存太久），Claude 为静态默认 + opus/sonnet/haiku（`src/config.ts`，`MAESTRO_CLAUDE_MODELS` 可覆盖）；创建 Codex session 时按列表校验（列表取不到则跳过），不在列表则 400 并列出有效 id。失败 turn 的 JSON 错误体在 UI 显示为一行可读消息（HTTP 状态、code，model_not_found 带提示）+ 可折叠原始 JSON（`public/errfmt.js`）。
@@ -270,61 +271,65 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | `list_projects` | Maestro 角色 | 列出 project | M4 |
 | `start_session(project, agent, model)` | Maestro 角色 | 在指定 project 开 session | M4 |
 | `get_quota` | Maestro 角色 | 查额度 | M4 |
+| `ask_project_reader(question)` | chat | 可选：daemon 找到或新建该 chat 的长寿只读子 session（`worker_role=reviewer`）并转交问题（十九，**UNDECIDED**，未建；今天用 `spawn_subsession` + `send_to_session` 即可做到） | — |
 
 - M3：spawn 组（§5.1、§5.4）+ `report_result`；M4：Maestro 角色 工具 + `ask_user`；M5：不再新增 MCP 工具（handoff brief 与额度提示都在 daemon / UI 侧，§7.3、§7.4）。
 - M3 第 1 步实际分配：chat（含 dev mode）= `spawn_subsession`、`list_children`、`read_session`、`send_to_session`、`stop_session`、`search_history`；worker = 只有 `report_result({status: done|failed|blocked, summary, files_changed?})`（写入 `session.report` + 一条 status 事件）。本表未给 worker 派生权，所以 **worker 不能 spawn**（工具不在其 tools/list 中，调用也被拒）；`MAESTRO_MAX_DEPTH` 仍按祖先数检查，为以后放开预留。maestro 角色：无工具（M4）。
-- **chat session 的代码访问（DECIDED，十八；取代十四的“chat 永远不给代码读取工具”）**：chat 是**只读**代码阅读者——用 CLI **内置**的读取工具与 subagent（Claude：`Read,Glob,Grep,Agent` + 清单/plan 工具；Codex：只读 allow 列表 profile，§6.0、§6.2），**无 Edit / Write / Bash**。写代码仍只走 worker sub-session。**未实现**：今天 Claude chat 仍是 `--tools ""`，Codex chat 仍是 deny profile。
-- **明确不提供**：maestro 自己的代码读取 / 搜索 MCP 工具（`read_file`、`git_diff` 等，内置工具已够，§12）；通用 exec 工具。
+- **chat session 没有代码读取工具（DECIDED，十九；恢复十四，取代十八 (3) 的“chat 只读”）**：chat（以及将来的 Maestro 角色）**没有任何文件工具、没有 subagent**——Claude 只有清单/plan 工具（`TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode`，不碰文件）+ maestro-ai MCP 工具；Codex 用不含项目的最小 allow 列表 profile（§6.0、§6.2）。chat 看不到项目代码与用户文件，所以天然隔离 prompt injection。
+- **chat 怎么看代码（DECIDED，十九）**：委托给一个**只读子 session**（`spawn_subsession` + `worker_role=reviewer` 的权限集：无写、无 Bash、无网络、不能 spawn，§6.8），并通过 `send_to_session` + `wake_when_done` **长期复用**它（§5.4），启动成本只付一次；该子 session 回答前应重新读相关文件（代码可能已变），上下文变长时换一个新的。写代码仍只走 worker sub-session。没有专门的 reader 角色；独立评审仍须另起新 reviewer（§6.8）。
+- **未实现**：今天 Claude chat 是 `--tools ""`（已经没有文件工具，符合本规则，只差清单/plan 工具）；Codex chat 仍是有漏洞的 `:root` read + deny profile（§6.2）；`worker_role` 未实现，所以今天的只读子 session 只能用普通 worker（有写与 Bash，由用户审批把关）。
+- **明确不提供**：maestro 自己的代码读取 / 搜索 MCP 工具（`read_file`、`git_diff` 等）——读代码的子 session 用 CLI 内置的只读工具 / 只读 profile 已够（§12）；通用 exec 工具。
 - 每个工具的定义都占上下文，各角色的工具集保持最小。
 
 ---
 
 ## 6. 权限 profile
 
-| Profile | 能做什么（**目标**，DECIDED 十八，**未实现**） | 今天（已实现） | 用途 |
+| Profile | 能做什么（**目标**，DECIDED 十八/十九，**未实现**） | 今天（已实现） | 用途 |
 |---|---|---|---|
-| `chat`（默认，含 Maestro 角色） | 只读：内置 Read/Glob/Grep + CLI subagent（Agent）+ 清单/plan 工具 + maestro-ai MCP 工具。无 Write/Edit、无 Bash、无 WebFetch/WebSearch | Claude `--tools ""`（只有 MCP 工具）；Codex deny profile（有漏洞，§6.2） | project 对话；Maestro 角色沿用此 profile 名，内置工具 M4 再定（§6.0） |
+| `chat`（默认，含 Maestro 角色） | **无任何文件工具、无 subagent**：只有清单/plan 工具（不碰文件）+ maestro-ai MCP 工具。无 Read/Glob/Grep/Write/Edit/Bash/Agent、无 WebFetch/WebSearch。看代码 = 委托只读子 session（§5.5） | Claude `--tools ""`（只有 MCP 工具）；Codex `:root` read + deny profile（有漏洞，§6.2） | project 对话；Maestro 角色沿用此 profile（§6.0） |
 | `worker` | 读写自己的 worktree、Bash 走 allowlist + 询问、CLI subagent、清单/plan 工具；按 `worker_role` 收窄（§6.8） | Claude `Read,Edit,Write,Bash`（无 Glob/Grep/Agent/Task*）；Codex `workspace-write` + `untrusted` | sub-session 干活 |
 | `dev` | 同 worker 但给 chat/project session；由用户在 UI 逐 session 开关（§6.3），默认关 | 同 worker（仅 Claude） | 用户自己要直接干活时 |
 
-memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**读代码**，不用于任何 memory。
+memory 与会话笔记已 DEFERRED（§7.1）。
 
 ### 6.0 三种角色
 
 | 角色 | 内置工具（目标） | 说明 |
 |---|---|---|
-| chat / project session | 只读 + Agent（无 write / Bash） | 读代码自己读或交给 subagent；写代码须 `spawn_subsession`，或用户开 dev mode（§6.3） |
+| chat / project session | **无**（无文件工具、无 Agent；只有清单/plan 工具） | 看代码 = 委托只读子 session（`worker_role=reviewer`，可长期复用，§5.5）；写代码须 `spawn_subsession`（worker），或用户开 dev mode（§6.3） |
 | worker sub-session | 创建时即开内置读写工具 + Agent | 限于 worktree + allowlist + 审批（§6.5–§6.7）；`worker_role` 见 §6.8 |
-| Maestro 角色 | 无内置工具（M4 再定；不自动沿用 chat 的只读集合） | 跨 project，只有 Maestro 角色 专用 MCP 工具 |
+| Maestro 角色 | **无**（与 chat 同一硬 profile：无文件工具、无 Agent；是否也给清单/plan 工具 M4 再定） | 跨 project，只有 Maestro 角色 专用 MCP 工具 |
 
-**按 vendor 的具体集合**（DECIDED，十八；**未实现**；事实来源 m0-results.md K.6）：
+**按 vendor 的具体集合**（DECIDED，十八/十九；**未实现**；事实来源 m0-results.md J.1、K.1、K.2，chat 部分按十九调整）：
 
 | 角色 | Claude `--tools` | Codex |
 |---|---|---|
-| chat（只读） | `Read,Glob,Grep,Agent,TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode` | 隔离 CODEX_HOME + allow 列表 profile `chat_ro`、cwd = 项目、`on-request` + daemon 自动 decline（§6.2） |
+| chat（含将来的 Maestro 角色） | `TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode`（**无** Read/Glob/Grep/Edit/Write/Bash/Agent）；MCP 只有 maestro-ai（`--strict-mcp-config` + `--allowedTools`） | 隔离 CODEX_HOME + allow 列表 profile `chat_min`（**不含项目**）、cwd = 空的 per-session 目录、`on-request` + daemon 自动 decline（§6.2） |
 | dev / worker | `Read,Edit,Write,Bash,Glob,Grep,Agent,TaskCreate,TaskUpdate,TaskList,TaskGet`（+`ExitPlanMode`） | named permission profile，写权限只到 worktree + 精确 git 路径（**UNVERIFIED**，§6.2） |
-| reviewer / tester（§6.8） | reviewer = `Read,Glob,Grep`（+Task*）；tester = 读 + Bash（测试命令 allowlist 未定）；两者**默认无 Agent**（UNVERIFIED） | reviewer = `chat_ro` 式 allow 列表；tester 未定（UNVERIFIED） |
+| reviewer / tester（§6.8；reviewer 也用于 chat 的读代码问答） | reviewer = `Read,Glob,Grep`（+Task*）；tester = 读 + Bash（测试命令 allowlist 未定）；两者**默认无 Agent**（UNVERIFIED） | reviewer = 含项目的只读 allow 列表 `review_ro`（K.1(b) 的 B2/B3 形状）；tester 未定（UNVERIFIED） |
 
 - 今天的集合（OBSERVED，J.1）：chat `""`、dev/worker `Read,Edit,Write,Bash`——都**没有 Agent**，所以**今天的 worker 根本没有 subagent**，也没有 Glob/Grep/Task*。
+- **Claude chat 集合待验证（UNVERIFIED）**：`--tools ""` 下 init `tools` 为 `[]`（J.1，OBSERVED）；只列 `TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode` 的显式列表是否同样不带入任何其他内置工具（尤其 Read / Agent），未测过（K.2 测过的集合都含 Read）。须实测 init `tools` 恰为这 5 个（+ maestro-ai MCP 工具），并保留 init 断言；若不成立，退回 `--tools ""`（chat 失去清单/plan 工具，不影响安全）。
 - 不写 `TodoWrite`（2.1.329 不存在，静默丢弃，K.2）；不用 `--tools default`（会带进 Bash/Write/SendToProject/Cron 等）。未知工具名不报错，所以 daemon 在 init 后断言 `tools` 等于期望集合（Agent 在 init 里显示为 `Task`）。
-- **软引导 vs 硬配置**：“无 Edit/Write/Bash”是硬配置（`--tools` / Codex profile）。“大量读代码交给 subagent、自己不直接读写代码、写代码交给 worker”只是 system prompt 里的**软引导**（不是安全边界；模型可以不照做）。直接读文件的后果由 §6.6 的 taint 规则确定性地处理。
+- **软引导 vs 硬配置**：chat “无文件工具、无 Agent”、worker “无网络”等是硬配置（`--tools` / Codex profile）。“看代码交给只读子 session、写代码交给 worker”只是 system prompt 里的**软引导**；对 chat 来说即使模型不照做也读不到文件，因为工具不存在。
 
 **硬阻止的适用范围**：只有“工具集真正可控”的 agent 才能当 chat / Maestro 角色。Claude 用 `--tools` 白名单 + `--strict-mcp-config`；Codex 用 named permission profile + 隔离 CODEX_HOME（S5c，§6.2），只加载我们自己的 maestro-ai MCP（S5b：额外 MCP server 在沙箱外运行，会绕过 profile）。没有硬工具阻止的 agent，以及加载了额外 MCP server 的 Codex，只能当 worker。
 
 **写代码只走可见 worker sub-session（M0 已定）**：两个 agent 的内置 subagent 都继承父 session 的限制（S1、S2；Claude 由 J.1 补证，Codex 新 profile 由 K.1(d) 补证，OBSERVED）。因此：
 - 任何写代码都必须 `spawn_subsession`（worker），在 UI 树上可见。
-- chat session 里的内置 subagent 只拿到与 chat `--tools` 的交集（OBSERVED：general-purpose subagent 自报 `Agent, Glob, Grep, Read`，K.2），同样不能写；subagent 的整体策略见 §6.4。
+- chat session 没有 Agent，所以没有 subagent（十九）；subagent 只在 worker sub-session 里，只拿到与该 session `--tools` 的交集（OBSERVED：只读集合下 general-purpose subagent 自报 `Agent, Glob, Grep, Read`，K.2）；整体策略见 §6.4。
 - 自定义 subagent 的工具不能超出父 session（取交集；交集为空时 Claude 以 "would be spawned with zero tools" 拒绝，S1 / J.1）。
 
 ### 6.1 Claude 实施（S1、S3、J.1–J.3、K.2–K.3 已验证）
 
-- 用 `--tools` 白名单限定各 profile 的内置工具集（目标集合见 §6.0；今天 chat 为 `""`）；`--disallowedTools` 作为补充。被去掉的工具在父和 subagent 的 init `tools` 中都消失；Agent 只在 `--tools` 显式列出 `Agent` 时存在（OBSERVED，J.1）。
+- 用 `--tools` 白名单限定各 profile 的内置工具集（目标集合见 §6.0：chat 只有 Task*/ExitPlanMode，无文件工具、无 Agent；今天 chat 为 `""`）；`--disallowedTools` 作为补充。被去掉的工具在父和 subagent 的 init `tools` 中都消失；Agent 只在 `--tools` 显式列出 `Agent` 时存在（OBSERVED，J.1）。
 - `--allowedTools "mcp__maestro-ai__<tool> ..."` 放行我们自己的工具，调用时无提示。MCP 工具名通配写法仍待验证，先逐个列出。
 - （S5b 对照：Claude 的 `--strict-mcp-config` 对应 Codex 必须关掉用户 MCP，见 §6.2。）
 - 始终 `--strict-mcp-config --mcp-config <run/mcp-<session_id>.json>`：不加 strict 会加载用户的 claude.ai connector 和 plugin server（实测约 194 个工具，一个空 subagent 约 200k token）。
 - 列表类参数是 variadic，会吞掉 prompt：命令行最后一定写 `-- <prompt>`（或 prompt 走 stdin stream-json）。
 - `--permission-prompt-tool stdio`（不在 `--help` 中，但可用）兜底：未放行的工具发 `control_request{subtype:"can_use_tool"}`，subagent 发起的请求带 `agent_id`、不带 parent_tool_use_id / subagent_type（用 `agent_id` 对 `task_started` 找归属）；daemon 按 profile 回 `control_response{behavior:"deny"|"allow"}`。deny 已验证，进入 `result.permission_denials`；`allow` + 修改过的 `updatedInput` 生效（OBSERVED，J.1）。请求字段：`tool_use_id`、`tool_name`、`input`（完整命令/内容）、`description`、`permission_suggestions`，按情况 `blocked_path`、`decision_reason(_type)`（J.2）。我们从不回传 `permission_suggestions`，所以 CLI 不写本地 settings（INFERRED）。
-- **Claude 自己放行、不来问的调用**（OBSERVED，J.1/J.2，default mode，主线程与 subagent 相同）：cwd 内的 Read（含 `./sub/../`）、cwd 内的 Glob/Grep、**只读且不出 cwd 的** Bash（`ls`、`git status`、`cat x | wc -l`）、`--allowedTools` 里的 MCP。触及 cwd 外的只读 Bash（`ls ..`、`cat ../x`、`$PWD/..`）、cwd 外 Read/Glob/Grep、所有 Write/Edit（即使在 cwd 内）、`$(...)`、网络都会来问。所以 chat profile 必须靠 `--tools` 去掉 Bash，不能只靠 stdio 提示；更绕的只读形式（`git -C ..`、`awk`、脚本内读取）未测。
+- **Claude 自己放行、不来问的调用**（OBSERVED，J.1/J.2，default mode，主线程与 subagent 相同）：cwd 内的 Read（含 `./sub/../`）、cwd 内的 Glob/Grep、**只读且不出 cwd 的** Bash（`ls`、`git status`、`cat x | wc -l`）、`--allowedTools` 里的 MCP。触及 cwd 外的只读 Bash（`ls ..`、`cat ../x`、`$PWD/..`）、cwd 外 Read/Glob/Grep、所有 Write/Edit（即使在 cwd 内）、`$(...)`、网络都会来问。所以 chat profile 必须靠 `--tools` 去掉 Bash 与文件工具，不能只靠 stdio 提示（reviewer / 只读子 session 同理去掉 Bash）；更绕的只读形式（`git -C ..`、`awk`、脚本内读取）未测。
 - 不依赖 plan mode 做限制：plan mode 下 subagent 的 `Bash ls` 仍被自动放行；plan mode 的用法见 §6.9。
 - **Bash sandbox 本机不可用**（OBSERVED，J.3）：缺 `bubblewrap`、`socat`，无 sudo；`sandbox.failIfUnavailable:true` 时 CLI 直接退出，不设则只在 stderr 警告并**静默不沙箱运行**。用户以后可能安装 `bubblewrap socat`；之前 Bash = 短精确 allowlist + 询问（§6.7）。
 - 解析注意：init 的 `tools` 里 Agent 工具叫 `Task`，assistant tool_use 的 name 是 `Agent`；subagent 消息带 `parent_tool_use_id`、`agent_id`、`subagent_type`。后台 subagent 会让父先结束本轮再被唤醒，同一 `-p` 进程可能输出多个 `init`/`result`，runner 不能把第一个 `result` 当作进程结束。
@@ -336,33 +341,33 @@ memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**�
 
 - 全部经 `app-server`（stdio JSON-RPC）；worker thread 在 `thread/start` 里带 `config.mcp_servers`（按 thread 注入 maestro-ai，已验证，不改全局 config；chat 见下）和 `developerInstructions`。
 - **chat profile 现状（已实现）与漏洞（OBSERVED，K.1(a)）**：今天是 named permission profile `default_permissions=chat`，`permissions.chat.filesystem={":root"="read","<project 绝对路径>"="deny"}`，approval 需审批、daemon 对 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval` 自动回 `{"decision":"decline"}`。它确实挡住了读项目（`cat`/`ls` 被拦），但 **`":root":"read"` = 整个文件系统可读**，只有 deny 项例外：shell 读到了 `$HOME` 下与项目外的 canary，`~/.codex/auth.json` 通过 `test -r`（真实凭据内容未读）。即今天的 Codex chat 能读到 `~/.codex/`、`~/.claude/`、`~/.maestro-ai/`（含 token）等。**这是要修的现存漏洞**（代码未改）。
-- **chat profile 目标（DECIDED，十八；未实现）= allow 列表 `chat_ro`**（K.1(b)、K.6）：
+- **chat profile 目标（DECIDED，十九，取代十八的 `chat_ro`；未实现）= 不含项目的最小 allow 列表 `chat_min`**：chat 完全不读项目（§5.5），但仍必须换掉 `:root` read（凭据可读）。
 
   ```toml
-  default_permissions = "chat_ro"
-  [permissions.chat_ro.filesystem]
+  default_permissions = "chat_min"
+  [permissions.chat_min.filesystem]
   ":minimal" = "read"
-  "<@openai/codex npm 包目录的 realpath>" = "read"   # 必须：否则沙箱辅助程序无法 exec，所有命令失败
-  "<project 绝对路径>" = "read"                       # 或 ":project_roots" = "read"
+  "<@openai/codex npm 包目录的 realpath>" = "read"   # 必须：否则沙箱辅助程序无法 exec，所有命令失败（K.1(b)）
+  # 不列项目目录，也不列 :project_roots
   ```
 
-  - 隔离 CODEX_HOME（S5c 配方，下文）照旧；`features={apps:false, plugins:false}`；不传 sandbox。
-  - **thread cwd = 项目目录**（不再用空的 per-session cwd；项目可读，AGENTS.md 能加载，OBSERVED）。
-  - `approvalPolicy:"on-request"`（0 个审批，只读命令直接在沙箱里跑）；daemon 对任何 `requestApproval` / `item/permissions/requestApproval` **一律自动 decline**（只读 chat 没有可批准的东西；升级请求被 accept 后是否越过 profile NOT VERIFIED）。
-  - OBSERVED（K.1(b)）：项目内 `ls`/`rg`/`git status`/`git log` 正常；canary “No such file”（未挂载）；`~/.codex/auth.json` 不可读；写任何地方失败（/tmp 只落在沙箱私有 tmpfs）；网络关；`:minimal` 不含 `~/.nvm`，沙箱内 `node` 不可用（系统 `git`/`rg`/`sed`/`find` 可用）。
-  - 底线是 profile 本身，不是命令过滤：`find -exec`、`git -c core.pager=…`、`awk 'system()'` 等在 `on-request` 下都会自动运行，但仍只能读 profile 允许读的东西（K.1(c)）。
-  - subagent 继承该 profile（OBSERVED，K.1(d)，B1 形状下测）：子 agent 有自己的 `threadId`，事件在同一 app-server 连接上到达，经父 thread 上 `collabAgentToolCall.receiverThreadIds` 关联。
-  - **避免**：chat 用 `":root":"read"`（凭据可读）；chat 用 `untrusted`（每条命令都问，原因 NOT VERIFIED）。
-  - 未测：glob deny 与 allow 列表叠加（如项目内 `.env`）。
+  - 隔离 CODEX_HOME（S5c 配方，下文）照旧；`features={apps:false, plugins:false}`；不传 sandbox；不加载 maestro-ai 以外的 MCP。
+  - **thread cwd = 今天的空 per-session 目录**（`<数据目录>/sessions/<id>/cwd`），不是项目。S5c：cwd 不能被 deny，否则 turn 起不来。该目录不在 allow 列表里时 Codex 能否正常起 turn（cwd 是否须显式列为 `read`，或 `:project_roots` 是否就解析为 cwd）**UNVERIFIED**；若须列出，只把这个空目录列为 `read`（它在 `~/.maestro-ai` 下，但只是空目录）。
+  - `approvalPolicy:"on-request"`；daemon 对任何 `requestApproval` / `item/permissions/requestApproval` **一律自动 decline**（chat 没有可批准的东西；升级请求被 accept 后是否越过 profile NOT VERIFIED）。
+  - 事实依据（K.1(b)，OBSERVED，但测的是**含项目**、cwd = 项目的 B2/B3 形状）：allow 列表外的路径“No such file”（未挂载）；`~/.codex/auth.json` 不可读；写任何地方失败（/tmp 只落在沙箱私有 tmpfs）；网络关；`:minimal` 不含 `~/.nvm`。不含项目、cwd = 空目录的 `chat_min` 形状本身**未实测**（按同一机制推断成立）。
+  - 底线是 profile 本身，不是命令过滤：`find -exec`、`git -c core.pager=…`、`awk 'system()'` 等在 `on-request` 下都会自动运行，但仍只能读 profile 允许读的东西（K.1(c)）。chat 的 shell 因此只能看到 `:minimal` 的系统文件。
+  - chat 不用 subagent（十九）；Codex 侧关 multi_agent 的具体开关 UNVERIFIED。即使出现子 agent 也继承 profile（OBSERVED，K.1(d)）。
+  - **避免**：chat 用 `":root":"read"`（凭据可读）；chat 用 `untrusted`（每条命令都问，原因 NOT VERIFIED）；chat profile 里列项目。
+- **只读 profile `review_ro`（reviewer / 读代码子 session，§6.8；未实现）**：同上，另加 `"<project 或 worktree 绝对路径>" = "read"`（或 `":project_roots" = "read"`），thread cwd = 该目录（可读，AGENTS.md 能加载）。这就是 K.1(b) 实测的 B2/B3 形状（OBSERVED：项目内 `ls`/`rg`/`git status`/`git log` 正常，canary 未挂载，凭据不可读，写失败，网络关）。未测：glob deny 与 allow 列表叠加（如项目内 `.env`）。
 - S5b（OBSERVED，codex 0.154.0）：deny profile 下所有**内置**读取途径都被沙箱拦（EACCES）：shell 的 cat/python/head/grep/sed/dd/find -exec/ls/cd、符号链接（文件与目录）、硬链接/cp/mv、`apply_patch` 更新（读上下文）、`view_image`、JS code-mode（无 fs/fetch/import）；`thread/start` + `approvalPolicy:"never"` 同样被拦。内置工具里没有 read_file/list_dir/grep。
 - **就读项目而言的唯一泄漏：Codex 加载的任何 MCP server 都在沙箱外运行**（S5b；与上面 `:root` 读的问题无关）。所以 chat / Maestro 角色的 Codex 必须不加载任何用户 MCP / app / plugin。
-- **S5c 配方（已验证，实现于 `src/agents/codex.ts`、`codex-appserver.ts`、`codex-home.ts`；隔离 home 部分保留，profile 与 cwd 部分将被上面的 `chat_ro` 取代）**：
+- **S5c 配方（已验证，实现于 `src/agents/codex.ts`、`codex-appserver.ts`、`codex-home.ts`；隔离 home 与空 cwd 部分保留，profile 部分将被上面的 `chat_min` 取代）**：
   - chat/maestro 角色的 thread 跑在**独立的 `codex app-server` 进程**（不是 worker 共用的那个），环境 `CODEX_HOME=<数据目录>/tmp/codex-home-<daemon pid>-xxxx`（0700），里面**只有** `auth.json`（每次进程启动时从真实 `~/.codex/auth.json`（或 `$CODEX_HOME`）新复制，0600）和 `config.toml`（`[features] apps=false plugins=false`）；`OPENAI_API_KEY` 不传。目录在该进程停止、daemon 关闭时删除；daemon 启动时清理 pid 已不存在的残留目录。
-  - `thread/start.config`：`default_permissions="chat"`、`permissions.chat.filesystem={":root":"read","<项目目录>":"deny"}`（同时 deny 其 realpath）、`features={apps:false,plugins:false}`；不传 sandbox / `-s` / 任何 bypass；`mcp_servers` 只会是我们自己的 maestro-ai（M3 起注入：`{url, http_headers}`，启动断言放行该名字）。**cwd 不能设为被 deny 的目录**（真实 codex：`failed to load AGENTS.md ... Permission denied`，turn 起不来），所以今天 thread 的 cwd 是空的 `<数据目录>/sessions/<id>/cwd`，项目目录作为 deny 项（副作用：今天的 Codex chat 读不到项目的 AGENTS.md；`chat_ro` 下 cwd = 项目即可解决）。
+  - `thread/start.config`：`default_permissions="chat"`、`permissions.chat.filesystem={":root":"read","<项目目录>":"deny"}`（同时 deny 其 realpath）、`features={apps:false,plugins:false}`；不传 sandbox / `-s` / 任何 bypass；`mcp_servers` 只会是我们自己的 maestro-ai（M3 起注入：`{url, http_headers}`，启动断言放行该名字）。**cwd 不能设为被 deny 的目录**（真实 codex：`failed to load AGENTS.md ... Permission denied`，turn 起不来），所以今天 thread 的 cwd 是空的 `<数据目录>/sessions/<id>/cwd`，项目目录作为 deny 项（副作用：Codex chat 读不到项目的 AGENTS.md；十九后仍如此，因为 chat 不读项目）。
   - **启动断言**：隔离 app-server 上任何 `mcpServer/startupStatus/updated` 的 server 名不是 maestro-ai，就 `turn/interrupt` + `thread/unsubscribe` 终止该 thread，session 置 error 并记 `Isolation violated: MCP server '<name>' ...`（thread 启动前就收到的也会在 open 时检查）。
   - 真实 e2e（`scripts/e2e-codex-chat-real.ts`，gpt-5.6-luna）：回复流式；经符号链接别名 `cat` canary 实际执行并得到 cat 自己的 `Permission denied`（不是模型拒绝）；无任何 `mcpServer/startupStatus/updated`；模型自报工具里没有 apps/plugins/MCP；临时 home 在 daemon 关闭后消失。运行中 Codex 会往该 home 写自己的状态文件（sqlite、models_cache、空的 skills/.system 等），但不含用户内容。
   - **代价/风险**：(a) 凭据是启动时的**副本**，若 Codex 轮换 refresh token，副本可能过期（或使真实凭据的 refresh token 失效，反之亦然），目前每次进程（重）启动重新复制，未测长时间运行的轮换；(b) 隔离 home 没有用户的 Codex skills、memories、历史、配置，chat session 看不到它们；(c) 观察到：被批准的 `commandExecution` 没有 `item/completed` 通知（UI 上该 tool_use 没有 tool_result），结果只出现在 agent 消息里。
-- 其余缺口：今天的 deny profile 下 deny 以外路径（含 `$HOME` 与凭据）都可读（见上，K.1(a)）；模型有时因 prompt 点名被拒路径而自行拒绝，但这不是控制手段。未测：`--disable shell_tool`、`enabled_tools`、`web__run`。（multi_agent 子 agent 继承：OBSERVED，K.1(d)；maestro-ai MCP 与隔离 home 的配合：M3 已实现，m0-results I.1。）
+- 其余缺口：今天的 deny profile 下 deny 以外路径（含 `$HOME` 与凭据）都可读（见上，K.1(a)；由 `chat_min` 修复）；模型有时因 prompt 点名被拒路径而自行拒绝，但这不是控制手段。未测：`--disable shell_tool`、`enabled_tools`、`web__run`。（multi_agent 子 agent 继承：OBSERVED，K.1(d)；maestro-ai MCP 与隔离 home 的配合：M3 已实现，m0-results I.1。）
 - **worker profile 现状**：`workspace-write` sandbox + `untrusted`；不用 `danger-full-access`。approve 用 `{"decision":"accept"}`（另有 `acceptForSession`、`acceptWithExecpolicyAmendment`）。
   - **更正（OBSERVED，J.4）**：在旧的 `sandbox` 模式下，**workspace-write 不是被批准命令的底线**——被 accept 的命令写到了 cwd 外，甚至在 `read-only` 沙箱里建了文件（“批准 = 越过沙箱运行”的机制为 INFERRED）。沙箱只约束不经审批就运行的命令。所以今天 daemon / 用户 accept 一条 Codex worker 命令 = 让它在沙箱外运行。
   - workspace-write 默认 **/tmp 可写**（`excludeSlashTmp:false`）；要排除须在 turn 的 `sandboxPolicy` 上设 `excludeSlashTmp:true, excludeTmpdirEnvVar:true`（J.4）。
@@ -377,21 +382,21 @@ memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**�
 
 ### 6.3 per-session dev mode（默认关）
 
-- chat/project session 可由用户在 UI 逐 session 打开 dev mode，直接获得 write / Bash 等工具（工具集见 §6.0；Claude 靠审批 + allowlist，无 OS 沙箱，§6.7；无 bypass 参数）。Maestro 角色 与 worker 不适用。
+- chat/project session 可由用户在 UI 逐 session 打开 dev mode，直接获得 write / Bash 等工具（工具集见 §6.0；这是用户显式开启的例外，不改变“chat 默认无文件工具”的规则（§5.5）；Claude 靠审批 + allowlist，无 OS 沙箱，§6.7；无 bypass 参数）。Maestro 角色 与 worker 不适用。
 - 工具集在进程启动时固定（Claude：`--tools`；Codex：permission 配置 / thread 配置），不能在运行中改。所以切换 = 用新参数重启进程并 `--resume`（Claude）/ `thread/resume`（Codex）。
 - **未验证**：切换工具集后用 resume 能否无损续接（上下文、tool 定义变化对历史与 cache 的影响）。须在 M1（Claude）/ M2（Codex）测试；未验证前，UI 切换时提示“会重启进程”。
 
 ### 6.4 Subagent 策略
 
-- **用途（DECIDED）**：subagent 是 CLI 内部的助手，有自己的上下文窗口。session 把一个聚焦任务（搜索、读一片代码、并行探索）交给它，只拿回摘要：省主上下文，并允许并行。它不在我们 DB 里、没有 session 身份，我们只读展示其活动。若任务需要自己的审批、自己的模型，或要在树上可见/可管理，用 sub-session，不用 subagent。
-- 内置 subagent 在父进程内运行，不能单独对话、不能单独停止。
+- **用途（DECIDED）**：subagent 是 CLI 内部的助手，有自己的上下文窗口（十九起只在 worker sub-session 里使用）。session 把一个聚焦任务（搜索、读一片代码、并行探索）交给它，只拿回摘要：省主上下文，并允许并行。它不在我们 DB 里、没有 session 身份，我们只读展示其活动。若任务需要自己的审批、自己的模型，或要在树上可见/可管理，用 sub-session，不用 subagent。
+- 内置 subagent 在所属 session 的进程内运行（Codex：同一 app-server 里的子 thread，OBSERVED，K.1(d)；Claude：由共享的 stdio 通道推断为同一进程，**未按 pid 验证**），不能单独对话、不能单独停止，随所属 session 结束。因此它**不占** `MAESTRO_MAX_RUNNING` 名额、不进 DB / 树（与 sub-session 相反：sub-session 被加载时占名额）。
 - **继承（OBSERVED）**：
   - Claude（J.1、K.2）：Agent 工具**只在 `--tools` 显式包含 `Agent` 时存在**；subagent 只拿到与 session `--tools` 的**交集**（general-purpose 与自定义 agent 都如此）；它的 Bash / Write / cwd 外 Read / Glob / Grep / 未放行的 MCP 调用都经我们的 stdio 通道以 `can_use_tool` 到达，带 `agent_id`；deny 能挡住。例外与主线程相同：Claude 自己放行的调用（cwd 内 Read、不出 cwd 的只读 Bash、`--allowedTools` 里的 MCP）不来问（§6.1）。
   - Codex（S2、S5c、K.1(d)）：子 agent 继承 session 的 permission profile 与审批策略；有自己的 `threadId`，经 `collabAgentToolCall.receiverThreadIds` 关联到父。
   - 注意（OBSERVED，J.1）：继承了宿主 `CLAUDE*` 变量的那次运行里，subagent 不经审批写进了 CLI 自己的 scratchpad——见 §6.7 的子进程 env 白名单。
-- **策略（DECIDED，十八；取代十五 (3)）**：subagent **给 session**。chat（只读）与 dev / worker 的 `--tools` 都包含 `Agent`（集合见 §6.0）；**reviewer / tester 身份默认不给 Agent**（§6.8；Codex：关 multi_agent feature flag，具体开关 UNVERIFIED）。**未实现**：今天任何集合都没有 Agent，所以今天的 chat 与 worker 都没有 subagent。
-- **软引导**：chat 的 system prompt 建议“大量读代码交给 subagent，自己不直接读/写代码；写代码交给 worker”。这只是行为引导，不是安全边界；硬边界是 `--tools` / profile（无 Edit/Write/Bash）。session 自己直接读文件时由 §6.6 的 **taint 规则**确定性处理；subagent 的读取不 taint 父 session（剩余风险：注入指令可能经 subagent 摘要传到父——已接受）。
-- **成本（OBSERVED，K.5，n=2/变体，haiku，极小任务，不能推广）**：subagent 并不比新 session 便宜：subagent 约 $0.0016 / $0.0008，新 `claude -p` 约 $0.0009 / $0.0002，且慢约 2 倍；没有计入真实 sub-session 的开销（父的 spawn turn、子的 system prompt + MCP 工具定义、`report_result`、父被唤醒的 turn）。subagent 的价值是隔离主上下文与并行，不是省钱。
+- **策略（DECIDED，十九；取代十八 (3) 的“subagent 给 session”；十五 (3) 此前已被十八取代）**：subagent **只在 sub-session（worker）里**。chat 与 Maestro 角色**没有** Agent（§6.0）。`worker_role=worker`（以及 dev mode）的 `--tools` 默认含 `Agent`，审批行为按 J.1 / K.2 的观察（请求带 `agent_id` 可归属、deny 有效、工具集取交集）；**reviewer / tester 默认不给 Agent**（§6.8；Codex：关 multi_agent feature flag，具体开关 UNVERIFIED）。**未实现**：今天任何集合都没有 Agent（OBSERVED，J.1），给 worker 加 Agent 是尚未做的代码改动，且应在子进程 env 白名单（§6.7）之后——J.1 中继承宿主 env 的 subagent 曾不经审批写入 scratchpad。
+- **软引导**：worker 的 system prompt 可建议“大范围搜索/阅读交给 subagent”。这只是行为引导，不是安全边界；硬边界是 `--tools` / profile 与审批。注入指令可能经 subagent 摘要传到 worker（已接受；worker 的写入仍由审批把关，§6.6）。
+- **成本（OBSERVED，K.5，n=2/变体，haiku，极小任务，不能推广）**：subagent 并不比新 session 便宜：subagent 约 $0.0016 / $0.0008，新 `claude -p` 约 $0.0009 / $0.0002，且慢约 2 倍；没有计入真实 sub-session 的开销（父的 spawn turn、子的 system prompt + MCP 工具定义、`report_result`、父被唤醒的 turn）。subagent 的价值是隔离主上下文与并行，不是省钱。推断（**UNVERIFIED**，未测量）：长期复用同一个只读子 session（§5.5）可把这些启动与 cache 成本摊到多次问答上。
 - 我们不单独管理它们。控制手段只有两个：(a) 不想要时，从 session 的工具集里去掉 Agent；(b) UI 只读展示——Claude 用 Agent `tool_use` + `system/task_started|task_progress|task_updated|task_notification`，按 `parent_tool_use_id` / `agent_id` 嵌套（K.2）；Codex 用 `collabAgentToolCall` + 带子 `threadId` 的 item 通知（K.1(d)；`exec --json` 中不可见）。
 - 任何需要单独管理、对话、停止、改权限的工作，一律用 `spawn_subsession`（可见 session，受 §5.4 工具管理）。
 - **术语（DECIDED）**：本文的 **worker** 永远指 **sub-session**——我们 DB 里的一行、在 UI 树上可见、有自己的 MCP 身份与工具 profile。CLI 内部的 **subagent**（Claude 的 Agent 工具、Codex 的 multi_agent）**不是 worker**：它们只读展示、不能单独管理，并继承所属 session 的 profile（两边均 OBSERVED，见上）。Worker 身份（§6.8）只作用于 worker sub-session，不作用于 CLI subagent。
@@ -418,13 +423,12 @@ memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**�
 - **成本**：每次父批准是父 session 多一轮 turn，所以应让 allowlist 吸收绝大多数请求；(b) 应是少数。信任委托范围 = 信任用户自己的设置。
 - **风险**：prompt injection 仍可能诱导父批准 (b) 类请求，但影响被委托范围限住；(c) 类不可被模型绕过。
 - **Codex 的 accept 语义**：今天的 Codex worker（旧 `sandbox` 模式）下，自动放行 / 父批准一条命令 = 让它在沙箱外运行（J.4，§6.2）。建议（由 J.4 推出，**UNDECIDED**）：在 Codex worker 改用 named permission profile（§6.2 目标）并验证之前，(a)/(b) 级不自动 accept Codex 命令，UI 文案也要写明“accept = 沙箱外运行”。
-- **taint 规则（DECIDED 方向，十八；未实现；由 daemon 确定性判定）**：
-  - 一个 session 若**自己直接读文件**（Claude：Read/Glob/Grep 等工具调用**不带** `agent_id`，即主线程发起；Codex：session 自己 thread 上的 commandExecution，不是子 agent 的 `threadId`——如何按 `commandActions` 区分读与非读 UNVERIFIED，保守做法是任何命令都算），daemon 把它标记为 **tainted**（读过的内容可能含注入指令）。daemon 只能看到到达它的事件：Claude 自动放行的 cwd 内 Read 也会出现在 stream 的 `tool_use` 里，所以以 stream 事件判定，不以审批请求判定。
-  - tainted session 的 `spawn_subsession` 若派生**可写** worker（`worker_role=worker` 或 tester），**每次派生都需要用户批准一次**。
-  - tainted session **不能批准其子 session 的审批**：(b) 父批准级必须排除 tainted 父，这类请求转为用户决定；并且 (b) 级永远不覆盖 (c) 仅用户级。
-  - subagent 的读取**不** taint 父 session（剩余风险：注入指令可经 subagent 摘要传到父；已接受）。
-  - worker 自己在读到注入文本后发起的写入，照常由用户审批把关（可接受）。
-- **未决策**：`spawn_subsession` 本身（未 tainted 时）是否需要用户批准（§12）。
+- **prompt injection 规则（DECIDED，十九；未实现）**：
+  - (b) 父批准级**永远不覆盖** (c) 仅用户级。
+  - worker 读到注入文本后发起的写入 / 命令，照常由审批把关（未命中 allowlist 的进入 (b)/(c)；可接受）。
+  - 父 session 是 chat 时，它自己**没有读过任何不可信内容**（没有文件工具，§5.5），只看过子 session 的报告 / 摘要；注入指令经报告或摘要传到父、再诱导父批准 (b) 类请求的剩余风险**已接受**（影响被委托范围限住）。
+- **taint 规则（DEFERRED，十九；原为十八的 DECIDED 方向）**：chat 自己从不读文件，所以现行计划**不需要** taint 规则。只作为将来可选“chat 只读模式”（§12，UNDECIDED）的备选保留：若某 session 自己直接读了文件（Claude：主线程、不带 `agent_id` 的 Read/Glob/Grep，以 stream 的 `tool_use` 判定；Codex：自己 thread 上的 commandExecution），daemon 把它标为 tainted；tainted session 派生可写 worker 每次需用户批准，且不能当 (b) 级的批准者。
+- **未决策**：`spawn_subsession` 本身是否需要用户批准（§12）。
 - **里程碑**：M1 只有用户审批（全部请求由用户 allow/deny）；分级审批原计划随 `spawn_subsession` 落地，现拆到 **M3 第 2 步**。M3 第 1 步：worker 的每个写入/命令审批仍在 UI 由用户决定（卡片出现在子 session 上，父的树行/子卡片显示 "needs input" 汇总）；审批路由仍以 session id 为键，未来按父路由时不需改数据模型。
 
 ### 6.7 运行身份、沙箱现状与限制/沙箱计划
@@ -434,34 +438,34 @@ memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**�
 **现状事实**
 
 - daemon 及其拉起的全部 CLI 子进程都以 OS 用户 `archibald`（uid 1000）运行，不是 root；本机没有免密 sudo（`sudo -n true` 要求输入密码，OBSERVED 2026-11-29）。所以 worker 的 Bash 拥有该用户自己的文件和网络权限，包括 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.maestro-ai`（含 token 文件）。
-- 沙箱由 CLI 自己实现，不是 maestro-ai 实现的。Codex 有 OS 级沙箱：worker = `workspace-write`（但被 accept 的命令越过它，且 /tmp 默认可写，J.4，§6.2）；chat = 我们的 `permissions.chat.filesystem` deny profile（内置读项目途径被拦，S5b；但 `:root` 读让凭据可读，K.1(a)，待改为 allow 列表）。Claude 目前**不使用任何 OS 沙箱**：隔离 = 工具集（chat 用 `--tools ""`）+ 逐次审批（`--permission-prompt-tool stdio`，§6.1）。Claude Code 的 Bash sandbox **在本机不可用**（OBSERVED，J.3：缺 bubblewrap、socat）。
+- 沙箱由 CLI 自己实现，不是 maestro-ai 实现的。Codex 有 OS 级沙箱：worker = `workspace-write`（但被 accept 的命令越过它，且 /tmp 默认可写，J.4，§6.2）；chat = 我们的 `permissions.chat.filesystem` deny profile（内置读项目途径被拦，S5b；但 `:root` 读让凭据可读，K.1(a)，待改为不含项目的 allow 列表 `chat_min`，§6.2）。Claude 目前**不使用任何 OS 沙箱**：隔离 = 工具集（chat 用 `--tools ""`）+ 逐次审批（`--permission-prompt-tool stdio`，§6.1）。Claude Code 的 Bash sandbox **在本机不可用**（OBSERVED，J.3：缺 bubblewrap、socat）。
 - 内置工具（Claude：Read/Edit/Write/Bash/Glob/Grep/WebFetch/WebSearch；Codex：shell / apply_patch / web search）实现在 CLI 内部，我们只能开关和限制。maestro 自己的工具是 `src/mcp.ts` 里的 MCP 工具，两个 CLI 共用。MCP 工具在 daemon 里运行，**在 CLI 沙箱之外**，所以每个 MCP 工具必须自己做路径/范围限制，并走审批分级（§6.6）。
 - MCP server：Claude 所有 session 与 Codex chat 只加载 `maestro-ai`（Claude 用 strict config，Codex chat 用隔离 CODEX_HOME）；**Codex worker 仍在正常 home 上，会加载用户自己的 Codex MCP（notion、codex_apps 等，在沙箱外运行，§6.2、m0-results I.1）**。web search / fetch 在所有 profile 中都关闭。
 - **子进程 env 泄漏（OBSERVED，J；TODO，首个修复）**：daemon 是从 Claude Code 会话里启动的，`buildChildEnv` 只删两个 API key，于是约 36 个宿主 `CLAUDE*` / `ANTHROPIC*` 变量（如 `CLAUDE_CODE_*`、`ANTHROPIC_BASE_URL`；J 记录的宿主变量总数约 38）传给了每个子进程，并且**改变了行为**：一次 dev 运行中 subagent 不经任何审批写进了 CLI 自己的 scratchpad（J.1）。修复：`buildChildEnv` 改为**白名单**（HOME、PATH、USER、LOGNAME、LANG、SHELL、TERM + 确实需要的，如 `MAESTRO_MCP_TOKEN`、Codex 的 `CODEX_HOME`），并用干净 env 启动 daemon（§8.4）。代码未改。
 
 **能力（capability）胶水层（DECIDED 方向，未实现）**
 
-用“每 session 的能力列表”取代粗粒度的 chat / dev / worker profile，能力如 `read_project`、`write_project`、`run_commands`、`network`、`spawn_sessions` 等。`AgentAdapter`（§13.2）按 vendor 把能力翻译成具体配置：优先用内置工具（例如只读 = Claude 的 `Read,Glob,Grep` / Codex 的只读 allow 列表 profile，两者都能直接读代码、跑 `git status/diff`，K.1、K.2）；只有 vendor 确实缺某能力时才考虑 maestro MCP 工具（目前没有这样的缺口，§12）。审批分级按**能力**指派，不按工具名。现状：只有 profile 层和归一化审批事件，能力层未建。
+用“每 session 的能力列表”取代粗粒度的 chat / dev / worker profile，能力如 `read_project`、`write_project`、`run_commands`、`network`、`spawn_sessions` 等。`AgentAdapter`（§13.2）按 vendor 把能力翻译成具体配置：优先用内置工具（例如 `read_project` = Claude 的 `Read,Glob,Grep` / Codex 的只读 allow 列表 profile `review_ro`，两者都能直接读代码、跑 `git status/diff`，K.1、K.2；chat 没有 `read_project`，§5.5）；只有 vendor 确实缺某能力时才考虑 maestro MCP 工具（目前没有这样的缺口，§12）。审批分级按**能力**指派，不按工具名。现状：只有 profile 层和归一化审批事件，能力层未建。
 
 **限制与沙箱计划（DECIDED 顺序；步骤 0 已完成，各步规则按其结果写定）**
 
 原则：**沙箱 = 由内核强制的底线；审批规则 = 决定“谁被询问”的策略。两者都需要。**
 
-- **先修（TODO）**：子进程 env 白名单（见上）；Codex chat 改为 `chat_ro` allow 列表 profile（§6.2）。
+- **先修（TODO）**：子进程 env 白名单（见上）；Codex chat 改为 `chat_min` allow 列表 profile（不含项目，§6.2）。
 - **步骤 0：四个小实验 —— 已完成（2026-11-29，m0-results.md J；补充实验 K）**：
   1. Claude subagent 与审批：**继承**（OBSERVED，J.1）——Agent 只在 `--tools` 含 `Agent` 时存在；subagent 工具取交集；其 Bash / Write / cwd 外 Read / MCP 都经 stdio 带 `agent_id` 到达，deny 有效（§6.4）。
   2. Claude 审批请求内容：Read/Write/Edit 的 `input.file_path` 是绝对规范化路径（符号链接另给 `blocked_path`）；Glob/Grep 的 `path` 保持模型原样；Bash 只有原文 + 尽力的 `blocked_path`；cwd 内 Read 自动放行、cwd 外来问（OBSERVED，J.2）。
   3. Claude Bash sandbox：本机不可用；`failIfUnavailable:true` 时 CLI 退出，否则静默不沙箱（OBSERVED，J.3）。沙箱实际效果 NOT VERIFIED。
   4. Codex worker `git commit`：纯沙箱下失败；旧模式下被 accept 的命令越过沙箱；精确 git 路径可行（OBSERVED，J.4，§6.2）。
 - **步骤 0'（待做实验，UNVERIFIED）**：Codex worker 的 named write profile（写 = worktree + J.4 精确 git 路径）下，accept 的命令是否仍留在沙箱内、`git commit` 是否成功；`acceptForSession` / 升级请求的语义；批准后网络是否放开。
-- **步骤 1：能力模型 + daemon 内的确定性判定函数**。输入：角色、工具、规范化后的路径/命令、session 是否 tainted（§6.6）；输出：`allow` / `ask-parent` / `ask-user` / `deny`；配合 `allow_rule` 表（§6.5）。判定归 daemon，不归 LLM（§6.6）。
+- **步骤 1：能力模型 + daemon 内的确定性判定函数**。输入：角色（含 `worker_role`）、工具、规范化后的路径/命令、请求者是主线程还是 subagent（`agent_id` / 子 `threadId`，仅用于展示与日志）；输出：`allow` / `ask-parent` / `ask-user` / `deny`；配合 `allow_rule` 表（§6.5）。判定归 daemon，不归 LLM（§6.6）。
 - **步骤 2：规则**。
   - **路径守卫（Claude 文件工具，可实现，J.2）**：Read/Write/Edit 取 `input.file_path` 的 realpath（新文件取其父目录的 realpath）**以及** `blocked_path`（若有），两者都落在该 session 的 worktree 内才自动放行，否则问用户。Glob/Grep 的 `path` 是模型原样写的，daemon 须先 `path.resolve(session cwd, path)` 再 realpath。session cwd 保持 = worktree。Claude 自己已自动放行 cwd 内的 Read，并且对 Write/Edit 总是来问（所以 worktree 内写入的放行由我们决定）。
   - Bash（Claude）：在 OS 沙箱可用前，只对一个**很短的精确** allowlist（如 `git status`、`npm test`）自动放行；含管道、重定向、`$()`、子 shell 的一律询问。
   - Codex：在 worker 改用 named profile 并验证前，建议不自动 accept 命令（accept = 越过沙箱，§6.2；建议为 UNDECIDED，§6.6）。
   - 永远拒绝或仅用户可批：`~/.ssh`、`~/.claude`、`~/.codex`、`~/.maestro-ai`（含 token）、`git push`、联网、安装依赖、worktree 之外的删除、project 目录之外的任何访问。
-- **步骤 3：沙箱**。Codex：chat 改 `chat_ro`，worker 改 named write profile（步骤 0' 之后）；永远不把整个 `.git` 设为可写；过渡期由 daemon 在 worker 结束后在沙箱外提交。Claude：Bash sandbox 只有在用户安装 `bubblewrap socat` 并重跑 J.3 证明有效后才启用，且必须设 `failIfUnavailable:true`；否则 Bash 保持 allowlist + 询问。
-- **步骤 4：父批准级与 UI**（§6.6 的 (b) 级：父可批准大部分请求；(c) 仅用户级保持不变；(b) 永远不覆盖 (c)，且排除 tainted 父）。
+- **步骤 3：沙箱**。Codex：chat 改 `chat_min`、reviewer 用 `review_ro`，worker 改 named write profile（步骤 0' 之后）；永远不把整个 `.git` 设为可写；过渡期由 daemon 在 worker 结束后在沙箱外提交。Claude：Bash sandbox 只有在用户安装 `bubblewrap socat` 并重跑 J.3 证明有效后才启用，且必须设 `failIfUnavailable:true`；否则 Bash 保持 allowlist + 询问。
+- **步骤 4：父批准级与 UI**（§6.6 的 (b) 级：父可批准大部分请求；(c) 仅用户级保持不变；(b) 永远不覆盖 (c)）。taint 规则不在本计划内（DEFERRED，§6.6）。
 
 **已知限制**：路径检查对文件工具是可靠的；但 Bash 是自由文本，**单靠规则无法做到安全**（引号、变量展开、脚本内部调用等都能绕过模式匹配；`cd .. && …`、`curl` 时 Claude 不给 `blocked_path`，J.2）。所以对 Bash，规则只是减少打扰的策略，真正的底线只能来自 OS 级沙箱（或更低权限的 OS 用户，见 §12）；在这些落地前，Bash 的安全依赖“询问用户”。另一盲区：Claude 自己放行的调用（cwd 内 Read、不出 cwd 的只读 Bash）不会到 daemon，daemon 无法再拒（cwd = worktree 时可接受）。
 
@@ -473,17 +477,18 @@ memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**�
 
 | `worker_role` | 能力 | 用途 |
 |---|---|---|
-| `worker`（默认） | 在自己 worktree 内读写；审批同今天（§6.6）；有 Agent（§6.0） | 写代码 |
-| `reviewer` | 只读：无写、无 Bash（Codex 只有 shell，由只读 profile 限住）、无网络、不能 spawn；默认无 Agent | 代码评审，经 `report_result` 输出评审报告 |
+| `worker`（默认） | 在自己 worktree 内读写；审批同今天（§6.6）；默认有 Agent（目标，§6.0、§6.4；今天没有，加入需改代码） | 写代码 |
+| `reviewer` | 只读：无写、无 Bash（Codex 只有 shell，由只读 profile `review_ro` 限住）、无网络、不能 spawn；默认无 Agent | 代码评审，经 `report_result` 输出评审报告；也用作 chat 的读代码问答子 session（见下） |
 | `tester` | 读 + 运行测试命令；不改源码；默认无 Agent | 跑测试，失败时报告，不自己去修 |
 
-- **不设** `developer`、`researcher`，也不设专门的 `reader` 身份。真正的读代码先交给 subagent（§6.4），或交给任何已有的可读 session（chat 本身就是只读阅读者，§5.5；也可 `send_to_session` 复用一个已读过代码的子 session，§5.4）。
-- **按 vendor 的强制方式（UNVERIFIED）**：Claude reviewer = `Read,Glob,Grep`（+ Task*），无 Edit/Write/Bash/Agent；Codex reviewer = `chat_ro` 式只读 allow 列表 profile（§6.2；只读沙箱下 `git status/diff` 可直接运行，所以**不需要** MCP `git_diff`，J.4、K.1）。tester 的测试命令 allowlist 与 Codex tester profile 未定；Bash 单靠规则不安全（§6.7 已知限制）。
+- **不设** `developer`、`researcher`，也不设专门的 `reader` 身份。
+- **读代码问答（DECIDED，十九）**：chat 没有文件工具（§5.5），要看代码就 `spawn_subsession(worker_role=reviewer)` 建一个**只读子 session**——它只是 reviewer 权限集用于问答，不是新角色。它可以**长期存在、反复复用**：父经 `send_to_session` 提问、`wake_when_done` 取回答案（§5.4），启动成本只付一次（成本摊薄为推断，UNVERIFIED，§6.4）。约定（system prompt 软引导）：回答前**重新读**相关文件（代码可能已被 worker 或用户改过）；上下文变长时父换一个新的。它被加载时占一个 `MAESTRO_MAX_RUNNING` 名额，空闲后照常 dormant / 被排队腾位（§4）。以后可选 daemon 工具 `ask_project_reader(question)` 自动找或建它（**UNDECIDED**，未建，§5.5）。它的 cwd（项目目录还是 worktree；`spawn_subsession` 今天在 git 项目里默认建 HEAD 的 worktree，不含主工作树未提交改动）**UNDECIDED**（§12）。今天 `worker_role` 未实现，只能用普通 worker 代替（有写与 Bash，由审批把关）。
+- **按 vendor 的强制方式（UNVERIFIED）**：Claude reviewer = `Read,Glob,Grep`（+ Task*），无 Edit/Write/Bash/Agent；Codex reviewer = 含项目的只读 allow 列表 profile `review_ro`（§6.2；只读沙箱下 `git status/diff` 可直接运行，所以**不需要** MCP `git_diff`，J.4、K.1）。tester 的测试命令 allowlist 与 Codex tester profile 未定；Bash 单靠规则不安全（§6.7 已知限制）。
 
 **评审独立性规则（DECIDED）**：
 - reviewer 必须是**新的** session，只接收**任务要求**与**分支 / diff**；**绝不**接收 worker 的推理、报告，或父 session 对它们的转述。
 - 尽量用**不同 vendor / 模型**（例如 Claude 写、Codex 评审；agent / model 在创建时选定，天然可行）。
-- 已经做过一次评审的 reviewer session **不复用**于新的独立评审（可以复用于普通问答）。
+- 已经做过一次评审的 reviewer session **不复用**于新的独立评审（可以复用于普通问答）。同理，用于读代码问答的长寿只读子 session 不是“新的”，也不能拿来做独立评审。
 - 强制方式：先只是父 session system prompt 里的约定；以后可选加参数 `review_of:<worker session>`，由 daemon 自己组装评审输入（任务 + diff）并默认选另一个 vendor（**UNDECIDED**，以后）。
 
 **典型流程**：父 chat session `spawn_subsession(worker_role=worker)` → worker 完成并 `report_result` → 父按独立性规则派新的 `reviewer`（只给任务 + 分支）→ 需要时再派 `tester`；由父决定下一步（继续修、合并、还是问用户）。
@@ -492,11 +497,11 @@ memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**�
 
 ### 6.9 Plan mode 与计划 / 任务清单（DECIDED 方向，十八；**未实现**）
 
-用两个 CLI 的**原生**机制，不自建。**plan mode 不是安全边界**：它靠模型自觉不改文件（plan mode 下 subagent 的 Bash 仍被自动放行，§6.1）；真正挡住写入的是 `--tools` / profile。
+用两个 CLI 的**原生**机制，不自建。适用于 chat（Claude：Task* + ExitPlanMode，不碰文件）与 worker（Task* + 可选 ExitPlanMode）。**plan mode 不是安全边界**：它靠模型自觉不改文件（plan mode 下 subagent 的 Bash 仍被自动放行，§6.1）；真正挡住写入的是 `--tools` / profile。
 
 **Claude（OBSERVED，2.1.329，K.2、K.3）**
 - 没有 `TodoWrite`：写进 `--tools` 会被**静默丢弃**。清单工具是 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet`，**只有在 `--tools` 显式列出时才存在**。它们不来 `can_use_tool`、没有单独的 system 事件；daemon 从 tool_use input（`TaskCreate {subject, description}`、`TaskUpdate {taskId, status}`）与 `tool_use_result`（CLI 分配的 id、`statusChange`）重建清单；状态 `pending` / `in_progress` / `completed`。
-- `ExitPlanMode` 经我们的 stdio 通道以 `can_use_tool` 到达：`input:{}`、`requires_user_interaction:true`。**计划文本不在请求里**，要取 ExitPlanMode 之前的 assistant 文本（只读集合下 Claude 想写的 `~/.claude/plans/*.md` 会失败，无害）。
+- `ExitPlanMode` 经我们的 stdio 通道以 `can_use_tool` 到达：`input:{}`、`requires_user_interaction:true`。**计划文本不在请求里**，要取 ExitPlanMode 之前的 assistant 文本。plan mode 下 Claude 会尝试 Write `~/.claude/plans/*.md`：没有 Write 的集合下必然失败、无害（K.3 OBSERVED，当时集合无 Write）。chat 没有任何文件工具（§6.0），所以 chat 的计划**只能**来自 assistant 消息；chat 的计划依据是对话与只读子 session / worker 的报告，不是它自己读的代码。
 - deny + message：反馈到达模型，模型修改计划后再次 ExitPlanMode。allow：CLI 立刻把 `permissionMode` 切回 `default` 继续执行（工具集不变）。
 - `control_request {subtype:"set_permission_mode", mode:"plan"}` 可在运行中开关 plan mode，无须重启进程。
 - 未测：dev 集合下 plan mode 对 `~/.claude/plans/` 的 Write 是否被自动放行（cwd 外，按 §6.7 路径守卫应问用户）。
@@ -516,13 +521,13 @@ memory 与会话笔记已 DEFERRED（§7.1），chat 的文件工具只用于**�
 
 ### 7.1 项目规则；memory 暂缓（DEFERRED）
 
-- **session 不维护任何 memory（DECIDED，十八）**。项目规则 = 用户**已有的** `CLAUDE.md` / `AGENTS.md`：CLI 自己会读到它们；maestro **从不写、从不改**它们；maestro memory 也**不是**它们的替代。（今天的 Codex chat 跑在空 cwd 里，读不到项目 AGENTS.md；改为 `chat_ro` 后 cwd = 项目即可，§6.2。）
+- **session 不维护任何 memory（DECIDED，十八）**。项目规则 = 用户**已有的** `CLAUDE.md` / `AGENTS.md`：CLI 自己会读到它们；maestro **从不写、从不改**它们；maestro memory 也**不是**它们的替代。（Codex chat 跑在空的 per-session cwd 里、不读项目，所以读不到项目 AGENTS.md——十九后仍如此，chat 不需要读项目；读代码的只读子 session 与 worker 的 cwd 在项目 / worktree 内，CLI 会读到。Claude chat 的 cwd 是项目，CLI 自己加载其中的 CLAUDE.md，视为用户自己的可信内容，§6.2。）
 - **DEFERRED / 非当前目标**：global / project memory 层、`memory_*` 工具、memory index 注入、proposed / confirmed 流程、模型写会话笔记（`update_session_notes` / `session_notes_get`、笔记文件与索引）、建 project 时“导入已有 memory”。
 - 备选/暂缓的原设计（保留思路，不实现）：两层 memory——global（`~/.maestro-ai/memory/global/`：用户偏好、通用约定）与 project（`~/.maestro-ai/memory/project/<key>/`：架构要点、命令、坑）；多文件 + 索引；session 只能 `memory_propose`，用户在 UI 确认后变 confirmed，用户也可直接编辑；会话笔记是 chat session 1:1 的工作笔记、不属于 memory，文件为真相（§3.1、§3.2）。以后若重启此方向，先回答“为什么 CLAUDE.md / AGENTS.md + search_history 不够”。
 
 ### 7.2 注入
 
-- 启动时注入不超过约 1.5K 字符（G5 上限 2K）：角色说明 + 工具使用约定（例如 chat 的软引导“读代码交给 subagent，写代码交给 worker”，§6.0；reviewer 的独立性约定，§6.8）+ “需要细节时用 search_history”。不再注入 memory index（DEFERRED）。
+- 启动时注入不超过约 1.5K 字符（G5 上限 2K）：角色说明 + 工具使用约定（例如 chat 的软引导“看代码交给只读子 session，写代码交给 worker”，§5.5、§6.0；只读子 session 的“回答前重新读文件”，§6.8；reviewer 的独立性约定，§6.8）+ “需要细节时用 search_history”。不再注入 memory index（DEFERRED）。
 - Claude：`--append-system-prompt`（已验证存在此参数；长度对 cache 的影响待验证）。
 - Codex：app-server `thread/start.developerInstructions`（已验证，S10）；exec 模式用 `-c 'developer_instructions="..."'`（已验证）。注入走这两个参数，不写 AGENTS.md。
 - 不在项目仓库里放、写或改 CLAUDE.md / AGENTS.md 之类文件。项目里本来就有的会被 CLI 自己读到，不做处理（§7.1）。
@@ -652,11 +657,11 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 - 未验证：真实 Codex 在**新** app-server 进程（崩溃重启 / daemon 重启后）中 `thread/resume`；真实 fileChange 审批；`item/permissions/requestApproval` 应答形态；Codex chat 的 dev mode（不支持）；手机端实际操作；Codex 凭据副本在长时间运行中的 refresh token 轮换（见 §6.2）。
 | **M3** | maestro-ai MCP server + `spawn_subsession` + `list_children` / `read_session` / `send_to_session` / `stop_session`（§5.4）+ session 树 + wake_when_done | chat session 派出 worker 子 session 改代码；树上可见；完成通知只在 opt-in 时出现且 ≤500 字符 |
 
-**M3 状态（2026-11-28，第 1 步完成）**：见变更记录（十二）。代码：`src/mcp.ts`（协议 + 工具）、`src/worktree.ts`、`src/session-manager.ts`（spawn / token / wake / stopTree）、`src/migrations.ts` v3、`public/app.js` 侧栏树与 tree-bar。测试：`test/mcp.test.ts`（fake claude 经真实 HTTP 调 MCP：spawn + worktree + 子审批 + report + wake、身份与后代检查、上限、级联停止、G4/G5/G7）、`test/codex.test.ts`（thread 级 `mcp_servers` 注入）。真实 e2e：`scripts/e2e-subsession-real.ts`，Claude haiku 与 Codex gpt-5.6-luna 均 PASS（m0-results.md I）；`e2e-codex-real.ts`（改为进程内 daemon，worker 经 manager 创建）与 `e2e-codex-chat-real.ts` 回归 PASS。第 2 步：分级审批 / allow_rule（§6.5、§6.6，含 taint 规则）；其前置的限制/沙箱计划见 §6.7：步骤 0 的四个小实验**已完成**（m0-results.md J、K），先修项（子进程 env 白名单、Codex chat `chat_ro` profile）与后续步骤**均未实现**。未验证：见 m0-results.md I.3。
+**M3 状态（2026-11-28，第 1 步完成）**：见变更记录（十二）。代码：`src/mcp.ts`（协议 + 工具）、`src/worktree.ts`、`src/session-manager.ts`（spawn / token / wake / stopTree）、`src/migrations.ts` v3、`public/app.js` 侧栏树与 tree-bar。测试：`test/mcp.test.ts`（fake claude 经真实 HTTP 调 MCP：spawn + worktree + 子审批 + report + wake、身份与后代检查、上限、级联停止、G4/G5/G7）、`test/codex.test.ts`（thread 级 `mcp_servers` 注入）。真实 e2e：`scripts/e2e-subsession-real.ts`，Claude haiku 与 Codex gpt-5.6-luna 均 PASS（m0-results.md I）；`e2e-codex-real.ts`（改为进程内 daemon，worker 经 manager 创建）与 `e2e-codex-chat-real.ts` 回归 PASS。第 2 步：分级审批 / allow_rule（§6.5、§6.6；taint 规则已 DEFERRED，十九）；其前置的限制/沙箱计划见 §6.7：步骤 0 的四个小实验**已完成**（m0-results.md J、K），先修项（子进程 env 白名单、Codex chat `chat_min` profile）与后续步骤**均未实现**。未验证：见 m0-results.md I.3。
 | **M4** | Maestro 角色 session + 专用工具 + awaiting 提示（Web UI 内置顶/标红，tab 标题计数） | 从手机让 Maestro 角色 在指定 project 开 session 并取回结果；Maestro 角色 上下文中不出现 awaiting 事件 |
 | **M5** | handoff brief（daemon 模板，§7.3）+ 额度提示（§7.4）；**未实现**。memory 层与会话笔记已 DEFERRED（十八，§7.1） | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 handoff（预览/编辑后）开 Codex session，新 session 能凭 brief 继续任务 |
 
-**后期（未排期）**：§6.8 的 `worker_role`（worker / reviewer / tester）晚于 §6.6 分级审批（DECIDED 方向，NOT BUILT）；§6.9 的 plan / 清单归一化与 UI、§6.0 的新工具集（chat 只读 + Agent）也都未实现、未排期。
+**后期（未排期）**：§6.8 的 `worker_role`（worker / reviewer / tester）晚于 §6.6 分级审批（DECIDED 方向，NOT BUILT）；§6.9 的 plan / 清单归一化与 UI、§6.0 的新工具集（chat：Task* + ExitPlanMode、无文件工具；worker：加 Glob/Grep/Agent/Task*）也都未实现、未排期。
 
 **M0 spike 列表**：
 
@@ -682,30 +687,33 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 ## 12. 开放问题 / 待验证
 
 已解决 / Resolved：
-1. ~~subagent 继承时如何写代码~~ → S1/S2 均为“继承”（J.1、K.1(d) 补证）。写代码只能通过可见 worker sub-session（`spawn_subsession`）；chat 里的 subagent 只能做只读调研（工具取交集，§6.0、§6.4）。
-2. ~~Codex 能否做 chat/Maestro 角色~~ → 能（M2 收尾已实现 chat，Maestro 等 M4）。permission profile 可硬挡内置读取途径（S5b 已测），但任何被加载的 MCP server 在沙箱外运行会泄漏；S5c 的解法是独立 app-server + 隔离 CODEX_HOME（只复制 auth.json，apps/plugins 关）+ 启动断言（§6.2）。K.1 补充：现行 `:root` read + deny 形状让凭据可读，须改为 allow 列表 `chat_ro`（§6.2，未实现）。
+1. ~~subagent 继承时如何写代码~~ → S1/S2 均为“继承”（J.1、K.1(d) 补证）。写代码只能通过可见 worker sub-session（`spawn_subsession`）；subagent 只在 worker sub-session 里，工具取与该 session 的交集（十九，§6.0、§6.4）；chat 没有 subagent。
+2. ~~Codex 能否做 chat/Maestro 角色~~ → 能（M2 收尾已实现 chat，Maestro 等 M4）。permission profile 可硬挡内置读取途径（S5b 已测），但任何被加载的 MCP server 在沙箱外运行会泄漏；S5c 的解法是独立 app-server + 隔离 CODEX_HOME（只复制 auth.json，apps/plugins 关）+ 启动断言（§6.2）。K.1 补充：现行 `:root` read + deny 形状让凭据可读，须改为 allow 列表；十九定为不含项目的 `chat_min`（§6.2，未实现）。
 3. ~~额度到阈值时：仅提示还是自动切换~~ → 仅提示，不自动切换。UI 顶部显示额度图标（类似 Claude Code 的 UI），点击展开 five_hour 与 seven_day 百分比；黄色 ≥80%，红色 ≥95%（见 §7.4、§9）。
 4. ~~手机通知~~ → 暂只做 Web UI 内通知：awaiting_input 的 session 在列表中置顶/标红，浏览器 tab 标题显示待处理数。暂不做 Web Push / ntfy，以后可加（见 §2、§8.2、§9）。
 5. ~~worktree 位置~~ → `<project>/.maestro-ai/worktrees/<session-name>`，便于在 IDE 中看到。把 `.maestro-ai/worktrees/` 加入 project 的 `.git/info/exclude`（不用 `.gitignore`，不被跟踪）。不用 `.claude/worktrees`，因为那是 Claude Code 自己的目录，对 Codex session 不合适（见 §3.2、§5.1）。
 6. ~~空闲超时与并发上限~~ → 空闲 60 分钟后 dormant，并发运行进程上限 6，两者均可配置；超出上限的请求排队（`queued`），不拒绝（见 §4、§8.4）。dormant 只释放本地资源；唤醒的 token 成本与不 dormant 相同，因为 prompt cache 在服务端按过期时间失效（见 §4）。
-7. ~~Claude subagent 是否继承审批与 `--tools` 限制~~ → 继承（OBSERVED，J.1，§6.4）；subagent 给 session（DECIDED，十八，§6.0）。
-8. ~~chat 能否读代码~~ → 能：chat 是只读代码阅读者（内置读取工具 + Agent，无 write/Bash；DECIDED 十八，取代十四，§5.5）。
+7. ~~Claude subagent 是否继承审批与 `--tools` 限制~~ → 继承（OBSERVED，J.1，§6.4）；subagent 只给 worker sub-session（DECIDED，十九，取代十八的“给 session”，§6.0、§6.4）。
+8. ~~chat 能否读代码~~ → 不能：chat 没有任何文件工具、没有 subagent，看代码委托给可长期复用的只读子 session（`worker_role=reviewer`）（DECIDED 十九，恢复十四，取代十八 (3)，§5.5、§6.8）。
 9. ~~memory / 会话笔记~~ → DEFERRED（十八，§7.1）；项目规则 = 用户已有的 CLAUDE.md / AGENTS.md。
 
 未决想法（**UNDECIDED**，只记录，不承诺；沙箱/限制的已定计划见 §6.7）：
 - 给 daemon 单独的低权限 OS 用户：最彻底，但很重（project 目录和凭据都要重新配置）。
 - 用户自定义工具（名称、输入 schema、脚本、允许的角色、审批级别），以及 per-project 的外部 MCP server 供 worker 使用（chat session 默认关闭）。
-- 只读 maestro MCP 工具 `read_file`（路径受限）与 `git_diff` / `git_status`：**目前不需要**——chat 与 reviewer 都用 CLI 内置的只读工具 / 只读 profile 读代码与跑 `git status/diff`（J.4、K.1、K.2，§5.5、§6.8）；只有将来某 vendor 真缺只读能力时再考虑（MCP 工具在沙箱外运行，须自己限范围）。（取代十四中“只读 MCP 工具只给 worker 身份、chat 永远不给”的说法。）
+- 只读 maestro MCP 工具 `read_file`（路径受限）与 `git_diff` / `git_status`：**目前不需要**——reviewer / 读代码的只读子 session 用 CLI 内置的只读工具 / 只读 profile 读代码与跑 `git status/diff`（J.4、K.1、K.2，§5.5、§6.8）；chat 不读代码，所以也不给 chat（十九，与十四一致）。只有将来某 vendor 真缺只读能力时再考虑（MCP 工具在沙箱外运行，须自己限范围）。
 - 开启 web search / fetch：用 CLI 内置，还是 daemon 自己的 `web_fetch`（带域名 allowlist）；归“仅用户”级（§6.6）；Codex 自带的 web 工具须另行检查/关闭。
 - A2A 协议：本机父子 session 用 MCP 已够，不需要；以后可能作为外部 agent / 多节点（§13.1、§13.2）的一种 AgentAdapter；协议成熟度**未核实**。
 - worker session 的 opt-in 浏览器 / computer-use：按 session 开启，仅用户批准，最好用独立的、未登录的浏览器 profile；在我们的 headless stream-json 启动方式下**未验证**。
 - **UNDECIDED（handoff brief，§7.3）**：brief 上限保持 4K 还是提到约 6K（裁剪顺序已定）。
-- **未决策**：`spawn_subsession` 本身是否需要用户批准（现状：立即启动，只有 worker 的写入/命令才询问；已定的例外：tainted session 派生可写 worker 每次需用户批准，§6.6）。
+- **未决策**：`spawn_subsession` 本身是否需要用户批准（现状：立即启动，只有 worker 的写入/命令才询问；taint 规则带来的例外已 DEFERRED，§6.6）。
+- **UNDECIDED（十九）**：chat session 的可选“只读模式”开关（用户按 session 打开，给 chat 内置只读工具）。实际上只对 Claude 好做（`--tools` 加 `Read,Glob,Grep`）；Codex 只能把 allow 列表换成含项目的 `review_ro` 形状并把 cwd 改为项目。若做，再启用 DEFERRED 的 taint 规则（§6.6）。
+- **UNDECIDED（十九）**：daemon 工具 `ask_project_reader(question)`（找或建 chat 的长寿只读子 session，§5.5、§6.8）；以及读代码子 session 的 cwd 用项目目录还是 worktree（worktree 取自 HEAD，看不到主工作树未提交的改动）。
 - **UNDECIDED**：评审的 `review_of:<worker session>` 参数（daemon 组装任务 + diff、默认另一 vendor，§6.8），以后再定。
 - **DEFERRED（十八）**：memory 层、会话笔记、建 project 时导入已有 memory（§7.1）——不是未决问题，是暂缓的方向。
 
 技术待验证：
 - 切换 dev mode（改工具集后 `--resume` / `thread/resume`）是否无损续接（M1/M2 测，§6.3）。
+- **十九的 chat profile（UNVERIFIED）**：Claude `--tools TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode` 的 init `tools` 是否恰为这 5 个（不带入 Read / Agent 等，与 `--tools ""` 一样硬；§6.0）；Codex `chat_min`（不含项目、cwd = 空 per-session 目录）能否正常起 turn、cwd 是否须显式列为 `read`（§6.2）；Claude subagent 是否与 session 同一进程（按 pid 验证，§6.4）。
 - ~~Claude subagent 的 Bash 是否走 stdio approval；`allow` + `updatedInput` 是否生效；Codex subagent 事件在 app-server 中的可见性~~：均 OBSERVED（J.1、K.1(d)，§6.4）。仍待验证：Codex 子 agent 的审批请求形态。
 - Codex worker 的 named write profile（worktree + 精确 git 路径）下 accept 语义与 `git commit`（§6.7 步骤 0'）；升级请求 / `acceptForSession` 是否越过 profile；`untrusted` 下 known-safe 失效的原因；glob deny 与 allow 列表叠加；`turn/plan/updated` 的发出条件。
 - Claude Bash sandbox 的实际效果（需用户安装 `bubblewrap socat` 后重跑 J.3）；更绕的只读 Bash（`git -C ..`、`awk`）是否被自动放行；dev 集合下 plan mode 写 `~/.claude/plans/` 是否被自动放行。
