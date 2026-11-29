@@ -67,7 +67,9 @@ test("policy by worker_role: reviewer read-only (Bash allowlist only), tester no
 });
 
 test("codex: reviewer thread sandbox is read-only, others workspace-write", () => {
-  assert.equal((codexThreadSettings({ profile: "worker", cwd: "/p", workerRole: "reviewer" }) as any).sandbox, "read-only");
+  const rv = codexThreadSettings({ profile: "worker", cwd: "/p", workerRole: "reviewer" }) as any;
+  assert.equal(rv.sandbox, "read-only"); assert.equal(rv.approvalPolicy, "on-request"); // read-only commands run without asking
+  assert.equal((codexThreadSettings({ profile: "worker", cwd: "/p", workerRole: "tester" }) as any).approvalPolicy, "untrusted");
   assert.equal((codexThreadSettings({ profile: "worker", cwd: "/p", workerRole: "tester" }) as any).sandbox, "workspace-write");
   assert.equal((codexThreadSettings({ profile: "worker", cwd: "/p" }) as any).sandbox, "workspace-write");
 });

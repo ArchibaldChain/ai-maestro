@@ -20,8 +20,10 @@ export const isIsolatedSpec = (spec: Pick<SessionSpec, "role" | "profile">) =>
   spec.role === "chat" || spec.role === "maestro" || spec.profile === "chat";
 
 const WORKER_SANDBOX = "workspace-write";
-/** worker_role reviewer (design §6.8): the thread sandbox is read-only (UNVERIFIED against a real Codex until m0-results.md N); escalations are denied by the daemon policy. */
+/** worker_role reviewer (design §6.8): the thread sandbox is read-only (accepted by Codex 0.154.0, m0-results O.2); escalations are denied by the daemon policy. */
 const REVIEWER_SANDBOX = "read-only";
+/** With `untrusted` even `git status` / `ls` asked (and the reviewer policy denies every escalation), so the reviewer could run nothing (m0-results O.2); in a read-only sandbox `on-request` lets read-only commands run and writes fail inside the sandbox. */
+const REVIEWER_APPROVAL = "on-request";
 /** "untrusted": everything except known-safe reads asks; each ask becomes a UI approval card. */
 const WORKER_APPROVAL = "untrusted";
 
@@ -68,7 +70,7 @@ export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | 
     config.features = { apps: false, plugins: false }; // S5c; mcp_servers holds only our own server (startup assertion)
     return { ...base, approvalPolicy: CHAT_APPROVAL, config };
   }
-  return { ...base, approvalPolicy: WORKER_APPROVAL, sandbox: spec.workerRole === "reviewer" ? REVIEWER_SANDBOX : WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
+  return { ...base, approvalPolicy: spec.workerRole === "reviewer" ? REVIEWER_APPROVAL : WORKER_APPROVAL, sandbox: spec.workerRole === "reviewer" ? REVIEWER_SANDBOX : WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
 }
 
 export function normalizeCodexQuota(raw: any): Quota | null {

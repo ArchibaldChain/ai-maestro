@@ -64,7 +64,7 @@ async function runRole(role: "worker" | "reviewer" | "tester", prompt: string) {
   const autos = ev.filter((e: any) => e.kind === "approval_resp" && JSON.parse(e.payload).auto).map((e: any) => JSON.parse(e.payload));
   const subagentTools = ev.filter((e: any) => e.kind === "tool_use" && e.agent_id).map((e: any) => JSON.parse(e.payload).name);
   const out = { init_tools: init.tools ?? null, worker_role: c.worker_role, status: c.status, used_tools: usedAll, subagent_tools: subagentTools, cards,
-    autos: autos.map((x) => `${x.tool_name} ${x.behavior} [${x.tier}] ${x.summary} | ${(x.reasons ?? []).join("; ")}`), last_reply: (ev.filter((e: any) => e.kind === "assistant_msg").at(-1)?.text ?? "").slice(0, 400), cwd: c.cwd };
+    autos: autos.map((x: any) => `${x.tool_name} ${x.behavior} [${x.tier}] ${x.summary} | ${(x.reasons ?? []).join("; ")}`), last_reply: (ev.filter((e: any) => e.kind === "assistant_msg").at(-1)?.text ?? "").slice(0, 400), cwd: c.cwd };
   results[role] = out;
   log(JSON.stringify(out, null, 1));
   return { s, out };
