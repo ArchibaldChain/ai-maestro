@@ -72,10 +72,10 @@ test("codex profile settings and safety guards", () => {
   assert.deepEqual(q.windows, [{ name: "weekly", used: 0.24, resetsAt: 1, windowMins: 10080 }]);
 });
 
-test("codex worker: refuses maestro role, streams, approvals allow/deny, auto-accepts own MCP elicitation only", async () => {
+test("codex worker: streams, approvals allow/deny, auto-accepts own MCP elicitation only", async () => {
   const t = setup();
   try {
-    assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "codex", role: "maestro" }), /M4/);
+    assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "codex", role: "maestro" }), /createMaestro/);
     assert.throws(() => t.manager.createSession({ cwd: t.proj, agent: "gemini" }), /unknown agent/);
     const s = t.manager.createSession({ cwd: t.proj, agent: "codex", model: "gpt-mini", role: "worker" });
     assert.equal(s.role, "worker"); assert.equal(s.permission_profile, "worker"); assert.equal(s.agent, "codex");
