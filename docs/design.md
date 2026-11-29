@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-29（十七）：会话笔记的真相源已决定（DECIDED，**未实现**，属 M5）：**文件为真相**，与 memory 一致。(1) 笔记内容只存在于 `~/.maestro-ai/memory/project/<key>/notes/<session-name>-<shortid>.md`；DB 表 `session_notes` 降级为**索引**（session_id、文件路径、updated_at、updated_by、一行 goal，供树上的行与 `list_children` 使用），与 `memory_index` 对 memory 的角色相同；内容不在 DB 中重复存放。§3.1 原先的全文 `session_notes` schema 替换为索引 schema（提案，未实现）。(2) 因用户可在 IDE 中编辑该文件：模型经 `update_session_notes` 的写入是按字段 patch，由 daemon 合并进文件（原子写：临时文件 + rename）；冲突（daemon 上次读取后文件已变）时用户编辑胜出，模型的 patch 在新内容上重放或以明确错误拒绝；2K 上限照旧。(3) 笔记文件采用简单固定格式（每个字段一个标题），便于 daemon 解析与 patch（格式为提案）；`files_changed` 由 daemon 从 git 重新生成，不由模型存。(4) DB 仍是 session 行、event log、审批的真实存储（它们不是文件）。(5) handoff brief 从文件读取笔记。(6) 删除 §12 中“笔记真相源 UNDECIDED”一条，并修正 §3.1、§3.2、§7.1、§7.3 中“DB 或文件 / 单向副本 / 副本或真相”的措辞；十六 (4) 的 UNDECIDED 由本条取代。本条只改文档，不涉及代码。
 > 变更记录：2026-11-29（十六）：会话笔记（session notes）与 handoff brief 的设计决定（**全部未实现**，属 M5；DECIDED / UNDECIDED 见各条）。(1) **更名（DECIDED）**：“task record”改名为“会话笔记 / session notes”，涉及数据模型、工具名（`update_task_record` / `task_record_get` → `update_session_notes` / `session_notes_get`）、DB 表（`session_notes`）、UI 文案。原因：我们没有 Task 实体（刻意不做 kanban，§1），这份记录与 session 1:1，就是该 session 的工作笔记；“memory”留给长期、跨 session、经用户确认的知识，所以“session memory”这个名字被否决；§7.1 原先放在 memory 下的“session/role 层”改述为 session notes，不属于 memory 体系。(2) **归属（DECIDED）**：会话笔记属于长寿的 chat session（以及将来的 Maestro 角色）；**worker 不写笔记**，只用已实现的 `report_result`（存 `session.report`）。“task”（跨 session 的一件工作）是隐含的：由 parent/child 树 + `session.continued_from` 的 handoff 链表示；以后若真需要跨 session 共享状态（如 developer/reviewer/tester），再加 `task_id` 列并以根 session id 回填；现在 DECIDED：不建 Task 实体。(3) **笔记 schema（提案，未定稿）**：见 §3.1 `session_notes`。(4) **UNDECIDED**：笔记的真相源（DB + 单向可读副本，还是文件为真相），见 §3.1 与 §12。(5) **磁盘布局（DECIDED）**：替换原 §3.2 的 memory / tasks 路径，改为 `~/.maestro-ai/memory/{global,project/<key>}`，笔记放 `project/<key>/notes/`，见 §3.2。(6) **handoff brief（§7.3）**：由 daemon 按模板生成，不由模型写；明确数据来源、新 session 的接收方式、git 块实时取自 worktree；**预算问题**：笔记 + 最近消息 + git + 头部 + memory index 可能超过 4K 上限，裁剪顺序 DECIDED（先裁最近消息），上限取值 UNDECIDED（保持 4K 或提到约 6K）；笔记过期时 daemon 从 event log 生成草稿并标注；handoff 手动触发，生成后先给用户预览/编辑（DECIDED 方向）。(7) §1、§2、§3、§4、§5、§6、§7、§11 M5、§12 同步更新。本条只改文档，不涉及代码。
 > 变更记录：2026-11-29（十五）：记录 subagent 的用途、权限继承与策略（DECIDED，除标明 UNVERIFIED 处）。(1) subagent 是 CLI 内部的助手，有自己的上下文窗口：session 交给它一个聚焦任务（搜索、并行探索），只拿回摘要，用来省主上下文并做并行；它不在我们 DB 里、没有 session 身份，我们只读展示其活动；需要独立审批、独立模型、或在树上可见/可管理的工作，用 sub-session，不用 subagent。(2) 继承：Codex subagent 继承 session 的 deny profile 与审批策略（OBSERVED，S5c）；Claude **UNVERIFIED**——subagent 的工具调用（尤其 Bash）是否走我们的 stdio 审批、能否绕过 session 的 `--tools` 限制未验证；一次真实 dev mode session（haiku）的 UI 出现过 "Subagent activity"，所以 Claude subagent 至少在 dev mode 会出现，chat（`--tools ""`）下是否出现未检查。(3) 策略：chat 不需要 subagent（无工具）；developer / researcher 保持开启，但须先由实验确认继承审批与限制；受限身份（reviewer、tester）subagent 关闭直到继承被验证（Codex：feature flag；Claude：不提供 Agent 工具）；实验完成前，不得假定 Claude subagent 继承限制。(4) §6.7 步骤 0 的实验 4（Claude subagent Bash/审批继承）改为**最先做**的实验，并扩展为含各 `--tools` 集合下 Agent 是否可用、subagent 能否使用 session 被拒的工具。§6.4、§6.7、§6.8 同步更新。本条只改文档。
 > 变更记录：2026-11-29（十四）：解决 §5.5 与 §12 想法的冲突（DECIDED）：**chat session 永远不给代码读取工具**，§5.5 不变；要理解代码就派生只读 worker 并取其报告（代价：简单问题也多一个 session / 延迟 / 额度，已接受）；§12 的只读 `git_diff` / 路径受限读取工具改为仅可用于 worker 身份。新增 §6.8「Worker 身份（worker role）」（DECIDED 方向，**未实现**，排在后期 M4+，晚于分级审批与能力模型）：按 `spawn_subsession` 可选参数 `worker_role` 选命名能力包（developer / reviewer / tester / researcher），建立在 §6.7 能力模型之上，与 `session.role`（session 种类）分开存放；鼓励跨 vendor 评审。术语决定：worker 永远指 sub-session（我们的 DB 行、树上可见、自有 MCP 身份与工具 profile），CLI 内部 subagent（Claude Agent 工具、Codex multi_agent）不是 worker（§6.4 补充）。§6.4、§11、§12 同步更新。本条只改文档。
@@ -137,20 +138,24 @@
 
 “task”（跨 session 的一件工作）是隐含的：由 parent/child 树加 `session.continued_from` 的 handoff 链表示。DECIDED：现在不建 Task 实体；若以后真需要跨 session 共享状态（如 developer / reviewer / tester），再加 `task_id` 列并以根 session id 回填。
 
-提案 schema：
+**真相源（DECIDED，见变更记录十七）**：**文件为真相**，与 memory 一致。笔记内容存放于 `~/.maestro-ai/memory/project/<key>/notes/<session-name>-<shortid>.md`（§3.2）。DB 表 `session_notes` 只是**索引**（与 `memory_index` 同理），内容不在 DB 中重复存放。DB 仍是 session 行、event log、审批的真实存储（它们不是文件）。
+
+索引 schema（**提案，未实现，M5**）：
 
 | 字段 | 说明 |
 |---|---|
 | session_id | 主键 |
-| goal, decisions, progress, open_questions | text，由模型 / 用户写 |
-| files_changed | 由 daemon 从 `git diff --stat` 填，不由模型写 |
+| file | 笔记文件路径 |
+| goal_line | 一行 goal，供树上的行与 `list_children` 使用（由 daemon 从文件同步） |
 | updated_at | |
 | updated_by | `model` \| `user` \| `daemon` |
 
+笔记文件格式（**提案，未实现**）：固定格式，每个字段一个标题（`## Goal`、`## Decisions`、`## Progress`、`## Open questions`），便于 daemon 解析与按字段 patch。`files_changed` 不由模型存储：由 daemon 从 git（`git diff --stat`）重新生成。
+
 - 总长上限约 2K 字符；超限的写入返回错误，要求模型压缩，**不静默截断**。
-- 写入方：模型经 `update_session_notes`（按字段 patch）；用户在 UI 直接改；daemon 兜底——从 event log 生成草稿并标注 “auto-generated, may be incomplete”。
+- 写入方：模型经 `update_session_notes`（按字段 patch，由 daemon 合并进文件，**原子写**：临时文件 + rename）；用户可在 IDE 或 UI 直接编辑文件；daemon 兜底——从 event log 生成草稿并标注 “auto-generated, may be incomplete”。
+- 并发与冲突：若文件自 daemon 上次读取后已被改动，**用户的编辑胜出**；模型的 patch 在新内容上重新应用，或以明确错误拒绝（让模型重读后再写）。
 - 暂不建 revision 表（event log 可重建）。
-- **UNDECIDED：笔记的真相源**。方案 A：DB 为真相，另有单向的人可读副本（改副本不会同步回 DB）。方案 B：文件为真相（用户可在 IDE 中编辑；并发写需按字段合并，冲突时用户编辑胜出）。memory 文件本身已是“文件为真相”，所以两者目前不一致；作者倾向于两者都用“文件为真相”。**这一点没有决定**。
 
 **memory_index**：layer（`global`/`project`；会话笔记不在此表，见 `session_notes`）、scope_id、file、title、one_line_summary、status（`proposed`/`confirmed`）。
 
@@ -163,7 +168,7 @@
   memory/
     global/*.md                         # 全局 memory，多文件 + 索引
     project/<key>/*.md                  # 项目 memory，多文件 + 索引
-    project/<key>/notes/<session-name>-<shortid>.md   # 会话笔记（副本或真相，取决于 §3.1 的 UNDECIDED 项）
+    project/<key>/notes/<session-name>-<shortid>.md   # 会话笔记（真相源，DECIDED；DB `session_notes` 只是索引，§3.1）
   sessions/<session_id>/raw.jsonl          # CLI 原始输出流，备份用
   run/mcp-<session_id>.json                # 每个 Claude session 的 --mcp-config（只含 ${MAESTRO_MCP_TOKEN} 占位，不含 token）
 ```
@@ -476,7 +481,7 @@ memory 和会话笔记通过 MCP 工具访问，所以 chat profile 不需要任
 
 写入：session 只能 `memory_propose`；用户在 UI 确认后变成 confirmed。用户也可直接编辑。
 
-会话笔记（session notes，§3.1）**不属于 memory 体系**：memory 只指长期、跨 session、经用户确认的知识；笔记是单个 session 的工作笔记（目标与进展），1:1 属于 chat session。路径见 §3.2。
+会话笔记（session notes，§3.1）**不属于 memory 体系**：memory 只指长期、跨 session、经用户确认的知识；笔记是单个 session 的工作笔记（目标与进展），1:1 属于 chat session。笔记同样以文件为真相（与 memory 一致），路径见 §3.2；DB 仅有索引（§3.1）。
 
 ### 7.2 注入
 
@@ -505,7 +510,7 @@ Project: <name>  cwd: <path>  worktree/branch: <...>
 **生成方式（DECIDED）**：由 daemon 按模板拼装，**不由模型写**（额度耗尽时也能工作）。来源：
 - session 行 → 头部；
 - event 表 + 待审批请求 → 最近消息、待回答的问题；
-- 会话笔记 → goal / decisions / progress，open_questions 并入 pending-question 块；
+- 会话笔记（**从笔记文件读取**，不读 DB 索引）→ goal / decisions / progress，open_questions 并入 pending-question 块；
 - worktree 里**实时**执行 `git diff --stat` 与 `git log`（不存储；笔记里的 `files_changed` **不用**，以 git 为准）。worktree 已不存在时这两块为空，brief 中加一行降级说明；
 - memory 文件 / `memory_index` → 只放标题。
 
@@ -664,7 +669,6 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 - 开启 web search / fetch：用 CLI 内置，还是 daemon 自己的 `web_fetch`（带域名 allowlist）；归“仅用户”级（§6.6）；Codex 自带的 web 工具须另行检查/关闭。
 - A2A 协议：本机父子 session 用 MCP 已够，不需要；以后可能作为外部 agent / 多节点（§13.1、§13.2）的一种 AgentAdapter；协议成熟度**未核实**。
 - worker session 的 opt-in 浏览器 / computer-use：按 session 开启，仅用户批准，最好用独立的、未登录的浏览器 profile；在我们的 headless stream-json 启动方式下**未验证**。
-- **UNDECIDED（会话笔记，§3.1）**：笔记的真相源——DB + 单向可读副本，还是文件为真相（可在 IDE 编辑，并发写按字段合并，用户编辑胜出）。memory 已是文件为真相，二者目前不一致；作者倾向两者都用文件为真相。**未决定**。
 - **UNDECIDED（handoff brief，§7.3）**：brief 上限保持 4K 还是提到约 6K（裁剪顺序已定）。
 - **未决策**：`spawn_subsession` 本身是否需要用户批准（现状：立即启动，只有 worker 的写入/命令才询问）。
 
