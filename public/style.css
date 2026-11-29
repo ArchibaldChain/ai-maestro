@@ -116,6 +116,27 @@ body.sb-collapsed .sidebar { display: none; }
 .sb-twist.open svg { transform: rotate(90deg); }
 .sb-twist-pad { flex: none; width: 4px; }
 .sb-roll { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 999px; background: var(--chip); color: var(--muted); }
+.sb-roll.busy { background: var(--accent-soft, var(--chip)); color: var(--accent); }
+.sb-proj { margin-top: 4px; }
+.sb-ph { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 34px; padding: 6px 8px; border-radius: 8px; color: var(--fg2); font-size: 13px; font-weight: 600; text-align: left; }
+.sb-ph:hover { background: var(--hover); }
+.sb-ph .ph-chev { width: 14px; height: 14px; flex: none; color: var(--faint); transition: transform .15s; }
+.sb-ph.open .ph-chev { transform: rotate(90deg); }
+.ph-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ph-count { flex: none; font-size: 11px; color: var(--faint); font-weight: 500; }
+.upd-bar { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 90; min-height: 44px; padding: 0 16px; border-radius: 999px;
+  background: var(--accent); color: #fff; font-size: 14px; box-shadow: var(--shadow); }
+.checklist { padding: 2px 12px 8px 14px; }
+.ck { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.ck-item { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: var(--fg2); line-height: 1.4; }
+.ck-box { flex: none; width: 15px; height: 15px; margin-top: 2px; border-radius: 4px; border: 1.5px solid var(--faint); display: inline-flex; align-items: center; justify-content: center; }
+.ck-box svg { width: 11px; height: 11px; }
+.ck-completed .ck-box { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+.ck-completed .ck-text { color: var(--muted); text-decoration: line-through; }
+.ck-in_progress .ck-box { border-color: var(--accent); background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.ck-in_progress .ck-text { color: var(--fg); font-weight: 500; }
+.ck-item.hit .ck-text { text-decoration-color: var(--faint); }
+.ck-item.hit { background: var(--hover); border-radius: 6px; margin: 0 -4px; padding: 0 4px; }
 .sb-roll.wait { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
 
 /* chat: link to the parent session, strip of child cards */
@@ -498,6 +519,7 @@ body.modal { overflow: hidden; }
   .tb-parent { min-height: 44px; }
   .kid { width: 168px; }
   .sb-gh { padding-top: 14px; }
+  .sb-ph { min-height: 44px; }
   input:not([type=checkbox]), textarea, select, .composer textarea { font-size: 16px; }
   .menu button { min-height: 44px; }
   .btn { min-height: 44px; }

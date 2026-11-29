@@ -1,0 +1,142 @@
+"use strict";
+// Pure UI logic without DOM: the sidebar session tree (grouped by project) and Claude's task list tools
+// (TodoWrite, TaskCreate/TaskUpdate/TaskList/TaskGet). Classic script in the browser, imported by tests;
+// exposes globalThis.MaestroLogic. Every function tolerates unknown shapes.
+(function (root) {
+  const isObj = (x) => x && typeof x === "object" && !Array.isArray(x);
+  const str = (x) => (typeof x === "string" ? x : x == null ? "" : String(x));
+
+  // ---- task lists ----
+  const STATUS = { completed: "completed", done: "completed", complete: "completed", in_progress: "in_progress", "in progress": "in_progress",
+    active: "in_progress", running: "in_progress", pending: "pending", todo: "pending", deleted: "deleted", cancelled: "deleted" };
+  const normStatus = (s) => STATUS[str(s).toLowerCase().trim()] || "pending";
+
+  /** TodoWrite input -> items (empty when the shape is unknown). */
+  function fromTodoWrite(input) {
+    const todos = isObj(input) && Array.isArray(input.todos) ? input.todos : [];
+    return todos.map((t, n) => isObj(t)
+      ? { id: str(t.id ?? n + 1), text: str(t.content ?? t.subject ?? t.text ?? t.title), active: str(t.activeForm), status: normStatus(t.status) }
+      : { id: String(n + 1), text: str(t), active: "", status: "pending" }).filter((t) => t.text);
+  }
+
+  /** Text of a TaskList/TaskGet result -> items. Understands "#1 [pending] subject", "1. [completed] subject", "- [x] subject". */
+  function parseList(text) {
+    const out = [];
+    for (const line of str(text).split("\n")) {
+      let m = /^\s*(?:[-*]\s*)?#?(\d+)[.:)]?\s*[\[(]?\s*(pending|in_progress|in progress|completed|deleted)\s*[\])]?\s*[-:]?\s*(.+?)\s*$/i.exec(line);
+      if (m) { out.push({ id: m[1], text: m[3], active: "", status: normStatus(m[2]) }); continue; }
+      m = /^\s*(?:[-*]\s*)?#?(\d+)[.:)]?\s+(.+?)\s*[\[(]\s*(pending|in_progress|in progress|completed|deleted)\s*[\])]\s*$/i.exec(line);
+      if (m) out.push({ id: m[1], text: m[2], active: "", status: normStatus(m[3]) });
+    }
+    return out;
+  }
+
+  const newTasks = () => ({ items: [] });
+  const snapshot = (st) => st.items.map((t) => ({ ...t }));
+
+  /**
+   * Fold one tool call into the running list. Returns { items, changed } where items is a snapshot to render and
+   * changed the id/text of the touched item (or null). `pending` on the result lets the caller fill the id of a
+   * TaskCreate later (applyResult).
+   */
+  function apply(st, name, input) {
+    const i = isObj(input) ? input : {};
+    const n = str(name);
+    if (n === "TodoWrite") {
+      const items = fromTodoWrite(i);
+      if (isObj(input) && Array.isArray(input.todos)) st.items = items;
+      return { items: snapshot(st), changed: null };
+    }
+    if (n === "TaskCreate") {
+      const t = { id: "", text: str(i.subject || i.title || i.description), active: str(i.activeForm), status: "pending" };
+      if (t.text) st.items.push(t);
+      return { items: snapshot(st), changed: t.text ? t : null, created: t.text ? t : null };
+    }
+    if (n === "TaskUpdate") {
+      const id = str(i.taskId ?? i.id);
+      const t = st.items.find((x) => x.id === id);
+      if (t) {
+        if (i.status != null) t.status = normStatus(i.status);
+        if (i.subject) t.text = str(i.subject);
+        if (i.activeForm) t.active = str(i.activeForm);
+        if (t.status === "deleted") st.items = st.items.filter((x) => x !== t);
+      }
+      return { items: snapshot(st), changed: t || { id, text: i.subject ? str(i.subject) : "#" + id, status: i.status != null ? normStatus(i.status) : "pending" } };
+    }
+    return { items: snapshot(st), changed: null };
+  }
+
+  /** Result text of a call: TaskCreate carries the new id ("Task #3 created ..."), TaskList/TaskGet carry the whole list. */
+  function applyResult(st, name, created, resultText) {
+    const n = str(name), text = typeof resultText === "string" ? resultText : JSON.stringify(resultText ?? "");
+    if (n === "TaskCreate" && created) {
+      const m = /#\s*(\d+)|\bid\W{0,3}(\d+)/i.exec(text);
+      created.id = m ? m[1] || m[2] : created.id || "n" + st.items.length;
+    } else if (n === "TaskList") {
+      const items = parseList(text);
+      if (items.length) st.items = items;
+    }
+    return snapshot(st);
+  }
+
+  /** One-line label/desc for a task tool call, or null when `name` is not a task tool. */
+  function describeTask(name, input) {
+    const i = isObj(input) ? input : {};
+    switch (str(name)) {
+      case "TodoWrite": { const t = fromTodoWrite(input); const done = t.filter((x) => x.status === "completed").length;
+        return { label: "Todos", desc: t.length ? `${done}/${t.length} done` : "update" }; }
+      case "TaskCreate": return { label: "New task", desc: str(i.subject || i.title) };
+      case "TaskUpdate": return { label: "Update task", desc: `#${str(i.taskId ?? i.id)}${i.status ? " → " + str(i.status).replace("_", " ") : ""}${i.subject ? " " + str(i.subject) : ""}` };
+      case "TaskList": return { label: "Tasks", desc: "list" };
+      case "TaskGet": return { label: "Task", desc: "#" + str(i.taskId ?? i.id) };
+      default: return null;
+    }
+  }
+
+  // ---- sidebar tree ----
+  const WAIT = (s, waiting) => (waiting && waiting.has(s.id)) || s.status === "awaiting_input";
+  const BUSY = new Set(["running", "waking", "queued"]);
+  const byCreated = (a, b) => (a.created_at > b.created_at ? 1 : a.created_at < b.created_at ? -1 : a.id > b.id ? 1 : -1);
+
+  /**
+   * Group sessions into projects, each with a forest. A session is a root when it has no parent, the parent is
+   * not in the list (archived) or the parent belongs to another project. Cycles cannot hang it (visited set).
+   * Returns [{ id, name, count, recent, roots: [node] }] newest project first; node = { s, kids, desc, wait, busy }
+   * where wait/busy count descendants (excluding the node itself).
+   */
+  function buildTree(sessions, waiting) {
+    const list = [...sessions];
+    const ids = new Map(list.map((s) => [s.id, s]));
+    const kidsOf = new Map();
+    for (const s of list) {
+      const p = s.parent_session_id && ids.get(s.parent_session_id);
+      if (p && p.project_id === s.project_id && p.id !== s.id) { if (!kidsOf.has(p.id)) kidsOf.set(p.id, []); kidsOf.get(p.id).push(s); }
+    }
+    const seen = new Set();
+    const mk = (s) => {
+      seen.add(s.id);
+      const kids = (kidsOf.get(s.id) || []).filter((k) => !seen.has(k.id)).sort(byCreated).map(mk);
+      const desc = kids.reduce((n, k) => n + 1 + k.desc, 0);
+      const wait = kids.reduce((n, k) => n + (WAIT(k.s, waiting) ? 1 : 0) + k.wait, 0);
+      const busy = kids.reduce((n, k) => n + (BUSY.has(k.s.status) ? 1 : 0) + k.busy, 0);
+      const recent = kids.reduce((m, k) => (k.recent > m ? k.recent : m), s.updated_at || "");
+      return { s, kids, desc, wait, busy, recent };
+    };
+    const isRoot = (s) => { const p = s.parent_session_id && ids.get(s.parent_session_id); return !(p && p.project_id === s.project_id && p.id !== s.id); };
+    const roots = list.filter(isRoot).sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1)).map(mk);
+    for (const s of list) if (!seen.has(s.id)) roots.push(mk(s)); // cycle members
+    const projects = new Map();
+    for (const r of roots) {
+      const k = r.s.project_id || r.s.project_name || "";
+      if (!projects.has(k)) projects.set(k, { id: k, name: r.s.project_name || "(no project)", count: 0, recent: "", wait: 0, busy: 0, roots: [] });
+      const g = projects.get(k);
+      g.roots.push(r); g.count += 1 + r.desc; if (r.recent > g.recent) g.recent = r.recent;
+      g.wait += (WAIT(r.s, waiting) ? 1 : 0) + r.wait; g.busy += (BUSY.has(r.s.status) ? 1 : 0) + r.busy;
+    }
+    const out = [...projects.values()];
+    for (const g of out) g.roots.sort((a, b) => (b.recent > a.recent ? 1 : -1));
+    return out.sort((a, b) => (b.recent > a.recent ? 1 : -1));
+  }
+
+  root.MaestroLogic = { normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree };
+})(globalThis);

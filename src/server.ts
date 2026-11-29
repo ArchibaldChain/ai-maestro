@@ -16,8 +16,16 @@ const STATIC: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/errfmt.js": ["errfmt.js", "text/javascript; charset=utf-8"],
+  "/logic.js": ["logic.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
 };
+
+/** Cheap fingerprint of the served front end (mtime+size), so an open page can notice it is stale after an update. */
+function uiVersion() {
+  try {
+    return Object.values(STATIC).map(([f]) => { const st = fs.statSync(path.join(PUBLIC_DIR, f)); return `${st.size}:${Math.floor(st.mtimeMs)}`; }).join("|");
+  } catch { return ""; }
+}
 
 class HttpError extends Error {
   readonly status: number;
@@ -69,7 +77,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
   const sessionView = (id: string) => {
     const s = store.getSession(id);
     if (!s) throw new HttpError(404, "no such session");
-    return { ...s, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
+    return { ...s, project_name: store.getProject(s.project_id)?.name ?? null, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
       report: s.report ? JSON.parse(s.report) : null,
       toolset: manager.toolInfo(s), runtime: manager.runtimeInfo(s.id) };
   };
@@ -81,7 +89,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       res.write(`${id != null ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
     const lastId = Number(req.headers["last-event-id"] ?? url.searchParams.get("after") ?? NaN);
-    write("hello", { approvals: manager.listApprovals(), rateLimit: manager.rateLimit, quota: manager.quota,
+    write("hello", { ui: uiVersion(), approvals: manager.listApprovals(), rateLimit: manager.rateLimit, quota: manager.quota,
       maxSeq: (store.db.prepare("SELECT COALESCE(MAX(seq),0) AS m FROM event").get() as any).m });
     if (Number.isFinite(lastId)) for (const e of store.eventsAfter(lastId)) write("event", e, e.seq);
     const onLive = (m: LiveMessage) => {

@@ -267,7 +267,8 @@ function describeTool(name, input) {
     case "WebFetch": return { kind: "web", label: "Fetch", desc: i.url };
     case "WebSearch": case "webSearch": return { kind: "web", label: "Web search", desc: i.query ?? short(input) };
     case "Task": case "Agent": return { kind: "agent", label: "Agent", desc: i.description || i.subagent_type || short(i.prompt) };
-    case "TodoWrite": return { kind: "todo", label: "Todos", desc: `${(i.todos || []).length} items` };
+    case "TodoWrite": case "TaskCreate": case "TaskUpdate": case "TaskList": case "TaskGet":
+      return { kind: "todo", todo: true, ...MaestroLogic.describeTask(n, input) };
     default: {
       const m = /^mcp__(.+?)__(.+)$/.exec(n);
       if (m && m[2] === "spawn_subsession") return { kind: "agent", label: "Spawn sub-session", desc: (i.name ? i.name + ": " : "") + firstLine(i.task), tool: m[2] };
@@ -316,7 +317,7 @@ function diffSpan(add, del) {
 const TOOL_ICON = { cmd: "terminal", edit: "file", write: "file", read: "file", search: "search", web: "search", agent: "bolt", todo: "check", mcp: "tool", other: "tool" };
 
 function createConversation(root, opts) {
-  const c = { group: null, streamEl: null, streamText: "", rows: new Map(), cards: new Map(), working: null, raf: 0 };
+  const c = { tasks: MaestroLogic.newTasks(), group: null, streamEl: null, streamText: "", rows: new Map(), cards: new Map(), working: null, raf: 0 };
 
   root.addEventListener("click", async (ev) => {
     const b = ev.target.closest(".code-copy");
@@ -328,7 +329,7 @@ function createConversation(root, opts) {
   function put(node) { if (c.working && c.working.parentNode === root) root.insertBefore(node, c.working); else root.append(node); }
 
   function reset() {
-    root.textContent = ""; c.group = null; c.streamEl = null; c.streamText = ""; c.rows.clear(); c.cards.clear();
+    root.textContent = ""; c.tasks = MaestroLogic.newTasks(); c.group = null; c.streamEl = null; c.streamText = ""; c.rows.clear(); c.cards.clear();
     c.working = el("div", "working"); c.working.hidden = true;
     c.working.append(el("span", "spinner"), el("span", "working-label", "Working…"));
     root.append(c.working);
@@ -387,12 +388,36 @@ function createConversation(root, opts) {
     body.append(el("div", "io-label", "Input"), el("pre", "io", pretty(p.input ?? "")));
     head.onclick = () => { body.hidden = !body.hidden; row.classList.toggle("open", !body.hidden); };
     const subBox = el("div", "trow-sub"); subBox.hidden = true;
-    row.append(head, body, subBox);
-    const r = { row, body, spin, meta, d, subBox, pending: !!live, group: null, steps: 0 };
+    const r = { row, body, spin, meta, d, subBox, pending: !!live, group: null, steps: 0, name: p.name };
+    if (d.todo) {
+      r.list = el("div", "checklist");
+      const a = MaestroLogic.apply(c.tasks, p.name, p.input);
+      r.created = a.created || null; r.changed = a.changed;
+      renderChecklist(r.list, a.items, a.changed);
+      row.append(head, r.list, body, subBox);
+    } else row.append(head, body, subBox);
     if (p.id) c.rows.set(p.id, r);
     return r;
   }
+  function renderChecklist(box, items, changed) {
+    box.textContent = "";
+    if (!items.length) { box.hidden = true; return; }
+    box.hidden = false;
+    const ul = el("ul", "ck");
+    for (const t of items) {
+      const li = el("li", "ck-item ck-" + t.status + (changed && (changed === t || (changed.id && changed.id === t.id)) ? " hit" : ""));
+      const mark = el("span", "ck-box"); if (t.status === "completed") mark.append(icon("check"));
+      li.append(mark, el("span", "ck-text", t.status === "in_progress" && t.active ? t.active : t.text));
+      ul.append(li);
+    }
+    box.append(ul);
+  }
   function resultInto(r, p) {
+    if (r.list && !p.is_error) {
+      const text = typeof p.content === "string" ? p.content : JSON.stringify(p.content ?? "");
+      const items = MaestroLogic.applyResult(c.tasks, r.name, r.created, text);
+      renderChecklist(r.list, items, r.changed);
+    }
     r.body.append(el("div", "io-label" + (p.is_error ? " bad" : ""), p.is_error ? "Error" : "Result"), el("pre", "io" + (p.is_error ? " bad" : ""), pretty(p.content ?? "")));
     r.spin.hidden = true;
     if (p.is_error) { r.row.classList.add("failed"); r.meta.append(el("span", "minus", "failed")); }
@@ -882,6 +907,8 @@ const tree = {
   desc(id) { const out = []; const walk = (p) => { for (const k of tree.kids(p)) { out.push(k); walk(k.id); } }; walk(id); return out; },
   collapsed(id) { return store.get("tree:c:" + id) === "1"; },
   toggle(id) { store.set("tree:c:" + id, tree.collapsed(id) ? "" : "1"); renderSessions(); },
+  pcollapsed(id) { return store.get("tree:p:" + id) === "1"; },
+  ptoggle(id) { store.set("tree:p:" + id, tree.pcollapsed(id) ? "" : "1"); renderSessions(); },
 };
 const isWaiting = (s, waiting) => waiting.has(s.id) || s.status === "awaiting_input";
 const LIVE_ST = ["running", "waking", "queued", "awaiting_input", "idle"];
@@ -901,10 +928,14 @@ function sessionRow(s, waiting, o = {}) {
   const t = el("span", "sb-title", s.name);
   b.append(t);
   if (s.agent === "codex") b.append(el("span", "sb-tag", "codex"));
+  if (o.depth && s.role === "worker") b.append(el("span", "sb-tag", s.branch ? "worker · " + s.branch.replace(/^maestro\//, "") : "worker"));
   if (o.collapsed && o.kids && o.kids.length) {
-    const rollWait = o.rollup > 0;
-    const chip = el("span", "sb-roll" + (rollWait ? " wait" : ""), rollWait ? `${o.rollup} need input` : String(o.descCount));
-    chip.title = rollWait ? "A sub-session needs input" : `${o.descCount} sub-session${o.descCount === 1 ? "" : "s"}`;
+    const parts = [];
+    if (o.rollup > 0) parts.push(`${o.rollup} need input`);
+    else if (o.busyN > 0) parts.push(`${o.busyN} running`);
+    else parts.push(String(o.descCount));
+    const chip = el("span", "sb-roll" + (o.rollup > 0 ? " wait" : o.busyN > 0 ? " busy" : ""), parts[0]);
+    chip.title = o.rollup > 0 ? "A sub-session needs input" : o.busyN > 0 ? "A sub-session is running" : `${o.descCount} sub-session${o.descCount === 1 ? "" : "s"}`;
     b.append(chip);
   }
   b.append(statusIcon(s.status, waiting));
@@ -920,22 +951,35 @@ function renderSessions() {
   const all = [...state.sessions.values()];
   const byRecent = (a, b) => (b.updated_at > a.updated_at ? 1 : -1);
   const aw = all.filter((s) => isWaiting(s, waiting)).sort(byRecent);
-  const ulA = $("sessions-await"), ul = $("sessions");
-  ulA.textContent = ""; ul.textContent = "";
+  const ulA = $("sessions-await");
+  ulA.textContent = ""; $("sessions").textContent = "";
   for (const s of aw) ulA.append(sessionRow(s, true));
   $("grp-await").hidden = aw.length === 0; $("await-n").textContent = String(aw.length);
-  // roots = no parent, or parent not loaded (archived); a root's position follows its most recent descendant
-  const roots = all.filter((s) => !s.parent_session_id || !state.sessions.has(s.parent_session_id));
-  const recency = (s) => [s, ...tree.desc(s.id)].reduce((m, x) => (x.updated_at > m ? x.updated_at : m), "");
-  roots.sort((a, b) => (recency(b) > recency(a) ? 1 : -1));
-  const put = (s, depth) => {
-    const kids = tree.kids(s.id), collapsed = tree.collapsed(s.id);
-    const d = collapsed ? tree.desc(s.id) : [];
-    ul.append(sessionRow(s, isWaiting(s, waiting), { depth, kids, collapsed, descCount: d.length, rollup: d.filter((x) => isWaiting(x, waiting)).length }));
-    if (!collapsed) for (const k of kids) put(k, depth + 1);
-  };
-  for (const r of roots) put(r, 0);
-  if (!all.length) ul.append(el("li", "sb-empty", "No sessions yet."));
+  const host = $("sessions");
+  for (const g of MaestroLogic.buildTree(all, waiting)) {
+    const pc = tree.pcollapsed(g.id);
+    const sec = el("section", "sb-proj");
+    const h = el("button", "sb-ph" + (pc ? "" : " open")); h.type = "button"; h.setAttribute("aria-expanded", String(!pc));
+    h.title = g.name;
+    h.append(icon("chevRight", "ph-chev"), el("span", "ph-name", g.name));
+    if (pc && g.wait) h.append(el("span", "sb-roll wait", `${g.wait} need input`));
+    else if (pc && g.busy) h.append(el("span", "sb-roll busy", `${g.busy} running`));
+    h.append(el("span", "ph-count", String(g.count)));
+    h.onclick = () => tree.ptoggle(g.id);
+    sec.append(h);
+    if (!pc) {
+      const list = el("ul", "sb-list");
+      const put = (n, depth) => {
+        const collapsed = tree.collapsed(n.s.id);
+        list.append(sessionRow(n.s, isWaiting(n.s, waiting), { depth, kids: n.kids, collapsed, descCount: n.desc, rollup: n.wait, busyN: n.busy }));
+        if (!collapsed) for (const k of n.kids) put(k, depth + 1);
+      };
+      for (const r of g.roots) put(r, 0);
+      sec.append(list);
+    }
+    host.append(sec);
+  }
+  if (!all.length) host.append(el("div", "sb-empty", "No sessions yet."));
 }
 for (const gh of document.querySelectorAll(".sb-gh")) gh.onclick = () => {
   const open = gh.getAttribute("aria-expanded") !== "true";
@@ -1244,7 +1288,7 @@ async function openSession(id) {
     if (state.current !== id) return;
     for (const e of events) { conv.add(e, false); state.lastSeq = e.seq; }
     for (const e of state.buf) if (e.seq > state.lastSeq) { conv.add(e, true); state.lastSeq = e.seq; }
-  } catch (e) { toast(e.message); }
+  } catch (e) { console.error("openSession", e); toast(e.message); }
   finally { if (state.current === id) { state.loading = false; state.buf = []; renderHead(); } }
   scrollDown(true);
   if (!isTouch()) $("msg").focus();
@@ -1276,6 +1320,18 @@ $("msg").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftK
 
 // ---- live stream ----
 function setConn(on) { $("conn").classList.toggle("on", on); $("conn-label").textContent = on ? "Connected" : "Reconnecting…"; }
+function showUpdateBar() {
+  if ($("upd-bar")) return;
+  const b = el("button", "upd-bar", "Maestro was updated. Tap to reload this page."); b.id = "upd-bar"; b.type = "button";
+  b.onclick = () => location.reload(); document.body.append(b);
+}
+async function refreshSessions() {
+  try {
+    const st = await api("GET", "/api/state");
+    state.sessions = new Map(st.sessions.map((s) => [s.id, { ...(state.sessions.get(s.id) || {}), ...s }]));
+    renderSessions(); renderHead();
+  } catch {}
+}
 function connect() {
   if (state.es) state.es.close();
   const es = new EventSource("/api/stream"); state.es = es;
@@ -1283,6 +1339,9 @@ function connect() {
   es.onerror = () => setConn(false); // EventSource reconnects itself, sending Last-Event-ID
   es.addEventListener("hello", (m) => {
     const d = JSON.parse(m.data); state.approvals = d.approvals; state.quota = d.quota || {};
+    if (d.ui) { if (state.ui && state.ui !== d.ui) showUpdateBar(); state.ui = state.ui || d.ui; }
+    if (state.helloSeen) refreshSessions(); // reconnect (daemon restart or a dropped stream): rows may have changed meanwhile
+    state.helloSeen = true;
     renderQuota(); renderAwaiting(); renderSessions(); conv.syncApprovals(state.current);
   });
   es.addEventListener("event", (m) => {

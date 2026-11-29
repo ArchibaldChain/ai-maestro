@@ -236,3 +236,22 @@ test("GET /api/fs/dirs: auth, traversal, symlink escape, roots, hidden, truncati
     const d: any = await (await get("")).json(); assert.ok(d.path === root || d.path === fs.realpathSync(os.homedir()));
   } finally { srv.closeAllConnections(); srv.close(); manager.shutdown?.(); store.close(); }
 });
+
+test("/api/state session rows carry parent_session_id and project_name (sidebar tree)", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-tree-"));
+  const store = new Store(path.join(dataDir, "t.db"));
+  const manager = new SessionManager({ store, dataDir, claudeBin: "/bin/false", baseEnv: process.env });
+  const srv = http.createServer(createHandler({ store, manager, token: "tt" }));
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const p = store.createSession({ cwd: dataDir, name: "boss", devMode: false });
+    store.createSession({ cwd: dataDir, name: "kid", devMode: false, role: "worker", parentSessionId: p.id });
+    const base = `http://127.0.0.1:${(srv.address() as any).port}`;
+    const st = await (await fetch(base + "/api/state", { headers: { authorization: "Bearer tt" } })).json();
+    const kid = st.sessions.find((s: any) => s.name === "kid");
+    assert.equal(kid.parent_session_id, p.id);
+    assert.ok(kid.project_name);
+    const one = await (await fetch(`${base}/api/sessions/${kid.id}`, { headers: { authorization: "Bearer tt" } })).json();
+    assert.equal(one.project_name, kid.project_name);
+  } finally { await manager.shutdown(); srv.closeAllConnections(); srv.close(); store.close(); }
+});
