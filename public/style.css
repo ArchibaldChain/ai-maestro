@@ -576,3 +576,9 @@ textarea.aq-ans { display: block; width: 100%; margin-top: 8px; padding: 9px 11p
 textarea.aq-ans:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .aq-given { margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: var(--chip); color: var(--fg2); font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval.askq.done .aq-q { color: var(--fg2); }
+
+/* usage-limit banner */
+.quota-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 14px; font-size: 13px; border-bottom: 1px solid var(--line2); background: var(--warn-soft); color: var(--fg); }
+.quota-banner.red { background: var(--bad-soft); }
+.quota-banner .qb-text { flex: 1; min-width: 200px; overflow-wrap: anywhere; }
+.quota-banner .btn { min-height: 34px; padding: 4px 12px; }

@@ -816,6 +816,7 @@ function toast(msg) {
 // ---- layout: views, sidebar drawer / collapse, right panel ----
 function show(view) {
   state.view = view;
+  setTimeout(() => { try { renderQuotaBanner(); } catch {} }, 0);
   for (const v of ["login", "home", "chat"]) $(v).hidden = v !== view;
   document.body.classList.toggle("anon", view === "login");
   document.body.classList.toggle("in-chat", view === "chat");
@@ -929,6 +930,7 @@ async function login(token) {
 // ---- quota chip + awaiting count ----
 function pct(x) { return x == null ? "--" : Math.round(x * 100) + "%"; }
 function renderQuota() {
+  renderQuotaBanner();
   const agents = Object.keys(state.quota || {}).filter((a) => state.quota[a] && state.quota[a].windows && state.quota[a].windows.length);
   let top = null;
   for (const a of agents) for (const w of state.quota[a].windows) if (!top || w.used > top.used) top = { agent: a, used: w.used };
@@ -962,6 +964,23 @@ for (const id of ["quota", "quota-top"]) $(id).onclick = (ev) => {
   pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + "px";
   pop.style.top = (r.top - h - 8 > 8 && r.top > window.innerHeight / 2 ? r.top - h - 8 : r.bottom + 8) + "px";
 };
+function dismissedQuota() { try { return JSON.parse(store.get("quotaDismissed") || "{}"); } catch { return {}; } }
+/** Banner at >= 80% / >= 95% of a usage window the CLI really reported (§7.4); suggests handing off, never switches by itself. */
+function renderQuotaBanner() {
+  const b = $("quota-banner"), a = MaestroLogic.quotaAlert(state.quota, dismissedQuota());
+  b.textContent = "";
+  if (!a) { b.hidden = true; return; }
+  b.hidden = false; b.className = "quota-banner " + a.level;
+  const reset = a.resetsAt ? ` (resets ${new Date(typeof a.resetsAt === "number" && a.resetsAt < 1e12 ? a.resetsAt * 1000 : a.resetsAt).toLocaleString()})` : "";
+  b.append(el("span", "qb-text", `${AGENT_LABEL[a.agent] || a.agent} ${a.window.replace("_", " ")} usage is at ${pct(a.used)}${reset}. ${a.level === "red" ? "Limit almost reached." : ""}${a.alt ? ` ${AGENT_LABEL[a.alt] || a.alt} has room: you can continue the work there.` : ""}`));
+  const cur = state.sessions.get(state.current);
+  if (cur && state.view === "chat") {
+    const go = el("button", "btn", "Continue in new session…"); go.type = "button"; go.onclick = () => openHandoff(cur.id); b.append(go);
+  }
+  const x = el("button", "ibtn", ""); x.type = "button"; x.setAttribute("aria-label", "Dismiss"); x.append(icon("x"));
+  x.onclick = () => { const d = dismissedQuota(); d[a.key] = 1; store.set("quotaDismissed", JSON.stringify(d)); renderQuotaBanner(); };
+  b.append(x);
+}
 // Sessions waiting for the user vs. only for their parent session (a medium-risk request routed to the parent, step 2b).
 function waitSets() {
   const waiting = new Set(), pwaiting = new Set();

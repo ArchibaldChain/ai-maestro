@@ -142,5 +142,30 @@
     return out.sort((a, b) => (b.recent > a.recent ? 1 : -1));
   }
 
-  root.MaestroLogic = { normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree };
+  // ---- usage-limit hint (design §7.4): only from quota windows the CLIs really reported (0..1 fraction used) ----
+  const QWARN = 0.8, QCRIT = 0.95;
+  /**
+   * The most pressing window at >= 80% (yellow) / >= 95% (red), or null. `dismissed` (object of keys) hides one
+   * agent/window/level; reaching a higher level shows it again. Never invents data: no quota -> null.
+   */
+  function quotaAlert(quota, dismissed) {
+    let top = null;
+    for (const agent of Object.keys(quota || {})) {
+      const q = quota[agent];
+      for (const w of (q && Array.isArray(q.windows) ? q.windows : [])) {
+        if (typeof w.used !== "number" || !(w.used >= QWARN)) continue;
+        const level = w.used >= QCRIT ? "red" : "yellow";
+        if (dismissed && dismissed[agent + ":" + w.name + ":" + level]) continue;
+        if (!top || w.used > top.used) top = { agent, window: w.name, used: w.used, level, key: agent + ":" + w.name + ":" + level, resetsAt: w.resetsAt == null ? null : w.resetsAt };
+      }
+    }
+    if (!top) return null;
+    // suggest the other agent only when it reported its own usage and is not itself near the limit
+    const other = Object.keys(quota).find((a) => a !== top.agent);
+    const oq = other && quota[other] && Array.isArray(quota[other].windows) ? quota[other].windows : [];
+    top.alt = other && oq.length && oq.every((w) => !(w.used >= QWARN)) ? other : null;
+    return top;
+  }
+
+  root.MaestroLogic = { quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree };
 })(globalThis);

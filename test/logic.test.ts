@@ -74,3 +74,20 @@ test("buildTree: requests waiting only for the parent session are not 'need inpu
   // escalated: the same session is in `waiting`, never in pwaiting
   assert.equal(L.buildTree(sessions, new Set(["b", "c"]), new Set())[0].pwait, 0);
 });
+
+test("quotaAlert: only real windows at >= 80% / >= 95%, dismissal per level, other-agent hint only with its own data", () => {
+  const q = (c: number | null, x: number | null) => ({ ...(c == null ? {} : { claude: { windows: [{ name: "five_hour", used: c }, { name: "seven_day", used: 0.1 }] } }),
+    ...(x == null ? {} : { codex: { windows: [{ name: "weekly", used: x }] } }) });
+  assert.equal(L.quotaAlert({}, {}), null);
+  assert.equal(L.quotaAlert(q(0.79, 0.2), {}), null);
+  assert.equal(L.quotaAlert({ claude: { windows: [] } }, {}), null); // no data: no banner
+  const y = L.quotaAlert(q(0.85, 0.2), {});
+  assert.equal(y.level, "yellow"); assert.equal(y.agent, "claude"); assert.equal(y.window, "five_hour"); assert.equal(y.alt, "codex");
+  assert.equal(L.quotaAlert(q(0.85, null), {}).alt, null); // codex never reported
+  assert.equal(L.quotaAlert(q(0.85, 0.9), {}).alt, null);
+  assert.equal(L.quotaAlert(q(0.8, 0.2), {}).level, "yellow");
+  const r = L.quotaAlert(q(0.96, 0.2), {});
+  assert.equal(r.level, "red");
+  assert.equal(L.quotaAlert(q(0.85, 0.2), { [y.key]: 1 }), null); // dismissed yellow stays hidden
+  assert.equal(L.quotaAlert(q(0.96, 0.2), { [y.key]: 1 }).level, "red"); // but red shows again
+});
