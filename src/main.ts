@@ -4,6 +4,7 @@ import { Store } from "./db.ts";
 import { SessionManager } from "./session-manager.ts";
 import { createHandler } from "./server.ts";
 import { detectTailscaleIP, loadOrCreateToken, tcpProbe } from "./net.ts";
+import { childEnvPlan } from "./claude-runner.ts";
 
 const cfg = loadConfig();
 const { token, created } = loadOrCreateToken(cfg.tokenPath);
@@ -39,6 +40,12 @@ for (const host of hosts) {
 
 console.log(`[${APP_NAME}] data dir: ${cfg.dataDir} (schema v${store.migration.to})`);
 console.log(`[${APP_NAME}] idle -> dormant after ${cfg.idleMinutes} min; max ${cfg.maxRunning} live sessions; sub-sessions: depth ${cfg.maxDepth}, ${cfg.maxChildren} live children per parent`);
+{
+  // names only, never values (design §6.7)
+  const env = childEnvPlan(process.env);
+  console.log(`[${APP_NAME}] child env: whitelist; ${env.dropped.length} host variables dropped, ${env.kept.length} passed (${env.kept.join(", ")}); MAESTRO_CHILD_ENV_PASSTHROUGH: ${cfg.childEnvPassthrough.length ? cfg.childEnvPassthrough.join(", ") : "(empty)"}`);
+  if (env.refused.length) console.warn(`[${APP_NAME}] MAESTRO_CHILD_ENV_PASSTHROUGH: never passed (CLAUDE*/ANTHROPIC*/OPENAI*/CODEX*): ${env.refused.join(", ")}`);
+}
 console.log(`[${APP_NAME}] MCP server '${APP_NAME}' at http://127.0.0.1:${cfg.port}${MCP_PATH} (per-session tokens)`);
 console.log(`[${APP_NAME}] token file: ${cfg.tokenPath} (0600)${created ? " - generated now" : ""}`);
 if (created) console.log(`[${APP_NAME}] token: ${token}`);

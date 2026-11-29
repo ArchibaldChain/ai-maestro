@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import readline from "node:readline";
 import { assertSafeArgs, buildChildEnv } from "../claude-runner.ts";
-import { createIsolatedCodexHome, type IsolatedHome } from "./codex-home.ts";
+import { createIsolatedCodexHome, realCodexHome, type IsolatedHome } from "./codex-home.ts";
 
 /**
  * One shared `codex app-server` process (stdio, newline-delimited JSON-RPC; m0-results C.6).
@@ -83,11 +83,14 @@ export class CodexAppServer extends EventEmitter {
   private async spawnAndInit() {
     const args = ["app-server"];
     assertSafeArgs(args);
-    const env = buildChildEnv(this.o.baseEnv ?? process.env);
+    const base = this.o.baseEnv ?? process.env;
+    const env = buildChildEnv(base); // whitelist: no host CODEX, OPENAI, CLAUDE, ANTHROPIC variables (design §6.7)
     let home: IsolatedHome | null = null;
     if (this.o.isolatedHome) {
       home = createIsolatedCodexHome(this.o.isolatedHome.root, this.o.isolatedHome.realHome); // credential copy refreshed per start
       env.CODEX_HOME = home.dir;
+    } else {
+      env.CODEX_HOME = realCodexHome(base); // set explicitly (the whitelist drops the host's CODEX_HOME)
     }
     this.home = home;
     let child: ChildProcess;

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertSafeArgs, buildChildEnv, buildClaudeArgs, ClaudeRunner, type RunnerEvent } from "../src/claude-runner.ts";
+import { assertSafeArgs, buildChildEnv, buildClaudeArgs, childEnvPlan, ClaudeRunner, type RunnerEvent } from "../src/claude-runner.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(here, "fake-claude.mjs");
@@ -34,6 +34,29 @@ test("G10: bypass flags rejected, API keys stripped", () => {
   const env = buildChildEnv({ PATH: "/bin", ANTHROPIC_API_KEY: "x", OPENAI_API_KEY: "y" });
   assert.equal(env.PATH, "/bin");
   assert.ok(!("ANTHROPIC_API_KEY" in env) && !("OPENAI_API_KEY" in env));
+});
+
+test("G10: child env is a whitelist; a polluted host env yields a clean child env", () => {
+  const polluted: NodeJS.ProcessEnv = {
+    HOME: "/home/u", PATH: "/usr/bin:/bin", USER: "u", LOGNAME: "u", LANG: "C.UTF-8", LC_ALL: "C.UTF-8", LC_CTYPE: "C.UTF-8",
+    SHELL: "/bin/zsh", TERM: "xterm", TMPDIR: "/tmp/u", TZ: "UTC", HTTPS_PROXY: "http://p:1", no_proxy: "localhost",
+    // host Claude Code session variables (m0-results J) and other vendor/secret-ish variables
+    CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "s", CLAUDE_CODE_MESSAGING_TOKEN: "t", CLAUDE_CODE_CHILD_NOTES_DIR: "/x",
+    ANTHROPIC_BASE_URL: "http://x", ANTHROPIC_API_KEY: "k", OPENAI_API_KEY: "k", OPENAI_BASE_URL: "http://y",
+    CODEX_HOME: "/elsewhere", codex_thing: "1", Claude_Lower: "1", MAESTRO_MCP_TOKEN: "host-token", AWS_SECRET_ACCESS_KEY: "s",
+    GITHUB_TOKEN: "g", NODE_OPTIONS: "--require /x.js", XDG_RUNTIME_DIR: "/run/user/1", DISPLAY: ":0", SSH_AUTH_SOCK: "/s",
+    MY_TOOL_VAR: "keep-me", CLAUDE_X: "never", MAESTRO_CHILD_ENV_PASSTHROUGH: "MY_TOOL_VAR, CLAUDE_X,OPENAI_API_KEY,MISSING",
+  };
+  const env = buildChildEnv(polluted);
+  assert.deepEqual(Object.keys(env).sort(), ["HOME", "HTTPS_PROXY", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "MY_TOOL_VAR", "PATH",
+    "SHELL", "TERM", "TMPDIR", "TZ", "USER", "no_proxy"]);
+  assert.equal(env.MY_TOOL_VAR, "keep-me"); assert.equal(env.PATH, "/usr/bin:/bin");
+  assert.ok(!Object.keys(env).some((k) => /^(claude|anthropic|openai|codex)/i.test(k)));
+  const plan = childEnvPlan(polluted);
+  assert.deepEqual(plan.refused, ["CLAUDE_X", "OPENAI_API_KEY"]);
+  assert.equal(plan.kept.length + plan.dropped.length, Object.keys(polluted).length);
+  assert.ok(plan.dropped.includes("MAESTRO_MCP_TOKEN") && plan.dropped.includes("NODE_OPTIONS"));
+  assert.deepEqual(Object.keys(buildChildEnv({ PATH: "/bin", CLAUDECODE: "1" })), ["PATH"]); // passthrough defaults to empty
 });
 
 test("parses the verified M0 sample stream", () => {
@@ -73,7 +96,7 @@ test("permission round trip (allow then deny) against fake claude, env sanitized
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-runner-"));
   const log = path.join(dir, "fake.log");
   const r = new ClaudeRunner({ claudeBin: FAKE, cwd: dir, profile: "dev", model: "haiku",
-    baseEnv: { ...process.env, FAKE_CLAUDE_LOG: log, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak" } });
+    baseEnv: { ...process.env, FAKE_CLAUDE_LOG: log, MAESTRO_CHILD_ENV_PASSTHROUGH: "FAKE_CLAUDE_LOG", ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak" } });
   const { evs, next } = collect(r);
   r.start();
 

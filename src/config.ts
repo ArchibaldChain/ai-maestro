@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { childEnvPassthrough } from "./claude-runner.ts";
 
 /**
  * Placeholder product name. Rename here only: it drives the data dir
@@ -49,6 +50,13 @@ export interface Config {
   maxDepth: number;
   /** Max live (not dormant/error/archived) children per parent. */
   maxChildren: number;
+  /**
+   * MAESTRO_CHILD_ENV_PASSTHROUGH: comma-separated names of extra host env variables passed to the CLI children
+   * (default empty). Children otherwise get only the whitelist in src/claude-runner.ts (HOME, PATH, USER, LOGNAME,
+   * LANG, LC_*, SHELL, TERM, TMPDIR, TZ, proxy variables). CLAUDE*, ANTHROPIC*, OPENAI*, CODEX* are never passed,
+   * even when listed here (design §6.7, §8.4).
+   */
+  childEnvPassthrough: string[];
 }
 
 function num(v: string | undefined, def: number, min: number): number {
@@ -72,5 +80,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxRunning: Math.floor(num(env.MAESTRO_MAX_RUNNING, 6, 1)),
     maxDepth: Math.floor(num(env.MAESTRO_MAX_DEPTH, 2, 1)),
     maxChildren: Math.floor(num(env.MAESTRO_MAX_CHILDREN, 8, 1)),
+    childEnvPassthrough: childEnvPassthrough(env),
   };
 }

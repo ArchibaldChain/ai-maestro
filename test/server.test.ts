@@ -60,7 +60,7 @@ test("HTTP + SSE: auth, create session, stream, approval allow/deny, usage, rate
 
   const store = new Store(path.join(dataDir, "t.db"));
   const manager = new SessionManager({ store, dataDir, claudeBin: FAKE,
-    baseEnv: { ...process.env, FAKE_CLAUDE_LOG: fakeLog, FAKE_UTIL: "0.96", ANTHROPIC_API_KEY: "leak" } });
+    baseEnv: { ...process.env, FAKE_CLAUDE_LOG: fakeLog, FAKE_UTIL: "0.96", MAESTRO_CHILD_ENV_PASSTHROUGH: "FAKE_CLAUDE_LOG,FAKE_UTIL", ANTHROPIC_API_KEY: "leak" } });
   const srv = http.createServer(createHandler({ store, manager, token }));
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(srv.address() as any).port}`;

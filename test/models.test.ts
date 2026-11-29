@@ -23,7 +23,8 @@ async function setup(extraEnv: Record<string, string> = {}, claudeEnv: NodeJS.Pr
   const log = path.join(dir, "codex.log");
   const home = path.join(dir, "home"); fs.mkdirSync(home);
   fs.writeFileSync(path.join(home, "auth.json"), "{}", { mode: 0o600 });
-  const baseEnv = { ...process.env, CODEX_HOME: home, FAKE_CODEX_LOG: log, FAKE_CODEX_STATE: path.join(dir, "st.json"), ...extraEnv };
+  const baseEnv = { ...process.env, CODEX_HOME: home, FAKE_CODEX_LOG: log, FAKE_CODEX_STATE: path.join(dir, "st.json"), ...extraEnv,
+    MAESTRO_CHILD_ENV_PASSTHROUGH: ["FAKE_CODEX_LOG", "FAKE_CODEX_STATE", ...Object.keys(extraEnv)].join(",") };
   const store = new Store(path.join(dir, "t.db"));
   const manager = new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE,
     adapters: createAdapterRegistry({ dataDir: dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, baseEnv }) });

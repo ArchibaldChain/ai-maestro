@@ -82,7 +82,9 @@ try {
   const t1 = await turn(s.id, "Remember this codeword: ZEBRA-42. Reply with just OK.", () => null);
   const v1 = await get(`/api/sessions/${s.id}`);
   log("T1", JSON.stringify(t1.reply), "init tools", JSON.stringify(v1.toolset.init_tools));
-  check("T1 chat profile has zero built-in tools", Array.isArray(v1.toolset.init_tools) && v1.toolset.init_tools.length === 0);
+  // since M3 the chat session also has the maestro-ai MCP tools; built-in tools must still be none
+  check("T1 chat profile has zero built-in tools (only mcp__maestro-ai__*)", Array.isArray(v1.toolset.init_tools)
+    && v1.toolset.init_tools.every((t: string) => t.startsWith("mcp__maestro-ai__")));
 
   await post(`/api/sessions/${s.id}/dev-mode`, { enabled: true });
   const t2 = await turn(s.id, "Use the Write tool to create the file allowed.txt in the current directory with the content: yes. Use no other tools.", () => true);

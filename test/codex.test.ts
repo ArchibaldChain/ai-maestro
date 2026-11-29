@@ -25,7 +25,8 @@ function setup(o: { idleMs?: number; maxRunning?: number; mcpUrl?: string } = {}
   fs.writeFileSync(path.join(realHome, "auth.json"), '{"tokens":"fake-credential"}', { mode: 0o600 });
   fs.writeFileSync(path.join(realHome, "config.toml"), '[mcp_servers.notion]\ncommand = "x"\n');
   const baseEnv = { ...process.env, CODEX_HOME: realHome, FAKE_CODEX_LOG: codexLog, FAKE_CODEX_STATE: path.join(dir, "codex-state.json"),
-    FAKE_CLAUDE_LOG: claudeLog, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak" };
+    FAKE_CLAUDE_LOG: claudeLog, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak",
+    MAESTRO_CHILD_ENV_PASSTHROUGH: "FAKE_CODEX_LOG,FAKE_CODEX_STATE,FAKE_CLAUDE_LOG,FAKE_CODEX_STARTUP_MCP,FAKE_CODEX_MODEL_LIST_FAIL,FAKE_CODEX_MODEL_PAGE,FAKE_CODEX_USED,FAKE_UTIL" };
   const store = new Store(path.join(dir, "t.db"));
   const mk = () => new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE, idleMs: o.idleMs, maxRunning: o.maxRunning, mcpUrl: o.mcpUrl,
     adapters: createAdapterRegistry({ dataDir: dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, baseEnv, codexRestartDelayMs: 50 }) });
@@ -162,10 +163,11 @@ test("idle -> dormant -> wake (codex thread/resume and claude --resume), context
   try {
     const cx = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker" });
     const cl = t.manager.createSession({ cwd: t.proj, agent: "claude", name: "cl" });
+    // register both waiters before either reply can arrive (the two fakes race)
+    const replies = Promise.all([t.reply(cx.id, "echo: remember HERON"), t.reply(cl.id, "echo: hi")]);
     t.manager.sendMessage(cx.id, "remember HERON");
     t.manager.sendMessage(cl.id, "hi");
-    await t.reply(cx.id, "echo: remember HERON");
-    await t.reply(cl.id, "echo: hi");
+    await replies;
     await t.status(cx.id, "dormant", 3000);
     await t.status(cl.id, "dormant", 3000);
     assert.ok(t.codexCalls().some((c) => c.method === "thread/unsubscribe"));

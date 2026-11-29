@@ -26,6 +26,40 @@ const FORBIDDEN_ARGS = [
 ];
 const STRIPPED_ENV = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 
+/**
+ * Child env whitelist (design §6.7, §8.4; m0-results J: ~36 inherited host CLAUDE_* / ANTHROPIC_* variables changed the
+ * child CLI's behaviour). Only these host variables reach a CLI child, plus LC_* and the names listed in
+ * MAESTRO_CHILD_ENV_PASSTHROUGH (src/config.ts). What a child needs beyond that is set explicitly by the daemon:
+ * MAESTRO_MCP_TOKEN (Claude, via extraEnv) and CODEX_HOME (Codex app-servers).
+ */
+export const CHILD_ENV_ALLOW = [
+  "HOME", "PATH", "USER", "LOGNAME", "LANG", "SHELL", "TERM", "TMPDIR", "TZ",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+] as const;
+const CHILD_ENV_ALLOW_PREFIX = ["LC_"];
+/** Host variables that never pass, not even via MAESTRO_CHILD_ENV_PASSTHROUGH (case-insensitive prefix). */
+export const CHILD_ENV_NEVER = /^(CLAUDE|ANTHROPIC|OPENAI|CODEX)/i;
+export const CHILD_ENV_PASSTHROUGH_VAR = "MAESTRO_CHILD_ENV_PASSTHROUGH";
+
+/** Names from MAESTRO_CHILD_ENV_PASSTHROUGH (comma-separated; default empty). */
+export function childEnvPassthrough(base: NodeJS.ProcessEnv = process.env): string[] {
+  return [...new Set((base[CHILD_ENV_PASSTHROUGH_VAR] ?? "").split(",").map((x) => x.trim()).filter(Boolean))];
+}
+
+/** Which host variables a child gets (names only; never values). `refused` = passthrough names blocked by CHILD_ENV_NEVER. */
+export function childEnvPlan(base: NodeJS.ProcessEnv = process.env) {
+  const pass = childEnvPassthrough(base);
+  const refused = pass.filter((k) => CHILD_ENV_NEVER.test(k) || STRIPPED_ENV.includes(k));
+  const wanted = (k: string) => !CHILD_ENV_NEVER.test(k) && !STRIPPED_ENV.includes(k)
+    && ((CHILD_ENV_ALLOW as readonly string[]).includes(k) || CHILD_ENV_ALLOW_PREFIX.some((p) => k.startsWith(p)) || pass.includes(k));
+  const kept: string[] = [], dropped: string[] = [];
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue;
+    (wanted(k) ? kept : dropped).push(k);
+  }
+  return { kept: kept.sort(), dropped: dropped.sort(), passthrough: pass, refused };
+}
+
 export interface RunnerOptions {
   claudeBin: string;
   cwd: string;
@@ -69,9 +103,10 @@ export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "re
   return args;
 }
 
+/** Whitelisted copy of `base` for a CLI child (see CHILD_ENV_ALLOW); the caller adds what the child needs explicitly. */
 export function buildChildEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
-  for (const k of STRIPPED_ENV) delete env[k];
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of childEnvPlan(base).kept) env[k] = base[k];
   assertSafeEnv(env);
   return env;
 }
