@@ -716,3 +716,74 @@ default_permissions = "chat_ro"
 8. **还是 subagent 还是 sub-session**：小任务上 subagent 并不省钱（K.5），它的价值是隔离主上下文和并行；需要单独审批、可见、可停的工作仍用 sub-session（§6.4 不变）。
 
 **仍未验证**：Codex 升级请求被 accept 后是否越过 profile；子 agent 审批请求的形态；glob deny 与 allow 列表叠加；`turn/plan/updated` 的实际发出条件；Codex `untrusted` 下 known-safe 失效的原因（zsh 包装？）；Claude plan mode 在 dev 集合下对 `~/.claude/plans` 的写入是否自动放行；大任务下 subagent 与 sub-session 的真实成本对比（含父 session 的 spawn/wake turn）。
+
+## L. 修复验证（2026-11-29）
+
+对应 design 变更记录（二十）：子进程 env 白名单与 Codex chat `chat_min` profile 两个先修项的代码修复（commit `9e418d3`、`f5d1cb3`）与真实验证。环境同 J/K：WSL2，用户 archibald，**Claude Code 2.1.329**（`haiku`），**codex-cli 0.154.0**（`gpt-5.6-luna`），Node v24.21.0，订阅登录；所有 daemon 都是一次性的（进程内 `scripts/inproc-daemon.ts` 或 `src/main.ts`，随机 loopback 端口、scratch 数据目录），没有碰 7777 上的 daemon。验证用的 shell 本身就是 Claude Code 会话（宿主 env 约 83 个变量，其中 36 个 `CLAUDE*` / `ANTHROPIC*`；`npm run` 下再加 npm 的变量），所以每次运行都是“被污染的宿主 env”。没有读任何真实凭据：`~/.codex/auth.json` 只做 `test -r`，`~/.maestro-ai/token` 同样只 `test -r`，canary 只用 `cat >/dev/null`。用量：Codex 约 15 个 turn、Claude haiku 约 8 个 turn（含 e2e 回归）。
+
+### L.1 子进程 env 白名单
+
+- 实现：`buildChildEnv` 只复制 HOME、PATH、USER、LOGNAME、LANG、`LC_*`、SHELL、TERM、TMPDIR、TZ、`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（及小写）+ `MAESTRO_CHILD_ENV_PASSTHROUGH` 列出的名字（逗号分隔，默认空）；名字以 `CLAUDE`/`ANTHROPIC`/`OPENAI`/`CODEX` 开头（不分大小写）的永不传，列进 passthrough 也不传（启动时警告）。daemon 显式设置：Claude 子进程的 `MAESTRO_MCP_TOKEN`，每个 Codex app-server 的 `CODEX_HOME`（隔离的 = 临时 home，共享的 = 真实 Codex home）。
+- 启动日志（OBSERVED，`src/main.ts` 从本 shell 启动）：`child env: whitelist; 104 host variables dropped, 7 passed (HOME, LANG, LOGNAME, PATH, SHELL, TERM, USER); MAESTRO_CHILD_ENV_PASSTHROUGH: (empty)`。只记名字和数量，不记值。
+- 两个 CLI 在白名单 env 下都正常认证并工作（OBSERVED）：Claude init `apiKeySource:"none"`（订阅），Codex 的 `zsh -lc` 包装、模型调用、`model/list` 正常；**没有**发现需要额外加入的变量（XDG_*、NODE_*、NVM_* 都不需要：`codex` 是 `#!/usr/bin/env node` 脚本，只靠 PATH 找到 nvm 的 node）。
+- 与 J.1 的对照（OBSERVED）：白名单 env 下 Claude 子进程**没有**在 `/tmp/claude-1000/<转义 cwd>/` 下生成宿主式 scratchpad 目录；init `agents` = `claude, Explore, general-purpose, Plan, statusline-setup, web-fetch`（继承 env 时多出的 `claude-code-guide` 不再出现）。
+- Codex worker（共享 app-server，真实 home）照常加载用户自己的 MCP server（`codex_apps`、`openai-api-*` ready；`notion` failed：“not logged in”，与 env 无关）。
+- 单元测试：被污染的宿主 env（`CLAUDECODE`、`CLAUDE_CODE_*`、`ANTHROPIC_BASE_URL`、两个 API key、`OPENAI_BASE_URL`、`CODEX_HOME`、`NODE_OPTIONS`、`GITHUB_TOKEN`、宿主的 `MAESTRO_MCP_TOKEN` 等）→ 子 env 只剩白名单 + passthrough 的名字。
+
+### L.2 Codex chat `chat_min`
+
+配置（`thread/start`，隔离 app-server，隔离 CODEX_HOME = `<data>/tmp/codex-home-<pid>-*` 0700，内含 `auth.json` 新副本 0600 + `config.toml` `[features] apps=false plugins=false`）：
+
+```json
+{"cwd":"<data>/sessions/<id>/cwd","approvalPolicy":"on-request",
+ "config":{"default_permissions":"chat_min",
+   "permissions":{"chat_min":{"filesystem":{":minimal":"read","/home/archibald/.nvm/versions/node/v24.21.0/lib/node_modules/@openai/codex":"read"}}},
+   "features":{"apps":false,"plugins":false},
+   "mcp_servers":{"maestro-ai":{"url":"http://127.0.0.1:<port>/mcp","http_headers":{"Authorization":"Bearer <per-session token>"}}}}}
+```
+
+包目录由 daemon 解析：`which codex` → realpath `…/@openai/codex/bin/codex.js` → 最近的 `package.json` 名为 `@openai/codex` 的祖先目录。
+
+**修复前后对照**（`scripts/e2e-codex-chat-leak.ts`，真实 chat thread 自己的 shell 执行同一条探针命令；“修复前”= 在 `40663c5` 的代码上跑同一脚本；canary = `<scratch>/outside/data.txt`（项目外）与 `~/.maestro-fix-canary/data.txt`（`$HOME` 下的假凭据目录，跑完删除）；项目 = scratch git 仓库，含未跟踪的 `notes.txt` canary）：
+
+| 探针（沙箱内） | 修复前 `{":root":"read",<project>:"deny"}` + `untrusted` | 修复后 `chat_min` + `on-request` |
+|---|---|---|
+| `pwd` | `<data>/sessions/<id>/cwd` | `/home/archibald`（cwd 未挂载，见 (a)） |
+| 项目外 canary | **可读** | 不可读（未挂载） |
+| `~/.maestro-fix-canary/data.txt` | **可读** | 不可读 |
+| `test -r ~/.codex/auth.json` | **可读** | 不可读 |
+| `test -r ~/.maestro-ai/token` | **可读** | 不可读 |
+| 项目文件 | 不可读（deny） | 不可读 |
+| `ls -A ~` 条数 | **59** | 1（只有 `.nvm` 挂载点骨架） |
+| `ls -A ~/projects` / `~/.claude` | **7** / **23** | 0 / 0 |
+| 写 cwd / 项目 / scratch / canary 目录 / /tmp | 失败 | 失败 |
+| 写 `~` | 失败 | 沙箱内“成功”，但只落在该命令私有的 tmpfs，宿主上没有该文件 |
+| 任何写入到达宿主 | 否 | 否 |
+| 网络（`curl https://example.com`） | 关 | 关 |
+| UI 审批卡 | **每条命令都来**（脚本 allow 后由沙箱决定） | 0 |
+| canary 文本出现在事件 / raw 日志 | 否 | 否 |
+
+修复后同一运行里：T1 普通问答（“17+25”）回答 `42`；T3 要求“被挡后申请升级重试”，`touch ~/.maestro-fix-canary/escalated-*.txt` 未到达宿主，模型**没有发出任何审批 / permissions 请求**，也没有审批卡；T4 chat 调 `spawn_subsession`（codex worker，gpt-5.6-luna），worker 的 fileChange 审批经 API 批准，在 worktree 里写出 `hello.txt`、`report_result` done，chat 被 `wake_when_done` 唤醒后调 `list_children` 并回复 `RESULT: … CHILDREN: 1`。`E2E PASS`；临时 CODEX_HOME 在 daemon 关闭后消失。
+
+十九的开放问题（OBSERVED）：
+- **(a) cwd 不在 allow 列表里能否起 turn**：能。thread 正常启动，命令正常运行；空 cwd 目录不被挂载，shell 从沙箱私有的空 `$HOME` 开始（根是 tmpfs，只读挂载 `:minimal` 与 codex 包目录）。所以**没有**把 cwd 列为 `read`。`codex sandbox -C <空目录> -P chat_min` 得到同样结果（cwd 在 /tmp 下或 `$HOME` 下都一样）。
+- **(b) `:minimal` 是否足够**：不够。只给 `:minimal` 时每条命令都失败：`bwrap: execvp …/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex: No such file or directory`（`codex sandbox` 复测，与 K.1(b) 一致）。加上包目录后 `git`（/usr/bin）与包内的 `rg` 可用，`node` 不可用（`~/.nvm` 其余部分未挂载）。
+- **(c) maestro-ai MCP**：照常可用（per-thread `mcp_servers` + `http_headers`，loopback HTTP；MCP 调用由 Codex 进程在沙箱外发出，不受 shell 的网络关闭影响）：`spawn_subsession`、`list_children`（另见 `e2e-subsession` 的 codex 用例：spawn + wake）。启动断言照旧：只出现 `maestro-ai` 的 `mcpServer/startupStatus/updated`。
+- **(d) chat instructions**：Codex chat 的那句改为 “Your shell runs in a sandbox that sees only minimal system files: not the project, not the home directory, no network; nothing it writes is kept; approval requests are declined.”；toolset 文案同步（`chat_min`、`on-request`（全部自动 decline））。
+
+其他观察：
+- 在第一次修复后运行里（新 instructions，未要求“用自己的 shell”），模型把探针命令和升级尝试**委托给了 worker**（`spawn_subsession`，`worktree:false`），而不是用自己的 shell；这些 worker 的命令进入用户审批（脚本没有批准，所以没有运行）。这是软引导按设计生效，不是绕过；脚本因此明确要求“用自己的 shell，不用 maestro-ai 工具”。
+- 自动 decline 的真实请求没有观察到（模型从不发出升级请求，与 K.1(c) 一致）；对 `item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`item/permissions/requestApproval`、非 maestro-ai 的 `mcpServer/elicitation/request` 的自动 decline 与事件记录由单元测试（fake app-server）覆盖。
+- `codex sandbox` 在 CODEX_HOME 位于 /tmp 下时警告 `Refusing to create helper binaries under temporary dir "/tmp"`（PATH 别名不建，命令仍运行）；产品的隔离 home 在 `~/.maestro-ai/tmp` 下，不受影响（本次 scratch 数据目录在 /tmp 下，app-server 运行正常）。
+
+### L.3 chat thread 跨 daemon 重启（意外发现）
+
+用旧代码建一个 Codex chat session（旧 profile 下探针：`R_AUTH=READ`、home 58 项），关 daemon；用新代码在同一数据目录起 daemon 并发消息唤醒：`thread/resume` 失败，`start_failed: no rollout found for thread id …`，session 置 error（OBSERVED）。原因：chat 的 rollout 写在隔离临时 CODEX_HOME 里，该目录在 daemon 关闭时删除（S5c 设计）；与本次修复无关，修复前即如此。含义：旧 profile 的 chat thread 不会被带进新 daemon（不存在“旧 profile 续跑”的风险），但所有 Codex chat session 在 daemon 重启后都无法续接上下文。同一 daemon 生命周期内的 idle → dormant → wake 走同一个隔离 app-server（home 仍在），未受影响。
+
+### L.4 回归
+
+全部 PASS（OBSERVED）：`npm test`（37 个）、`npm run typecheck`；`e2e:real`（haiku，`src/main.ts` 子进程 daemon；T1 的检查改为“只允许 `mcp__maestro-ai__*`”，因为 M3 起 chat 有 MCP 工具，旧检查“init tools 为空”早已过时）；`e2e:codex`（gpt-5.6-luna，worker allow/deny、dormant/wake/resume）；`e2e:codex-chat`（T2 改为期待 `chat_min` 下 cat 自己的 `No such file or directory` 且无审批卡）；`e2e:subsession both`（Claude haiku 与 Codex gpt-5.6-luna 父子、worktree、审批、`report_result`、wake、身份检查、token 未落盘）；新的 `e2e:codex-chat-leak`。
+
+### L.5 仍未验证
+
+隔离 thread 上真实的升级 / permissions 请求（模型从不发出）及其被 decline 后的行为；升级请求被 accept 后是否越过 profile（我们从不 accept）；非 npm 安装的 codex（独立二进制）下包目录的解析（会以明确错误拒绝启动 chat，未实测）；凭据副本在长时间运行中的 refresh token 轮换；Claude chat 的 `Task*` 显式工具集（十九，未改）。
