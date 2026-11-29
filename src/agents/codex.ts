@@ -511,7 +511,6 @@ export class CodexAdapter implements AgentAdapter {
   forget(s: CodexSession) { this.sessions.delete(s); if (this.lastActive === s) this.lastActive = null; }
 
   validate(spec: Pick<SessionSpec, "role" | "profile">) {
-    if (spec.role === "maestro") throw new Error("the Codex Maestro role is not available until M4");
     if (spec.profile === "dev") throw new Error("Codex chat sessions have no dev mode (no Edit/Write/Bash tool set can be hard-blocked selectively); use a Codex worker or Claude");
   }
 

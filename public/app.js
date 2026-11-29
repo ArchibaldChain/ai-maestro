@@ -1102,6 +1102,18 @@ async function runSearch() {
 
 // ---- new session ----
 $("nav-new").onclick = () => { location.hash = "new"; if (isNarrow()) setDrawer(false); };
+// The Maestro role session (one per daemon): opens the existing one, or creates it with the agent chosen in the new-session form.
+$("nav-maestro").onclick = async () => {
+  try {
+    let m = [...state.sessions.values()].find((s) => s.role === "maestro");
+    if (!m) {
+      const agent = $("new-agent").value;
+      m = await api("POST", "/api/maestro", { agent, model: modelValue() || undefined });
+      state.sessions.set(m.id, m);
+    }
+    location.hash = "s=" + m.id; if (isNarrow()) setDrawer(false);
+  } catch (e) { toast(e.message); }
+};
 $("brand").onclick = (ev) => { ev.preventDefault(); $("nav-new").onclick(); };
 const OTHER = "__other__";
 let modelsReq = 0;

@@ -99,7 +99,7 @@ export class Store {
     const t = now();
     const role = s.role ?? "chat";
     const devMode = role === "chat" && s.devMode;
-    const profile: PermissionProfile = role === "worker" ? "worker" : devMode ? "dev" : "chat";
+    const profile: PermissionProfile = role === "worker" ? "worker" : devMode ? "dev" : "chat"; // maestro = chat profile (no file tools)
     this.db.prepare(`INSERT INTO session (id, project_id, name, agent, model, native_id, parent_session_id, role,
       permission_profile, dev_mode, cwd, worktree, branch, status, wake_when_done, created_by, created_at, updated_at, node_id, worker_role)
       VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,'idle',?,?,?,?,'local',?)`)
@@ -107,6 +107,27 @@ export class Store {
         profile, devMode ? 1 : 0, path.resolve(s.cwd), s.worktree ?? null, s.branch ?? null, s.wakeWhenDone ? 1 : 0,
         s.createdBy ?? "user", t, t, role === "worker" ? s.workerRole ?? null : null);
     return this.getSession(id)!;
+  }
+
+  /** A named project (the special `_maestro` project holds the Maestro role session; its path is an empty dir under the data dir). */
+  ensureNamedProject(name: string, projectPath: string): string {
+    const abs = path.resolve(projectPath);
+    const row = this.db.prepare("SELECT id FROM project WHERE name = ?").get(name) as { id: string } | undefined;
+    if (row) return row.id;
+    const id = crypto.randomUUID();
+    this.db.prepare("INSERT INTO project (id, name, path, trusted, created_at) VALUES (?,?,?,0,?)").run(id, name, abs, now());
+    return id;
+  }
+
+  /** The live (non-archived) Maestro role session, if any: one per daemon. */
+  maestroSession(): SessionRow | undefined {
+    return this.db.prepare("SELECT * FROM session WHERE role = 'maestro' AND status != 'archived' ORDER BY created_at LIMIT 1").get() as SessionRow | undefined;
+  }
+
+  /** First user message of a session (its "goal" line in list_sessions). */
+  firstUserText(sessionId: string): string | null {
+    const r = this.db.prepare("SELECT text FROM event WHERE session_id = ? AND kind = 'user_msg' ORDER BY seq LIMIT 1").get(sessionId) as { text: string | null } | undefined;
+    return r?.text ?? null;
   }
 
   getSession(id: string): SessionRow | undefined {

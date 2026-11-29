@@ -178,8 +178,22 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         return send(res, 201, sessionView(s.id));
       }
 
+      // The Maestro role session (M4b): created on first use (agent/model optional), afterwards the same one is returned.
+      if (req.method === "POST" && p === "/api/maestro") {
+        const b = await readJson(req);
+        const have = store.maestroSession();
+        if (have) return send(res, 200, sessionView(have.id));
+        const model = typeof b.model === "string" ? b.model.trim() : undefined;
+        const bad = await models.validate(b.agent ?? "claude", model);
+        if (bad) throw new HttpError(400, bad);
+        let s;
+        try { s = manager.createMaestro({ agent: b.agent, model: model || undefined }); }
+        catch (e: any) { throw new HttpError(400, e.message); }
+        return send(res, 201, sessionView(s.id));
+      }
+
       if (req.method === "GET" && p === "/api/projects") {
-        return send(res, 200, store.listProjects().map((x) => ({ id: x.id, name: x.name, path: x.path, rules: store.listRules(x.id).length })));
+        return send(res, 200, store.listProjects().filter((x) => x.name !== "_maestro").map((x) => ({ id: x.id, name: x.name, path: x.path, rules: store.listRules(x.id).length })));
       }
 
       // Per-project allow rules (design §6.5; schema v4). UI token only; JSON POST (CSRF guard in readJson).

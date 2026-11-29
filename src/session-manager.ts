@@ -59,6 +59,8 @@ interface Live {
 /** Longest accepted answer to an ask_user question (characters). */
 export const MAX_ANSWER = 8000;
 
+export const MAESTRO_PROJECT = "_maestro";
+
 export interface SpawnArgs { task: string; agent?: string; model?: string; name?: string; worktree?: boolean; wakeWhenDone?: boolean; workerRole?: string }
 export interface Report { status: "done" | "failed" | "blocked"; summary: string; files_changed: string[] }
 
@@ -187,12 +189,12 @@ export class SessionManager extends EventEmitter {
    */
   createSession(p: { cwd: string; name?: string; model?: string; devMode?: boolean; agent?: string; role?: string;
     parentSessionId?: string; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null; createdBy?: string;
-    workerRole?: WorkerRole | null }): SessionRow {
+    workerRole?: WorkerRole | null; allowMaestro?: boolean }): SessionRow {
     const agent = (p.agent || "claude") as AgentKind;
     const adapter = this.adapterFor(agent);
     const role = (p.role || "chat") as Role;
     if (!["chat", "worker", "maestro"].includes(role)) throw new Error(`invalid role '${role}'`);
-    if (role === "maestro") throw new Error("the Maestro role is not available yet (milestone M4)");
+    if (role === "maestro" && !p.allowMaestro) throw new Error("the Maestro role session is created with createMaestro / POST /api/maestro");
     const devMode = role === "chat" && !!p.devMode;
     adapter.validate({ role, profile: profileOf({ role, dev_mode: devMode ? 1 : 0 }) });
     const cwd = path.resolve(p.cwd);
@@ -203,6 +205,47 @@ export class SessionManager extends EventEmitter {
       branch: p.branch ?? null, createdBy: p.createdBy, workerRole: role === "worker" ? p.workerRole ?? "worker" : null });
     this.publish({ kind: "session", session: s });
     return s;
+  }
+
+  /**
+   * The Maestro role (design §5.3, M4b): one cross-project coordinator per daemon, in the special project `_maestro` whose
+   * cwd is an empty dir under the data dir. Chat profile (no file tools, no subagents); only its MCP tools reach anything.
+   */
+  createMaestro(p: { agent?: string; model?: string } = {}): SessionRow {
+    const have = this.o.store.maestroSession();
+    if (have) return have;
+    const dir = path.join(this.o.dataDir, "maestro-home");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const projectId = this.o.store.ensureNamedProject(MAESTRO_PROJECT, dir);
+    return this.createSession({ cwd: dir, name: "maestro", agent: p.agent, model: p.model, role: "maestro", projectId, createdBy: "user", allowMaestro: true });
+  }
+
+  /**
+   * start_session (Maestro role): a chat session in a known project, a child of the Maestro session in the tree. No user
+   * approval (same as spawn_subsession); an optional first message starts it.
+   */
+  startSession(callerId: string, a: { project: string; agent?: string; model?: string; name?: string; message?: string }) {
+    const caller = this.o.store.getSession(callerId);
+    if (!caller || caller.role !== "maestro") throw new Error("only the Maestro session can start sessions");
+    const project = this.o.store.projectByKey(String(a.project ?? ""));
+    if (!project || project.name === MAESTRO_PROJECT) throw new Error(`unknown project '${a.project}' (list_projects shows the known ones)`);
+    const live = this.liveChildren(caller.id);
+    if (live.length >= this.maxChildren) throw new Error(`too many live sessions started by you (${live.length}/${this.maxChildren}, MAESTRO_MAX_CHILDREN); stop_session finished ones first`);
+    const agent = (a.agent || "claude") as AgentKind;
+    if (!this.adapters.has(agent)) throw new Error(`unknown agent '${a.agent}' (use claude or codex)`);
+    let name = a.name?.trim();
+    if (name) {
+      if (!SUBSESSION_NAME.test(name)) throw new Error(`invalid name '${name}': letters, digits, '.', '_', '-' only, max 40, starting with a letter or digit`);
+      const clash = this.o.store.sessionByName(project.id, name);
+      if (clash) throw new Error(`name '${name}' is already used by session ${clash.id} in this project; pick another name`);
+    } else {
+      do name = `m-${crypto.randomBytes(3).toString("hex")}`; while (this.o.store.sessionByName(project.id, name));
+    }
+    const model = a.model?.trim() || undefined;
+    const s = this.createSession({ cwd: project.path, name, model, agent, role: "chat", parentSessionId: caller.id, projectId: project.id, createdBy: `session:${caller.id}` });
+    this.record(caller.id, { kind: "status", payload: { spawned: { id: s.id, name, agent, model: s.model, project: project.name } } });
+    if (a.message?.trim()) this.sendMessage(s.id, a.message, "tool:start_session");
+    return { session_id: s.id, name, project: project.name, agent, model: s.model, status: a.message?.trim() ? "started" : "created (idle: send_to_session to give it a first message)" };
   }
 
   /** Live children = not dormant / error / archived (finished ones can be stopped to free the slot). */
@@ -824,6 +867,12 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
       "Never run git push and never touch files outside this directory. Writes and commands may need the user's approval; wait for it. A request denied by Maestro policy is final: do not retry it another way.",
       mcp ? `If you cannot go on without information or a decision only the user has, call ask_user (question, optional choices) and wait for the answer; do not use it for things you can find out yourself.` : "",
       mcp ? `When the task is finished, failed or blocked, call the report_result tool of the ${MCP_SERVER_NAME} MCP server once with status and a short summary: that is how your result reaches your parent.` : ""].filter(Boolean).join(" ");
+  }
+  if (s.role === "maestro") {
+    return [head, "You are the Maestro: a cross-project coordinator. You have no file, shell or code tools and no subagents; you act only through the maestro-ai tools.",
+      "list_projects and list_sessions show what exists; start_session opens a chat session in a project (its own agent and model; give it a first message); read_session and send_to_session work only on sessions you started; get_quota shows usage limits (unknown when not reported).",
+      "Do the actual project work by asking the started session, not yourself. Each started session costs quota: start one only when needed and reuse it with send_to_session. ask_user asks the user.",
+      "You are never told when a session needs the user; the user sees that in the UI."].join(" ");
   }
   if (!mcp) return `${head} Work only in ${s.cwd}.`;
   return [head, `Project: ${s.cwd}.`, profile !== "chat" ? "Dev mode: you also have file and shell tools."

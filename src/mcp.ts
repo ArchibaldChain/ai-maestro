@@ -1,7 +1,7 @@
 import type http from "node:http";
 import { MCP_SERVER_NAME } from "./config.ts";
 import type { EventRow, Role, SessionRow, Store } from "./db.ts";
-import type { SessionManager } from "./session-manager.ts";
+import { MAESTRO_PROJECT, type SessionManager } from "./session-manager.ts";
 
 /**
  * The daemon's own MCP server "maestro-ai" (design §2, §5), streamable HTTP at MCP_PATH on the daemon's listeners.
@@ -50,7 +50,8 @@ export const TOOLS: Record<string, ToolDef> = {
   send_to_session: {
     name: "send_to_session",
     description: "Queue a message to a descendant (wakes it if dormant; runs after its current turn).",
-    inputSchema: { type: "object", required: ["session_id", "message"], additionalProperties: false, properties: { ...idArg, message: { type: "string" } } },
+    inputSchema: { type: "object", required: ["session_id", "message"], additionalProperties: false, properties: { ...idArg, message: { type: "string" },
+      wake: { type: "boolean", description: "Maestro role only: must be true to wake a dormant session (costs a resume)" } } },
   },
   stop_session: {
     name: "stop_session",
@@ -70,6 +71,32 @@ export const TOOLS: Record<string, ToolDef> = {
     inputSchema: { type: "object", required: ["query"], additionalProperties: false, properties: {
       query: { type: "string" }, session_id: { type: "string", description: "Limit to yourself or one descendant" },
       limit: { type: "integer", minimum: 1, maximum: 20, description: "Default 5" } } },
+  },
+  list_sessions: {
+    name: "list_sessions",
+    description: "List all sessions across projects: id, project, name, agent, status, needs_input (waiting for the user), one-line goal, mine (you started it).",
+    inputSchema: { type: "object", additionalProperties: false, properties: { project: { type: "string", description: "Only this project (name or id)" } } },
+  },
+  list_projects: {
+    name: "list_projects",
+    description: "List the known projects: id, name, path and how many sessions each has. Projects are created by the user, not by you.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  start_session: {
+    name: "start_session",
+    description: "Start a chat session in a known project (it becomes your child in the tree; no approval needed). It does the project work; you only coordinate. Give it a first message, or send one later with send_to_session.",
+    inputSchema: { type: "object", required: ["project"], additionalProperties: false, properties: {
+      project: { type: "string", description: "Project name or id (list_projects)" },
+      agent: { type: "string", enum: ["claude", "codex"], description: "Default claude" },
+      model: { type: "string", description: "Model id; default: the agent's default" },
+      name: { type: "string", description: "Short unique name in that project (letters, digits, . _ -)" },
+      message: { type: "string", description: "First message for the new session" },
+    } },
+  },
+  get_quota: {
+    name: "get_quota",
+    description: "Usage-limit windows (fraction used, reset time) per agent as last reported by the agent CLIs. 'unknown' when an agent has not reported any yet.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
   },
   ask_user: {
     name: "ask_user",
@@ -95,11 +122,13 @@ export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", 
 export const CHAT_TOOLS_PARENT_APPROVE = [...CHAT_TOOLS, "approve_request"];
 /** Design §5.5 gives workers only report_result; it is silent on workers spawning, so they cannot (no nested spawn in M3 step 1). */
 export const WORKER_TOOLS = ["report_result", "ask_user"];
+/** Maestro role (M4b): coordination tools only; read_session / send_to_session reach only sessions it started (its descendants). */
+export const MAESTRO_TOOLS = ["list_sessions", "list_projects", "start_session", "get_quota", "read_session", "send_to_session", "ask_user"];
 
 export function toolsForRole(role: Role, parentApprove = false): string[] {
   if (role === "chat") return parentApprove ? CHAT_TOOLS_PARENT_APPROVE : CHAT_TOOLS;
   if (role === "worker") return WORKER_TOOLS;
-  return []; // maestro: M4b
+  return MAESTRO_TOOLS;
 }
 
 export class ToolError extends Error {}
@@ -206,6 +235,7 @@ export class McpTools {
         if (typeof args.message !== "string" || !args.message.trim()) throw new ToolError("message required");
         if (args.message.length > 20_000) throw new ToolError("message too long (max 20000 chars)");
         const wasDormant = t.status === "dormant";
+        if (caller.role === "maestro" && wasDormant && args.wake !== true) throw new ToolError("that session is dormant: sending wakes it (a resume costs quota and context). Call again with wake:true if you want that.");
         try { this.manager.sendMessage(t.id, args.message, "tool:send_to_session"); } catch (e: any) { throw new ToolError(e.message); }
         return fitResult({ queued: true, session_id: t.id, status: this.store.getSession(t.id)!.status, ...(wasDormant ? { note: "was dormant: woken (resume)" } : {}) });
       }
@@ -231,6 +261,47 @@ export class McpTools {
         const hits = this.store.search(args.query, { sessionIds: ids, limit });
         const per = Math.max(60, Math.floor((MAX_RESULT - 80) / Math.max(1, hits.length)) - 90);
         return fitResult({ hits: hits.map((h: any) => ({ seq: h.seq, ts: h.ts, session: h.session_name, kind: h.kind, snippet: clip(h.snippet, Math.min(per, 500)) })) });
+      }
+      case "list_projects": {
+        const rows = this.store.listProjects().filter((p) => p.name !== MAESTRO_PROJECT);
+        const counts = new Map<string, number>();
+        for (const x of this.store.listSessions()) counts.set(x.project_id, (counts.get(x.project_id) ?? 0) + 1);
+        const out: any[] = []; let size = 30;
+        for (const p of rows) { const r = { id: p.id, name: p.name, path: p.path, sessions: counts.get(p.id) ?? 0 }; const n = JSON.stringify(r).length + 1; if (size + n > MAX_RESULT - 60) break; out.push(r); size += n; }
+        return fitResult({ projects: out, ...(out.length < rows.length ? { more: rows.length - out.length } : {}) });
+      }
+      case "list_sessions": {
+        let only: string | null = null;
+        if (args.project != null) {
+          const p = this.store.projectByKey(String(args.project));
+          if (!p) throw new ToolError(`unknown project '${args.project}' (list_projects)`);
+          only = p.id;
+        }
+        const all = this.store.listSessions().filter((s) => s.id !== caller.id && s.project_name !== MAESTRO_PROJECT && (!only || s.project_id === only));
+        const mine = new Set(this.store.descendants(caller.id).map((s) => s.id));
+        const out: any[] = []; let size = 30;
+        for (const s of all) {
+          const r = { id: s.id, project: s.project_name, name: s.name, agent: s.agent, ...(s.role === "worker" ? { role: s.worker_role ?? "worker" } : {}), status: s.status,
+            ...(this.needsInput(s.id) ? { needs_input: true } : {}), ...(mine.has(s.id) ? { mine: true } : {}), goal: oneLine(this.store.firstUserText(s.id) ?? "", 70) };
+          const n = JSON.stringify(r).length + 1; if (size + n > MAX_RESULT - 60) break; out.push(r); size += n;
+        }
+        return fitResult({ sessions: out, ...(out.length < all.length ? { more: all.length - out.length } : {}) });
+      }
+      case "start_session": {
+        if (typeof args.project !== "string" || !args.project.trim()) throw new ToolError("project required");
+        if (args.message != null && typeof args.message !== "string") throw new ToolError("message must be a string");
+        if (typeof args.message === "string" && args.message.length > 20_000) throw new ToolError("message too long (max 20000 chars)");
+        try { return fitResult(this.manager.startSession(caller.id, { project: args.project, agent: args.agent, model: args.model, name: args.name, message: args.message })); }
+        catch (e: any) { throw new ToolError(e.message); }
+      }
+      case "get_quota": {
+        const out: Record<string, unknown> = {};
+        for (const agent of this.manager.adapters.keys()) {
+          const q = this.manager.quota[agent];
+          out[agent] = q && q.windows.length ? { windows: q.windows.map((w) => ({ name: w.name, used_pct: Math.round(w.used * 100), ...(w.resetsAt != null ? { resets_at: w.resetsAt } : {}) })),
+            ...(q.status ? { status: q.status } : {}), ...(q.reached ? { limit_reached: q.reached } : {}) } : "unknown";
+        }
+        return fitResult({ quota: out, note: "usage limits as last reported by each CLI during a turn; 'unknown' = nothing reported yet" });
       }
       case "ask_user": {
         const q = typeof args.question === "string" ? args.question.trim() : "";
