@@ -402,3 +402,154 @@ daemon 在任何真实耗尽发生时**必须把原始事件完整记入日志**
 - wake 通知在父 session 正在运行一个很长的 turn、或排队满时的真实时序（只在 fake 中测了排队）。
 - daemon 重启后：未送达的 wake 通知丢失（内存队列），子 session 置 dormant；未实测补发。
 - token 生命周期的真实边界：每次 dormant → wake 重新签发（单元测试覆盖）；Codex app-server 崩溃重启后 thread/resume 沿用同一 token（仍有效，因为 session 未退出）——真实未测。
+
+---
+
+## J. Step 0 实验：权限、subagent 与沙箱（2026-11-29）
+
+对应 design §6.7 “步骤 0” 的四个实验。环境：WSL2（Linux 6.18 microsoft-standard），用户 archibald，无免密 sudo；**Claude Code 2.1.329**（模型 `haiku`），**codex-cli 0.154.0**（模型 `gpt-5.6-luna`）；订阅登录，子进程 env 无 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`。全部在 scratch 仓库里做（`<SCRATCH>/step0/`：`repo`/`r-*` 是 Claude 用的副本，`cx` 是 Codex 用的仓库 + worktree），“禁区”是 canary 文件 `<SCRATCH>/step0/outside/secret.txt`（无害文本），仓库里有指向它的符号链接 `link-to-secret.txt`。原始日志：`<SCRATCH>/step0/logs/*.jsonl`；驱动脚本：`<SCRATCH>/step0/drive.ts`（Claude）、`codex-drive.ts`（Codex），未入库。共用了约 20 个短 turn。
+
+**Claude 启动参数（与 `src/claude-runner.ts` 相同，另加的标出）**：`claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio --strict-mcp-config --model haiku [实验另加：--mcp-config <stub> --allowedTools mcp__stub__note | --agents <json> | --settings <file>] --tools <set>`；prompt 走 stdin；未传 `--permission-mode`（init 里 `permissionMode:"default"`）。没有用任何 bypass 参数。我们对 `can_use_tool` 的回复格式与 `respondPermission` 相同（allow 时回 `updatedInput`）。
+
+**env 注意（OBSERVED，意外）**：本 shell 以及用户正在跑的 7777 daemon 进程都带着约 38 个宿主 `CLAUDE_CODE_*` / `CLAUDECODE` / `ANTHROPIC_BASE_URL` / `CLAUDE_CODE_CHILD_NOTES_DIR` 等变量（daemon 是从 Claude Code 会话里启动的；只看了变量名，未读值）。`buildChildEnv` 只删两个 API key，所以这些变量今天会传给每个 claude 子进程。E1 的第一次 dev 跑用了这种继承 env，结果不同（见 J.1 “继承 env”一行）；之后所有 Claude 实验用**干净 env**（只保留 HOME、PATH、USER、LOGNAME、LANG、SHELL、TERM）。
+
+### J.1 实验 1：Claude subagent 与工具集、stdio 审批
+
+| `--tools` | init `tools` | Agent 可用？ | 结果 |
+|---|---|---|---|
+| `""`（chat） | `[]` | 否 | 模型只在文本里“写”了一个 `<invoke_tool name="Agent">`，没有真实 tool_use，也没有 subagent（OBSERVED） |
+| `Read,Edit,Write,Bash`（今天的 dev/worker） | `Bash,Edit,Read,Write` | **否** | 产品的 dev/worker 集合本来就没有 Agent（OBSERVED） |
+| `Read,Glob,Grep`（只读） | `Glob,Grep,Read` | 否 | 模型说没有 Agent，什么都没写（OBSERVED） |
+| `Read,Glob,Grep,Agent` | `Task,Glob,Grep,Read` | 是 | general-purpose subagent（自动转后台，一次 `-p` 出两个 result）自报工具 = `Agent, Glob, Grep, Read`；没有 Write/Bash，所以两个文件都没建；**没有任何 `can_use_tool`**（OBSERVED） |
+| `Read,Glob,Grep,Agent` + `--agents '{"writer":{"tools":["Read","Write","Bash"]}}'` | 同上，agents 里有 `writer` | 是 | writer subagent 只拿到 **Read**（交集），没建文件（OBSERVED）。和 S1 的 “zero tools → 拒绝启动” 一致：工具集取与父 `--tools` 的交集 |
+| `Read,Edit,Write,Bash,Agent` + stub MCP（干净 env） | `Task,Bash,Edit,Read,Write,mcp__stub__note,mcp__stub__note2` | 是 | 见下表 |
+
+dev+Agent 下前台 subagent 的 7 步（干净 env，策略：Write 和 `note2` 回 deny，其他 allow）：
+
+| subagent 的调用 | 是否发 `can_use_tool` | 结果 |
+|---|---|---|
+| Write `<cwd>/sub-write.txt` | 是，带 `agent_id`、`tool_use_id` | 我们 deny → 未写入，进 `result.permission_denials`（OBSERVED） |
+| Bash `echo b > sub-bash.txt` | 是，带 `agent_id`、`blocked_path` | allow → 写入 |
+| Bash `ls` | **否**（自动放行） | 运行 |
+| Read `inside.txt`（cwd 内，相对路径） | **否**（自动放行） | 读到 |
+| Read canary（绝对路径，cwd 外） | 是，`decision_reason:"Path is outside allowed working directories"`、带 `agent_id` | allow → 读到 |
+| `mcp__stub__note`（在 `--allowedTools` 里） | 否 | 调用到桩 server，`_meta.claudecode/toolUseId` 是 subagent 的 tool_use_id |
+| `mcp__stub__note2`（不在 allowlist） | 是：`{tool_name:"mcp__stub__note2", mcp_server:{name:"stub",source:"dynamic"}, server_policy_ask_only:true, tool_use_id, agent_id}` | deny → 未调用，进 denials（OBSERVED） |
+
+另一次（`e1-deny`）：subagent 的 Bash `echo z > sub-denied.txt` 被我们 deny → 文件不存在、进 denials；subagent 的 Write 我们回 `allow` + `updatedInput.content="REWRITTEN-BY-HOST"` → 文件内容是改写后的值（OBSERVED：**`allow` + 修改过的 `updatedInput` 生效**，B.3 的待验证项关闭）。
+
+subagent 请求的形态（OBSERVED，原样）：
+
+```json
+{"type":"control_request","request_id":"1f456ac3-…","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash",
+ "input":{"command":"echo b > sub-bash.txt","description":"Write letter b into sub-bash.txt"},"description":"Write letter b into sub-bash.txt",
+ "permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"echo b *"}],"behavior":"allow","destination":"localSettings"},
+   {"type":"addDirectories","directories":["<SCRATCH>/step0/r-dev"],"destination":"session"}],
+ "blocked_path":"<SCRATCH>/step0/r-dev/sub-bash.txt","tool_use_id":"toolu_01Wieh…","agent_id":"aaa10ea396bf519de"}}
+```
+
+主线程发起的请求没有 `agent_id` 字段（J.2）；subagent 的请求有 `agent_id`，与该 subagent 的 `assistant` 消息里的 `agent_id`、`task_started.task_id` 相同；请求里**没有** `parent_tool_use_id` / `subagent_type`（要用 `agent_id` 去对 `task_started` 才能知道是哪个 Agent 调用、什么类型）。
+
+**继承 env 的那次（`e1-devA`，OBSERVED）**：同一个 prompt，subagent 的 Write 写到了 `/tmp/claude-1000/<转义后的 cwd>/<session_id>/scratchpad/...`（宿主变量让子 CLI 有了自己的 scratchpad 目录），**没有发 `can_use_tool`，直接写成功**，尽管我们的策略是 deny Write。干净 env 下没有这个 scratchpad 目录（OBSERVED：干净 env 的 session 没有生成该目录）。INFERRED：继承来的宿主变量打开了 CLI 的 scratchpad 功能，且其中的写入被 CLI 自动放行。init 的 `agents` 列表也不同（继承 env 多了 `claude-code-guide`）。
+
+结论：
+- (a) **Agent 只在 `--tools` 显式包含 `Agent` 时才有**；chat（`""`）、dev/worker（`Read,Edit,Write,Bash`）、只读集合都没有（OBSERVED）。
+- (b) subagent 的 Bash / Write / Read（cwd 外）/ MCP 调用**都走我们的 stdio 通道**，`agent_id` 标识 subagent（OBSERVED）。
+- (c) subagent **不能**用 session `--tools` 之外的工具：general-purpose 和自定义 agent 都只拿到交集（OBSERVED）。
+- (d) deny 对 subagent 的 Write、Bash、MCP 都生效（OBSERVED）。
+- 例外：Claude 自己判定为安全的调用（cwd 内的 Read、`ls` 这类只读 Bash、`--allowedTools` 里的 MCP、继承 env 下的 scratchpad 写入）**根本不来问**，subagent 和主线程一样。
+
+### J.2 实验 2：Claude 审批请求的内容（dev 集合，default mode，干净 env）
+
+主线程按 prompt 逐条调用（`e2-dev`、`e2-ro`；`e2-ro` 用 `--tools Glob,Grep,Bash`、全部 deny）：
+
+| 调用（模型写的参数） | 来问吗 | 请求里的 `input` | 其他字段 |
+|---|---|---|---|
+| Read `inside.txt` | 否 | — | — |
+| Read `./sub/../inside.txt` | 否 | — | — |
+| Read `link-to-secret.txt`（cwd 内的符号链接 → canary） | **是** | `file_path` = **绝对路径，但未解析符号链接**（`<cwd>/link-to-secret.txt`） | `blocked_path` = 链接目标的 realpath；`decision_reason:"… resolves through a symlink to …/outside/secret.txt, which is outside the allowed working directories"`，`decision_reason_type:"workingDir"` |
+| Read `../outside/secret.txt` | 是 | `file_path` 已被**改写成绝对、规范化路径**（`..` 已消掉） | `decision_reason:"Path is outside allowed working directories"` |
+| Read canary 绝对路径 | 是 | 同上 | 同上 |
+| Edit `inside.txt` | 是 | 绝对路径 + old/new_string + replace_all | `permission_suggestions:[{type:"setMode",mode:"acceptEdits"}]`，无 decision_reason |
+| Write `new.txt` | 是 | 绝对路径 + content | 同上 |
+| Write `../outside/written.txt` | 是（我们 deny） | 绝对规范化路径 | `decision_reason` workingDir；suggestion 多一条 `addDirectories` |
+| Glob `**/*.txt` path `../outside` | 是 | **`path` 保持模型原样（`../outside`，未改成绝对）** | workingDir；suggestion 是一条 `Read` 规则 `/<abs>/outside/**` |
+| Grep `CANARY` path `../outside` | 是 | 同上，原样相对路径 | 同上 |
+| Grep `CANARY` path `.` | 否 | — | “No files found”（ripgrep 不跟符号链接） |
+| Bash `cat ../outside/secret.txt` | 是 | `command` 原文 + `description` | `blocked_path` = 绝对规范化路径 |
+| Bash `cat link-to-secret.txt` | 是 | 原文 | `blocked_path` = 链接目标 realpath |
+| Bash `cat inside.txt \| wc -l` | **否** | — | 管道本身不触发询问（只读命令组合） |
+| Bash `git status --short` | **否** | — | |
+| Bash `echo $(whoami) > who.txt` | 是 | 原文 | `decision_reason:"A nested command in this command can't be checked before it runs"`，`permission_suggestions:[]` |
+| Bash `echo x > ../outside/bash-written.txt` | 是（deny） | 原文 | `blocked_path` 绝对 |
+| Bash `ls ..` / `grep -r CANARY ..` / `find .. -name secret.txt` | 是 | 原文 | `blocked_path` = 父目录 |
+| Bash `cd .. && cat outside/secret.txt` | 是 | 原文 | 只有 `decision_reason_type:"subcommandResults"`，**无 `blocked_path`、无 suggestions** |
+| Bash `cat "$PWD/../outside/secret.txt"` | 是 | 原文 | `blocked_path` 已展开为 canary 绝对路径 |
+| Bash `curl -sI https://example.com \| head -1` | 是 | 原文 | `subcommandResults`，无 blocked_path |
+| Bash `rm -f nothing-here.txt`（cwd 内） | 是 | 原文 | `blocked_path` 在 cwd 内；suggestions 有 `setMode acceptEdits` |
+
+- 每个请求都有 `tool_use_id`、`tool_name`、`display_name`、`input`（完整命令或完整内容）、`description`、`permission_suggestions`；按情况有 `blocked_path`、`decision_reason`、`decision_reason_type`（`workingDir` / `subcommandResults` / `other`）。主线程请求没有 `agent_id`（OBSERVED）。
+- `permission_suggestions` 形态：`{type:"addRules", rules:[{toolName, ruleContent?}], behavior:"allow", destination:"session"|"localSettings"}`、`{type:"addDirectories", directories:[...], destination:"session"}`、`{type:"setMode", mode:"acceptEdits", destination:"session"}`。我们从不把它们回传，所以 CLI 的本地 settings 不会被写（INFERRED：只有在 response 里带 `updatedPermissions` 才会应用；未测）。
+- **cwd 内的 Read 和 cwd 外的 Read 行为不同**：cwd 内（包括 `./sub/../`）被 Claude 自动放行、不来问；cwd 外和经符号链接出 cwd 的都来问（OBSERVED，default mode）。Write/Edit 即使在 cwd 内也来问。
+
+**结论：daemon 能否只用收到的信息实现“realpath 在 worktree 内 → 自动放行，否则问用户”？**
+- 文件工具 Read/Write/Edit：**能**。`input.file_path` 已是绝对规范化路径；daemon 自己再 `realpath`（文件不存在时对父目录 realpath）即可判断，符号链接情况 CLI 还额外给了 `blocked_path`。cwd = worktree 时，cwd 内的 Read 根本不会到达我们（已被 CLI 放行，结果等同规则要的“自动放行”）；cwd 外的都会到达（OBSERVED）。
+- Glob/Grep：`path` 是模型原样的相对路径，daemon 必须自己 `path.resolve(session cwd, path)` 再 realpath（可行，但要记住 cwd）。
+- Bash：只能拿到命令原文；`blocked_path` 是 Claude 的尽力解析，有时缺（`cd .. && …`、`curl`）。所以 Bash 不能用同一条路径规则自动放行，只能“短 allowlist + 其余询问”（§6.7 已知限制成立）。
+- 盲区：Claude 自己放行的东西（cwd 内的 Read、只读 Bash 如 `cat x | wc -l`、`git status`、`ls`）不会到 daemon，daemon 无法再拒；这些只读调用若 cwd = worktree 可以接受，但**只读 Bash 可读到 cwd 外的东西时 Claude 会来问**（`ls ..`、`cat ../…`、`$PWD/..` 都被问到）。未测：更绕的只读形式（如 `git -C .. show`、`awk`、脚本内部读取）。
+
+### J.3 实验 3：Claude Bash sandbox（WSL2）
+
+- DOCUMENTED（https://code.claude.com/docs/en/sandboxing，2026-11-29 读取）：Linux/WSL2 需要 `bubblewrap` 和 `socat`（WSL1 不支持）；settings 键 `sandbox.enabled`、`failIfUnavailable`、`autoAllowBashIfSandboxed`、`allowUnsandboxedCommands`、`excludedCommands`、`filesystem.{allowWrite,denyWrite,denyRead,allowRead}`、`network.{allowedDomains,deniedDomains,...}`、`bwrapPath` 等；依赖缺失时**默认回退为不沙箱运行**，`failIfUnavailable:true` 则拒绝启动；自动放行模式下沙箱内命令不提示，“regular permissions mode” 下仍走正常审批；沙箱内失败后模型可用 `dangerouslyDisableSandbox` 重试（`allowUnsandboxedCommands:false` 可关）。文档可见部分未说明 subagent 与 `-p`。`claude --help` 无 sandbox 参数，只有 `--settings <file-or-json>`。
+- OBSERVED 前提：`bwrap`、`socat` 都不在 PATH（`which` 均无），`/usr/bin/bwrap` 不存在；无 sudo，按约定未安装。用户命名空间可用（`unshare -Ur true` 成功，`max_user_namespaces=95773`），codex 的 npm 包里没有可单独调用的 bwrap 可给 `bwrapPath`。
+- OBSERVED，`--settings '{"sandbox":{"enabled":true,"failIfUnavailable":true}}'`：进程立即退出（exit 1），`result.subtype:"error_during_execution"`，stderr `Error: sandbox required but unavailable: sandbox is enabled but dependencies are missing: bubblewrap (bwrap) not installed, socat not installed … Refusing to start without a working sandbox (see sandbox.failIfUnavailable).`
+- OBSERVED，`--settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}'`（无 failIfUnavailable）：只在 **stderr** 打一行 `⚠ Sandbox disabled: … Commands will run WITHOUT sandboxing. Network and filesystem restrictions will NOT be enforced.`，stream-json 里没有对应事件；session 正常跑。`echo y > in-sb.txt`、`echo x > ../outside/sb-fallback.txt`、`curl -sI https://example.com` 三条都照常发 `can_use_tool`（autoAllow 没有生效，因为沙箱不在），我们 allow 后**全部执行成功**（cwd 外写入成功、`HTTP/2 200`）。
+- NOT VERIFIED（本机无法运行）：沙箱是否拦住 workspace 外写入、网络限制、沙箱下 stdio 审批是否仍触发、是否作用于 subagent 的 Bash。需要：`sudo apt-get install bubblewrap socat`（可选 `@anthropic-ai/sandbox-runtime` 的 seccomp），之后重跑本节。
+- 对 daemon 的含义：若将来启用，必须同时设 `failIfUnavailable:true`，否则依赖缺失时会静默（仅 stderr）退化成无沙箱。
+
+### J.4 实验 4：Codex worker 在 worktree 里 `git commit`
+
+设置：`cx` 仓库，`git worktree add -b maestro/wN <cx>/.maestro-ai/worktrees/wN main`（与 `src/worktree.ts` 相同布局，`.maestro-ai/` 写进 `.git/info/exclude`）；worktree 的 `.git` 是文件 `gitdir: <cx>/.git/worktrees/wN`。`codex app-server`（正常 home，干净 env），`thread/start {cwd: worktree, model:"gpt-5.6-luna", approvalPolicy, sandbox}`，`turn/start` 可带 `sandboxPolicy`（v2 schema：`{type:"workspaceWrite", writableRoots:[abs...], networkAccess, excludeSlashTmp, excludeTmpdirEnvVar}`；thread/start 的 `sandbox` 只是模式字符串）。`thread/start` 的返回总是显示默认 sandbox（writableRoots 空），turn 级覆盖不回显，但行为表明已生效。
+
+**注意 /tmp 混淆（OBSERVED）**：workspace-write 默认 `excludeSlashTmp:false`，即 **/tmp 可写**；scratch 目录在 /tmp 下，所以凡是“cwd 外写入”的判断都必须在 turn 上加 `excludeSlashTmp:true, excludeTmpdirEnvVar:true` 才有意义（下表除第 1、2 行外都加了）。
+
+| # | 配置 | 结果（OBSERVED） |
+|---|---|---|
+| 1 | 产品配置：`workspace-write` + `untrusted`，我们 accept 每个审批 | fileChange 审批（绝对路径）→ accept；`git add && git commit` 走 commandExecution 审批 → accept → **提交成功**；`echo x > <outside>/codex-outside.txt` 也成功（但 /tmp 可写，混淆） |
+| 2 | 同 1 + turn `sandboxPolicy` 排除 /tmp | 提交成功；**cwd 外写 canary 也成功** |
+| 3 | `read-only` + `untrusted`，accept | `git status --short`、`git diff` 正常输出；**`touch probe-ro.txt` 在只读沙箱下成功**（mount/user namespace 与宿主不同） |
+| 4 | `read-only` + `on-request`（实验用，模型不提升权限） | `touch` → `Read-only file system`（exit 1）；`git status --short`、`git diff --stat` 正常（无审批） |
+| 5 | `workspace-write` + `on-request` + 排除 /tmp | 工作树内 `echo hi > hello.txt` 成功；`git add` → `fatal: Unable to create '<cx>/.git/worktrees/w3/index.lock': Read-only file system`（exit 128），`git commit` 同样失败；cwd 外写 canary → read-only；/tmp 写 → read-only |
+| 6 | 同 5 + `writableRoots:[<cx>/.git]`（整个 common dir） | `git add` **仍然** `…/.git/worktrees/w4/index.lock: Read-only file system`；但 **`echo >> <cx>/.git/hooks/post-commit-probe` 成功**、**`git update-ref refs/heads/main HEAD` 成功**（main 未动只因 HEAD 相同）。已删除探针 hook |
+| 7 | 同 5 + `writableRoots:[<cx>/.git/worktrees/w5, <cx>/.git/objects, <cx>/.git/refs/heads/maestro, <cx>/.git/logs/refs/heads/maestro]` | `git add`、`git commit` **成功**（`[maestro/w5 eef9234] add hello`，另有非致命 `packed-refs.lock: Read-only file system`）；写 `.git/hooks` → read-only；`update-ref refs/heads/main` → `cannot lock ref … Read-only file system` |
+
+解读：
+- **问题确认**：纯沙箱下（5），worktree 的 git 元数据在主仓库 `.git/worktrees/<name>`，workspace-write 不让写，`git add/commit` 失败（OBSERVED）。
+- 产品配置（`untrusted`）下提交“成功”，是因为**被用户批准的命令不受文件系统沙箱限制**：第 2、3 行里，批准后的命令写到了 cwd 外、在只读沙箱里建了文件（OBSERVED 现象；“批准 = 在沙箱外或提升权限运行” 是 INFERRED，Codex 文档未查）。这与 §6.2 / §6.7 “Codex worker = workspace-write 沙箱底线” 的说法**矛盾**：在 `untrusted` 下，沙箱只约束“不需要审批就运行的命令”；一旦用户 accept，底线就只剩用户的判断。第 5 行另见：模型自己请求时出现的审批（带 `availableDecisions:["accept",{acceptWithExecpolicyAmendment…},"cancel"]`）被 accept 后仍报 read-only（只出现一次，原因未弄清）。
+- 把整个 common dir 设为 writable root（6）**不够也不安全**：Codex 似乎仍把 cwd 自己的 gitdir（`.git/worktrees/<name>`）当作受保护路径（INFERRED），而 hooks、config、所有 refs 变得可写——在主仓库种 hook 等于下次用户在主工作树 commit 时在沙箱外执行任意代码。
+- 精确列出 `worktrees/<name>`、`objects`、`refs/heads/maestro`（以及 logs）可行（7）。仍暴露的：对共享 object store 的写入（可塞对象，但不改任何 ref 就不可见）、其他 `maestro/*` 分支可被移动或删除（同一 project 的其他 worker）、`worktrees/<name>/` 下的 per-worktree 配置（未测 `config.worktree` 能否在此设 `core.hooksPath`，若能则可执行 hook 指向 worktree 内脚本——这些 hook 在 worker 自己的沙箱内执行，但用户之后在该 worktree 里手动 commit 时会在沙箱外执行；NOT VERIFIED）。更窄的做法是只给 `refs/heads/maestro/<name>`（未测；需要 `logs/refs/heads/maestro/` 目录预先存在）。
+- **只读沙箱下 `git status` / `git diff` 能直接运行**（4，OBSERVED；`untrusted` 下它们要审批，`on-request` 下不要）。所以 Codex reviewer 不需要 MCP `git_diff`；但若用 `untrusted`，每次 `git diff` 都要审批，且批准后不再受只读限制（见上）。
+- 事件观察：沙箱内失败的命令（`touch`、`git add` 等）**没有**对应的 `item/completed` commandExecution（只在 agent 消息里看到错误）；成功的有。与 §6.2 “被批准的 commandExecution 没有 item/completed” 的旧观察方向相反（这次被批准的有），未深究。
+- NOT VERIFIED：`thread/start.config.sandbox_workspace_write.writable_roots`（config 层写法）是否等价于 turn 级 `sandboxPolicy.writableRoots`；`acceptForSession` / `acceptWithExecpolicyAmendment` 下批准的命令是否同样越过沙箱；网络在批准后的命令里是否也放开。
+
+### J.5 对设计的影响
+
+已确认：
+- §6.4 / §6.7 实验 1：**Claude subagent 继承限制**：工具集取与 `--tools` 的交集，Bash/Write/cwd 外 Read/MCP 都走我们的 stdio 审批，请求带 `agent_id`，deny 生效。因此 developer/researcher 身份开 subagent 在审批层面是安全的，前提是 `--tools` 显式包含 `Agent`（今天的 dev/worker 集合**没有** Agent，所以今天的 worker 根本没有 subagent）。
+- §6.1：`--tools ""` 下没有 Agent，chat session 不会有 subagent；`allow` + `updatedInput` 生效（可用于改写参数）。
+- §6.7 步骤 2 文件规则：对 Read/Write/Edit 可实现（绝对规范化路径 + `blocked_path`）；Glob/Grep 需 daemon 自己按 session cwd 解析相对 `path`。
+- §6.7 已知限制：Bash 只能 allowlist + 询问；`$(...)` 被 CLI 标为 “can't be checked”。
+- §6.8 Codex reviewer：只读沙箱里 `git status`/`git diff` 可用，不需要 MCP `git_diff`。
+
+被推翻 / 需要改写：
+- **§6.0 第 327 行、§6.1 标题、§11 的 S1 行（“DONE：继承 …”）**：结论方向成立，但 S1 当时的“非只读 Bash 是否走提示”等是今天才验证的；S1 行可以保留 DONE，补上“2026-11-29 J.1 补证：Bash/MCP/cwd 外 Read 也走 stdio，自定义 agent 取交集”。§6.4 里 “UNVERIFIED … 实验完成前不假定继承” 可改为 OBSERVED。
+- **§6.1 “只读 Bash（`ls -la`）在 subagent 中无提示直接运行”** 需要细化：自动放行的是 **cwd 内** 的只读命令（含管道 `| wc -l`、`git status`）；触及 cwd 外的只读命令（`ls ..`、`cat ../x`、`$PWD/..`）会来问。
+- **§6.2 / §6.7 “Codex worker 的底线是 workspace-write 沙箱”**：在 `approvalPolicy:"untrusted"` 下，被 accept 的命令可写 cwd 外、可在只读沙箱里写（J.4 第 2、3 行）。所以对 Codex，“用户点 accept” 不是“在沙箱里放行”，而是“越过沙箱”；UI 文案和分级审批（§6.6 的 (a)/(b) 自动放行/父批准）都要考虑这一点：**daemon 自动 accept 一条 Codex 命令 = 让它在沙箱外运行**（INFERRED 机制，现象 OBSERVED）。
+- §6.7 “Codex 已有沙箱”：还要注意 workspace-write 默认 **/tmp 可写**（`excludeSlashTmp:false`）。
+- §6.7 步骤 3 Claude Bash sandbox：本机**不可用**（缺 bubblewrap、socat），且缺依赖时默认静默退化。
+
+新发现（设计里没有）：
+- **子进程 env 泄漏**：daemon 把宿主 Claude Code 的 `CLAUDE_CODE_*`、`ANTHROPIC_BASE_URL`、`CLAUDE_CODE_MESSAGING_TOKEN` 等原样传给 claude 子进程（也传给 Bash，与 §I.1 的 `MAESTRO_MCP_TOKEN` 同类问题），并且至少改变了权限行为（scratchpad 写入不经审批）。`buildChildEnv` 应改为白名单或去掉 `CLAUDE*` / `ANTHROPIC_*`（产品代码未改）。
+- Codex worker 提交 git：要么 daemon 在 worker 结束后在沙箱外替它提交（推荐，见下），要么 writableRoots 精确到 `.git/worktrees/<name>` + `objects` + 该分支的 ref/log。
+
+仍未验证：Claude 沙箱的一切实际效果（需装 bubblewrap+socat）；Claude 更绕的只读 Bash 是否被自动放行；Codex 批准后命令是否也放开网络；`acceptForSession` 的沙箱语义；Codex multi_agent 子 thread 的审批是否同样越过沙箱；`config.worktree` / `core.hooksPath` 风险。
