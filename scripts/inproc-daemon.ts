@@ -16,7 +16,8 @@ export async function startDaemon(o: { dataDir: string; port?: number; env?: Rec
   const store = new Store(cfg.dbPath);
   const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg.claudeBin, codexBin: cfg.codexBin,
     defaultModel: cfg.defaultModel, defaultModels: { codex: cfg.codexDefaultModel }, idleMs: cfg.idleMinutes * 60_000,
-    maxRunning: cfg.maxRunning, mcpUrl: `http://127.0.0.1:${port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren });
+    maxRunning: cfg.maxRunning, mcpUrl: `http://127.0.0.1:${port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren,
+    parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000 });
   const srv = http.createServer(createHandler({ store, manager, token }));
   srv.requestTimeout = 0;
   await new Promise<void>((r, j) => { srv.once("error", j); srv.listen(port, "127.0.0.1", () => r()); });
