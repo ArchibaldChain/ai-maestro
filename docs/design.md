@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-29（十五）：记录 subagent 的用途、权限继承与策略（DECIDED，除标明 UNVERIFIED 处）。(1) subagent 是 CLI 内部的助手，有自己的上下文窗口：session 交给它一个聚焦任务（搜索、并行探索），只拿回摘要，用来省主上下文并做并行；它不在我们 DB 里、没有 session 身份，我们只读展示其活动；需要独立审批、独立模型、或在树上可见/可管理的工作，用 sub-session，不用 subagent。(2) 继承：Codex subagent 继承 session 的 deny profile 与审批策略（OBSERVED，S5c）；Claude **UNVERIFIED**——subagent 的工具调用（尤其 Bash）是否走我们的 stdio 审批、能否绕过 session 的 `--tools` 限制未验证；一次真实 dev mode session（haiku）的 UI 出现过 "Subagent activity"，所以 Claude subagent 至少在 dev mode 会出现，chat（`--tools ""`）下是否出现未检查。(3) 策略：chat 不需要 subagent（无工具）；developer / researcher 保持开启，但须先由实验确认继承审批与限制；受限身份（reviewer、tester）subagent 关闭直到继承被验证（Codex：feature flag；Claude：不提供 Agent 工具）；实验完成前，不得假定 Claude subagent 继承限制。(4) §6.7 步骤 0 的实验 4（Claude subagent Bash/审批继承）改为**最先做**的实验，并扩展为含各 `--tools` 集合下 Agent 是否可用、subagent 能否使用 session 被拒的工具。§6.4、§6.7、§6.8 同步更新。本条只改文档。
 > 变更记录：2026-11-29（十四）：解决 §5.5 与 §12 想法的冲突（DECIDED）：**chat session 永远不给代码读取工具**，§5.5 不变；要理解代码就派生只读 worker 并取其报告（代价：简单问题也多一个 session / 延迟 / 额度，已接受）；§12 的只读 `git_diff` / 路径受限读取工具改为仅可用于 worker 身份。新增 §6.8「Worker 身份（worker role）」（DECIDED 方向，**未实现**，排在后期 M4+，晚于分级审批与能力模型）：按 `spawn_subsession` 可选参数 `worker_role` 选命名能力包（developer / reviewer / tester / researcher），建立在 §6.7 能力模型之上，与 `session.role`（session 种类）分开存放；鼓励跨 vendor 评审。术语决定：worker 永远指 sub-session（我们的 DB 行、树上可见、自有 MCP 身份与工具 profile），CLI 内部 subagent（Claude Agent 工具、Codex multi_agent）不是 worker（§6.4 补充）。§6.4、§11、§12 同步更新。本条只改文档。
 > 变更记录：2026-11-29（十三）：新增 §6.7「运行身份、沙箱现状与限制/沙箱计划」，记录现状事实（daemon 与子进程以普通 OS 用户运行、Claude 无 OS 沙箱、内置工具与 MCP 工具的归属）、能力（capability）胶水层方向（已决定，未实现）、限制与沙箱的分步计划（顺序已决定，具体规则待步骤 0 实验后定）；§11 M3 第 2 步加指针；§12 新增一组未决想法（均不承诺）。本条只改文档，不涉及代码。
 > 变更记录：2026-11-28（十二）：M3 第 1 步落地（§11 M3 状态）。产品决定：**用户手动建的 session 只能是 chat**；worker 只由 session 经 `spawn_subsession` 创建（`POST /api/sessions` 对 role≠chat 返回 400；UI 去掉 Role 选择；Codex 默认 chat，无 dev mode）。daemon 自带 MCP server `maestro-ai`：streamable HTTP `POST /mcp`（与 Web UI 同一监听地址），**每 session 一个 bearer token**（内存中，进程/thread 启动时签发、退出时作废；与 UI token 互不通用）；Claude 经 `--mcp-config` 文件里的 `${MAESTRO_MCP_TOKEN}` 占位 + 子进程 env 传入，Codex 经 thread 级 `mcp_servers.<name>.http_headers`。工具按角色分配：chat = spawn_subsession / list_children / read_session / send_to_session / stop_session / search_history；worker = report_result（worker 不能再派生，§5.5 未授权）。目标 session 一律按 parent 链校验为调用者的后代。worktree：`<project>/.maestro-ai/worktrees/<name>`，分支 `maestro/<name>`，`.maestro-ai/` 写入 `.git/info/exclude`。schema v3：`session.report`、`session.branch`。上限 `MAESTRO_MAX_DEPTH`（默认 2）、`MAESTRO_MAX_CHILDREN`（默认 8 个活子 session）。停止策略：停父默认只停父（子继续跑），UI 另有 "Stop with N sub-sessions"（`POST /stop {cascade:true}`）；`stop_session` 总是连同目标的后代一起停。分级审批（§6.6）推迟到 M3 第 2 步。§2、§3.2、§4、§5.1、§5.4、§5.5、§6.2、§6.6、§9、§11 同步更新；实跑记录见 m0-results.md I。
@@ -340,11 +341,13 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 
 ### 6.4 Subagent 策略
 
-- 内置 subagent 在父进程内运行，继承父的限制（S1/S2），不能单独对话、不能单独停止。
+- **用途（DECIDED）**：subagent 是 CLI 内部的助手，有自己的上下文窗口。session 把一个聚焦任务（搜索、并行探索）交给它，只拿回摘要：省主上下文，并允许并行。它不在我们 DB 里、没有 session 身份，我们只读展示其活动。若任务需要自己的审批、自己的模型，或要在树上可见/可管理，用 sub-session，不用 subagent。
+- 内置 subagent 在父进程内运行，不能单独对话、不能单独停止。继承：Codex subagent 继承 session 的 deny profile 与审批策略（**OBSERVED**，S5c；S2 同）。Claude：S1 曾在一个窄场景观察到继承（Write 走 stdio 提示、deny 有效），但 subagent 的 Bash 是否走我们的 stdio 审批、能否绕过 session 的 `--tools` 限制仍 **UNVERIFIED**；一次真实 dev mode session（haiku）的 UI 出现过 "Subagent activity"，说明 Claude subagent 至少在 dev mode 会出现，chat（`--tools ""`）下是否出现未检查。**实验完成前，不假定 Claude subagent 继承限制。**
+- **策略（DECIDED）**：chat session 不需要 subagent（无工具）。developer 与 researcher 身份保持 subagent 开启，但只在实验（§6.7 步骤 0 的实验 1）确认其继承审批与限制之后。受限身份（reviewer、tester）：subagent 关闭，直到继承被验证（Codex：关 feature flag；Claude：不提供 Agent 工具）。
 - 我们不单独管理它们。控制手段只有两个：(a) 不想要时，从 session 的工具集里去掉 Agent 工具；(b) UI 只读展示——Claude 用 stream 中的 `parent_tool_use_id` / task 事件分组；Codex 的 subagent 事件在 `exec --json` 中不可见，在 app-server 中未验证。
 - 任何需要单独管理、对话、停止、改权限的工作，一律用 `spawn_subsession`（可见 session，受 §5.4 工具管理）。
 - **术语（DECIDED）**：本文的 **worker** 永远指 **sub-session**——我们 DB 里的一行、在 UI 树上可见、有自己的 MCP 身份与工具 profile。CLI 内部的 **subagent**（Claude 的 Agent 工具、Codex 的 multi_agent）**不是 worker**：它们不可见（只读展示）、不能单独管理，并继承所属 session 的 profile（Codex 的继承在 S5c 中为 OBSERVED；Claude subagent 的 Bash 是否走我们的 stdio 审批 UNVERIFIED，见下一条与 §6.7 步骤 0）。Worker 身份（§6.8）只作用于 worker sub-session，不作用于 CLI subagent。
-- 未验证：Claude subagent 的 Bash 是否走 stdio approval（只读 `ls` 已知无提示直接运行，其余未测）；`allow` + `updatedInput` 是否生效。
+- 未验证（**UNVERIFIED**）：Claude subagent 的 Bash 是否走 stdio approval（只读 `ls` 已知无提示直接运行，其余未测）；各 `--tools` 集合下 Agent 是否可用、subagent 能否使用 session 被拒的工具（均为 §6.7 步骤 0 的实验 1）；`allow` + `updatedInput` 是否生效。
 
 ### 6.5 allowlist 与 UI 可见性
 
@@ -387,17 +390,17 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 
 原则：**沙箱 = 由内核强制的底线；审批规则 = 决定“谁被询问”的策略。两者都需要。**
 
-- **步骤 0：四个小实验**（一个 subagent，不写产品代码），都是 **UNVERIFIED** 直到做完：
-  1. Claude 的 stdio 权限请求里，Read/Edit/Write/Bash 各带什么内容（是否有完整路径）；cwd 之外的读取是会来问我们，还是被自动放行。
-  2. Claude 的 Bash sandbox 能否在 WSL2 + headless stream-json 模式下运行，是否真的拦住 workspace 之外的写入和网络，以及审批是否仍然工作。
-  3. Codex worker 能否在 worktree 里 `git commit`（worktree 的 git 数据在主 `.git` 中，沙箱可能拦截）。
-  4. Claude subagent 的 Bash 是否走我们的 stdio 审批（§6.4 已列为未验证）。
+- **步骤 0：四个小实验**（一个 subagent，不写产品代码），都是 **UNVERIFIED** 直到做完。**顺序已决定：原实验 4 现为实验 1，最先做**（它决定 §6.4 的 subagent 策略与 §6.8 受限身份能否开 subagent）：
+  1. （原 4，**最先做**）Claude subagent 的 Bash/工具调用是否走我们的 stdio 审批（§6.4 已列为未验证）；并检查：各 `--tools` 集合（含 chat 的 `--tools ""`、reviewer 类只读集合、dev）下 Agent 工具是否可用；subagent 能否使用 session 被拒的工具（绕过 `--tools` 限制）。
+  2. （原 1）Claude 的 stdio 权限请求里，Read/Edit/Write/Bash 各带什么内容（是否有完整路径）；cwd 之外的读取是会来问我们，还是被自动放行。
+  3. （原 2）Claude 的 Bash sandbox 能否在 WSL2 + headless stream-json 模式下运行，是否真的拦住 workspace 之外的写入和网络，以及审批是否仍然工作。
+  4. （原 3）Codex worker 能否在 worktree 里 `git commit`（worktree 的 git 数据在主 `.git` 中，沙箱可能拦截）。
 - **步骤 1：能力模型 + daemon 内的确定性判定函数**。输入：角色、工具、规范化后的路径/命令；输出：`allow` / `ask-parent` / `ask-user` / `deny`；配合 `allow_rule` 表（§6.5）。判定归 daemon，不归 LLM（§6.6）。
 - **步骤 2：规则**。
   - 文件工具：仅当路径的 realpath（解析 `..` 与符号链接）落在该 session 的 worktree 内才自动放行，否则问用户。
   - Bash：只对一个很短的 allowlist（如 `git status`、`npm test`）自动放行；含管道、重定向、`$()`、子 shell 的一律询问。
   - 永远拒绝或仅用户可批：`~/.ssh`、`~/.claude`、`~/.codex`、`~/.maestro-ai`（含 token）、`git push`、联网、安装依赖、worktree 之外的删除、project 目录之外的任何访问。
-- **步骤 3：沙箱**。Codex 已有。Claude 的 Bash sandbox 只有在实验 2 证明可用时才启用；否则 Bash 保持 allowlist + 询问。
+- **步骤 3：沙箱**。Codex 已有。Claude 的 Bash sandbox 只有在实验 3（原实验 2）证明可用时才启用；否则 Bash 保持 allowlist + 询问。
 - **步骤 4：父批准级与 UI**（§6.6 的 (b) 级：父可批准大部分请求，(c) 仅用户级保持不变）。
 
 **已知限制**：路径检查对文件工具是可靠的；但 Bash 是自由文本，**单靠规则无法做到安全**（引号、变量展开、脚本内部调用等都能绕过模式匹配）。所以对 Bash，规则只是减少打扰的策略，真正的底线只能来自 OS 级沙箱（或更低权限的 OS 用户，见 §12）；在这些落地前，Bash 的安全依赖“询问用户”。
@@ -425,6 +428,7 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - Codex reviewer：用只读沙箱（read-only sandbox）；是否需要同样的 `git_diff` MCP 取决于只读沙箱下 `git diff` 能否直接运行。
 - tester：Bash 走 allowlist + 询问（§6.5 / §6.6）；Bash 单靠规则不安全（§6.7 已知限制），真正底线仍要靠 OS 沙箱。
 - researcher 的 web 能力属“仅用户”级（§6.6），默认关。
+- **subagent 策略（DECIDED，详见 §6.4）**：developer / researcher 保持 CLI subagent 开启，但须先由 §6.7 步骤 0 实验 1 确认继承；**reviewer、tester：subagent 关闭**，直到继承被验证（Codex：feature flag；Claude：不提供 Agent 工具）。
 
 **跨 vendor 评审（鼓励）**：例如 Claude 写的代码交给 Codex 评审。因为 agent / model 在 session 创建时就固定，每个 worker 本来就能选不同 vendor，所以这天然成立，不需要额外机制。
 
