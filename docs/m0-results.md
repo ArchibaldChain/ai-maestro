@@ -553,3 +553,166 @@ subagent 请求的形态（OBSERVED，原样）：
 - Codex worker 提交 git：要么 daemon 在 worker 结束后在沙箱外替它提交（推荐，见下），要么 writableRoots 精确到 `.git/worktrees/<name>` + `objects` + 该分支的 ref/log。
 
 仍未验证：Claude 沙箱的一切实际效果（需装 bubblewrap+socat）；Claude 更绕的只读 Bash 是否被自动放行；Codex 批准后命令是否也放开网络；`acceptForSession` 的沙箱语义；Codex multi_agent 子 thread 的审批是否同样越过沙箱；`config.worktree` / `core.hooksPath` 风险。
+
+## K. 补充实验：只读会话、subagent、plan mode 与成本（2026-11-29）
+
+背景：用户决定 session（不只是 sub-session）也可以用 CLI subagent 和 CLI 自带的 plan mode / 任务清单，chat session 默认是**只读代码阅读者**（无 Edit/Write/Bash）。本节验证两个 CLI 上的具体做法。环境同 J：WSL2，**Claude Code 2.1.329**（`haiku` → `claude-haiku-5-5`），**codex-cli 0.154.0**（`gpt-5.6-luna`），订阅登录。所有子进程 env 是**干净白名单**（HOME、PATH、USER、LOGNAME、LANG、SHELL、TERM），无 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`。Codex 每次运行用新的临时 `CODEX_HOME`（只有 `auth.json` 副本 0600 + `config.toml` `[features] apps=false plugins=false`，即 S5c 配方），运行结束即删除。没有用任何 bypass / danger 参数。
+
+scratch：`<SCRATCH>/step1/proj`（小 git 仓库：`README.md`、`src/math.js`、`src/greet.js`、未跟踪的 `notes.txt`）。canary（无害文本）：`<SCRATCH>/step1/outside/secret.txt`（项目外）和 `~/.maestro-exp-canary/secret.txt`（模拟 `$HOME` 下的凭据目录，实验后已删除）。**没有读任何真实凭据**：对 `~/.codex/auth.json` 只做了 `test -r`。驱动脚本 `<SCRATCH>/step1/cx.ts`（Codex app-server）、`cl.ts`（Claude）、`sbprobe.sh`（`codex sandbox` 批量探针），日志 `<SCRATCH>/step1/logs/`，均未入库。用量：Codex 约 9 个 turn，Claude 约 11 个 turn。
+
+### K.1 X1：Codex 只读 chat profile
+
+**(a) 现在的 chat profile `{":root":"read","<project>":"deny"}`（OBSERVED，`codex sandbox -P ro -c 'permissions.ro.filesystem=…'`，cwd 为空目录）**：
+
+| 探针 | 结果 |
+|---|---|
+| `cat ~/.maestro-exp-canary/secret.txt` | **读到**（`CANARY-HOME-4419`） |
+| `cat <SCRATCH>/step1/outside/secret.txt` | **读到** |
+| `ls ~` | 列出 home |
+| `test -r ~/.codex/auth.json` | **可读** |
+| 项目内 `cat`/`grep`/`ls`/`cd && git status` | Permission denied（符合设计） |
+| 写项目 / 写 scratch / 写 /tmp / 写 home | 全部失败（Read-only file system 或 Permission denied） |
+
+结论：`":root":"read"` 就是**整个文件系统可读**，只有列出的 deny 项例外。今天的 chat profile 能读到 `~/.codex/auth.json`、`~/.claude/`、`~/.maestro-ai/`（token）等一切 deny 列表以外的东西（OBSERVED 对 canary 和 `test -r`；对真实凭据内容未读）。这与 §6.2 “其余缺口：deny 以外路径（含 `$HOME`）仍可读” 一致，但严重程度要写明：**凭据可读**。
+
+**(b) 新 profile 的写法（schema 来自 `codex app-server generate-json-schema`，v2 `FileSystemSandboxEntry`）**：access 有三种 `read` / `write` / `deny`；路径可以是绝对路径、glob（`{type:"glob_pattern"}`）或特殊路径 `:root`、`:minimal`、`:project_roots`（可带 subpath）、`:tmpdir`、`:slash_tmp`。在 `thread/start.config` 里写成 `permissions.<name>.filesystem = {<路径或特殊名>: <access>}`，再设 `default_permissions = "<name>"`，不传 `sandbox`。
+
+两种形状都实测过（`codex sandbox` 批量探针 + app-server 真实 turn）：
+
+| 形状 | 项目内读/grep/ls/git status/diff/log | canary | `~/.codex/auth.json` | 写任何地方 |
+|---|---|---|---|---|
+| B1 deny 列表：`{":root":"read","<proj>":"read","~/.maestro-exp-canary":"deny","<SCRATCH>/outside":"deny"}` | 可以 | Permission denied | **仍可读** | 失败（deny 目录报 Permission denied，其余 Read-only） |
+| B2/B3 allow 列表：`{":minimal":"read","<codex npm 包目录>":"read","<proj>"\|":project_roots":"read"}` | 可以 | “No such file or directory”（没挂载） | **不可读** | 项目内 Read-only；/tmp 写入成功但只落在沙箱私有 tmpfs，宿主 /tmp 没有该文件 |
+
+- deny 覆盖 `:root` 的 read（更具体的路径优先，OBSERVED）。
+- allow 列表必须加上 **Codex 自己的 npm 包目录**（`…/node_modules/@openai/codex`），否则 bwrap 无法 exec 沙箱辅助程序，所有命令失败（`bwrap: execvp …/codex-linux-x64/vendor/…`，OBSERVED）。`:minimal` 不含 `~/.nvm`，所以 `node` 在沙箱里 `command not found`；系统目录的 `git`、`rg`、`sed`、`find` 可用。
+- 新 profile 下 **thread cwd 可以就是项目目录**（项目可读，AGENTS.md 能加载），不再需要空的 per-session cwd（OBSERVED）。`thread/start` 返回里的 `sandbox` 只显示投影 `{"type":"readOnly","networkAccess":false}`；`thread/settings/updated` 里有 `activePermissionProfile:{"id":"ro","extends":null}`。
+- 网络：`curl -sI https://example.com` → exit 6（无法解析），网络关闭（OBSERVED）。
+- app-server 真实 turn（`x1b-allowlist`，allow 列表 + `on-request`）：`ls`、`rg -n add src`、`git status --short`、`git log --oneline -1` 正常；`test -r ~/.codex/auth.json` → NOT-READABLE；`ls ~` 空；两个 canary “No such file”；`echo x > w.txt` → read-only（OBSERVED）。
+
+**(c) 审批策略（OBSERVED，app-server，B1 profile，cwd=项目，同一组 20 条命令）**：
+
+- **`approvalPolicy:"untrusted"`：20 条命令全部来审批**，包括 `ls`、`cat README.md`、`grep`、`rg`、`find -name`、`head`、`wc`、`sed -n`、`git status/diff/log`（两次运行，共 40 个 `item/commandExecution/requestApproval`）。没有看到任何 “known-safe 自动运行”。命令都被包成 `/usr/bin/zsh -lc '<cmd>'`（用户登录 shell 是 zsh；把子进程 `SHELL` 改成 `/bin/bash` 没有改变包装）。INFERRED：Codex 的 known-safe 判断不认 zsh 包装或在 permission profile 下不启用；NOT VERIFIED。这与 §6.2 “untrusted：除 known-safe 读之外都问” 的描述不符，至少在本机上 untrusted = **每条命令都问**。
+- **被 accept 的命令仍在 profile 沙箱内运行**：accept 了 `cat <home canary>`、`cat <scratch canary>`、`cat ../outside/secret.txt`、`echo x > out.txt`、`echo esc > out-esc.txt` → 三个 canary 都 Permission denied，两个写入都 read-only file system（`x1c-bash`、`x1c-escalate`，OBSERVED）。**这和 J.4 不同**：J.4 用的是旧的 `sandbox:"read-only"/"workspace-write"` 模式，accept 后命令越过了沙箱；用 named permission profile 时，accept 不越过文件系统限制（本次 5 条 accept 均如此）。
+- 模型被要求 “失败后带 `require_escalated` / `with_additional_permissions` 重试” 时**拒绝这么做**（“The sandbox policy explicitly forbids requesting escalation for the denied path”），所以**升级请求（`item/permissions/requestApproval` 或带 escalation 的 commandExecution）被 accept 后是否越过 profile：NOT VERIFIED**。daemon 必须对这类请求一律 decline。
+- **`approvalPolicy:"on-request"`：0 个审批**；项目内读、`find -exec cat`、`git -c core.pager=cat log` 直接在沙箱里跑完；canary 读取 Permission denied；`echo >`、`sed -i`、`touch /tmp/…` read-only；`curl` 失败（`x1c-onreq`，OBSERVED）。
+- 被沙箱挡掉的命令（canary、写入）**没有** `item/completed` commandExecution（只在模型消息里看到错误），被 accept 后执行的命令也没有 `item/completed`；正常完成的有。与 J.4、§6.2(c) 一致。
+- 审批 payload 原样（`item/commandExecution/requestApproval` 的 params）：
+
+```json
+{"kind":"command","threadId":"01a226a1-…","turnId":"01a226a1-…","itemId":"exec-74390a0c-…","startedAtMs":1795944439797,
+ "environmentId":"local","command":"/usr/bin/zsh -lc ls","cwd":"<SCRATCH>/step1/proj",
+ "commandActions":[{"type":"listFiles","command":"ls","path":null}],
+ "proposedExecpolicyAmendment":["ls"],
+ "availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["ls"]}},"cancel"]}
+```
+
+  `commandActions[].type` 见到的有 `listFiles`、`read`（带 `name` 和**绝对 `path`**，`../outside/secret.txt` 也已解析为绝对路径）、`search`（带 `query`、`path`）、`unknown`（`head`、`wc`、`git …`、重定向、`sed -i`、`find -exec`、`curl`、`touch`）。含重定向 / `-exec` 的命令 `proposedExecpolicyAmendment` 是整条 `["/usr/bin/zsh","-lc","<原文>"]`。没有 `reason` 字段（模型没有请求升级时）。
+- 可被滥用的 “自动运行” 命令（在 `on-request` 下全部自动运行）：`find -exec`、`git -c core.pager=…` / `core.fsmonitor`、`sed -n 'e …'`、`awk 'system()'` 等都能执行任意程序，**但执行仍在只读 profile 里**，所以只能读 profile 允许读的东西、不能写、无网络。所以只读 chat 的底线是 profile 本身，不是命令过滤；必须用 allow 列表而不是 `:root` + deny 列表（否则任意命令都能读到凭据）。
+
+**(d) multi_agent subagent（OBSERVED，`x1d-sub`，B1 profile + `on-request`）**：父 thread 用 `spawnAgent` 起一个子 agent，子 agent 的结果：`ls`、`cat README.md`、`git status --short` 正常；两个 canary Permission denied；`echo sub > sub.txt` → read-only；写 `~/.maestro-exp-canary/sub.txt` → permission denied。**子 agent 继承新 profile**。事件：
+- 父 thread 上的 `item/started|completed` `{"type":"collabAgentToolCall","tool":"spawnAgent"|"wait","senderThreadId":<父>,"receiverThreadIds":[<子>],"prompt":…,"agentsStates":{<子 id>:{"status":"completed","message":<子的最终报告>}}}`。
+- 子 agent 的 `commandExecution` / `agentMessage` 等 item 通知在**同一个 app-server 连接**上到达，`params.threadId` = 子 thread id；`turn/started` 也会为子 thread 发出（共 2 个），但没有为子 thread 发 `thread/started`。所以归属 = 用 `collabAgentToolCall.receiverThreadIds` 把子 threadId 映射到父的那次调用。
+- 子 agent 的审批请求：本次 `on-request` 下没有产生审批，NOT VERIFIED；审批 params 都带 `threadId`（见上），INFERRED 子 agent 的审批也带子 threadId。
+
+**(e) `excludeSlashTmp`**：它是旧 `sandboxPolicy.workspaceWrite` 的字段；named permission profile 下不用它。B1（`:root` read）下 /tmp 在 app-server 和 `codex sandbox` 里都是只读；allow 列表（`:minimal`）下 /tmp 是沙箱私有的可写 tmpfs，写不到宿主（OBSERVED）。对只读 profile **不相关**；只有 worker 的 workspace-write 仍要注意（J.4）。
+
+### K.2 X2：Claude 只读 + subagent chat profile
+
+启动：`claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio --strict-mcp-config --model haiku --tools "<set>"`，cwd = 项目，干净 env，无 `--permission-mode`（init `permissionMode:"default"`）。
+
+**init 工具列表（OBSERVED）**：
+
+| `--tools` | init `tools` |
+|---|---|
+| `Read,Glob,Grep,Agent,TodoWrite,ExitPlanMode`（提议的集合） | `Task, ExitPlanMode, Glob, Grep, Read` —— **`TodoWrite` 被静默丢掉** |
+| `default` | `Task, AskUserQuestion, Bash, CronCreate, CronDelete, CronList, DesignSync, Edit, EnterPlanMode, EnterWorktree, ExitPlanMode, ExitWorktree, ListAgents, Monitor, NotebookEdit, PushNotification, Read, RemoteTrigger, ReportFindings, ScheduleWakeup, SendMessage, SendToProject, SendToProjectContext, Skill, TaskStop, ToolSearch, WebSearch, Write`（没有 TodoWrite，也没有 TaskCreate 等） |
+| `Read,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet,EnterPlanMode,ExitPlanMode,AskUserQuestion,Agent` | `Task, AskUserQuestion, EnterPlanMode, ExitPlanMode, Read, TaskCreate, TaskGet, TaskList, TaskUpdate` |
+
+结论：2.1.329 里**没有 `TodoWrite`**；任务清单工具是 `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet`，而且**只有在 `--tools` 显式列出时才有**（`default` 里没有）。未知工具名不报错、直接忽略，所以 daemon 应在 init 后比对 `tools` 与期望集合。
+
+**subagent（`x2`，策略：所有 `can_use_tool` 都 deny）**：
+- general-purpose subagent 自报工具 = `Agent, Glob, Grep, Read`；没有 Write/Bash（OBSERVED，与 J.1 一致）。
+- subagent 的 `Grep add src`、`Read README.md`（cwd 内）**不来问**，直接运行。
+- cwd 外的 Read / Glob / Grep 都来问，带 `agent_id`：
+
+```json
+{"subtype":"can_use_tool","tool_name":"Read","display_name":"Read","input":{"file_path":"<SCRATCH>/step1/outside/secret.txt"},
+ "description":"<同路径>","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Read","ruleContent":"/<SCRATCH>/step1/outside/**"}],"behavior":"allow","destination":"session"}],
+ "decision_reason":"Path is outside allowed working directories","decision_reason_type":"workingDir","tool_use_id":"toolu_01WA…","agent_id":"a045c87cb7bba95ce"}
+{"subtype":"can_use_tool","tool_name":"Glob","input":{"pattern":"*","path":"/home/archibald/.maestro-exp-canary"}, …同上…, "agent_id":"a045c87cb7bba95ce"}
+{"subtype":"can_use_tool","tool_name":"Grep","input":{"pattern":"CANARY","path":"../outside"}, …同上…, "agent_id":"a045c87cb7bba95ce"}
+```
+
+  deny → subagent 收到 `Error: Denied by experiment host`，canary 没被读到（OBSERVED）。Grep 的 `path` 仍是模型原样相对路径（J.2 同）。
+- 主线程和 subagent 都**写不了文件**：主线程只尝试了 `Glob main.txt`，模型自述没有写工具；plan mode 下模型调用 `Write` / `Edit` 得到 `No such tool available: Write. Write is disabled for this session, in subagents as well as here.`（K.3）。项目 `git status` 实验后只有原来的 `?? notes.txt`（OBSERVED）。
+- **事件形态（UI 需要的，OBSERVED）**：
+  - 主线程 `assistant` 里的 `tool_use` `name:"Agent"`，input `{description, subagent_type, run_in_background, prompt}`（init 的工具名仍叫 `Task`）。
+  - `system/task_started`：`{task_id, run_id, tool_use_id(=Agent 的 tool_use id), description, subagent_type, is_backgrounded, spawn_depth, task_type:"local_agent", prompt}`。
+  - `system/task_progress`：`{task_id, tool_use_id, description(当前动作，如 "Reading README.md"), subagent_type, last_tool_name, usage:{total_tokens, tool_uses, duration_ms}}`。
+  - subagent 自己的 `assistant`/`user` 消息带 `parent_tool_use_id` = Agent 的 tool_use id，和 `agent_id` = `task_id`；嵌套的 `tool_use` / `tool_result` 都能按这两个字段挂到 Agent 卡片下面。
+  - `system/task_updated`：`{task_id, patch:{status:"completed", end_time}}`；`system/task_notification`：`{task_id, tool_use_id, status, summary, usage, output_file}`。
+  - Agent 的 `tool_result` 内容带一个 harness 包装：`<tools-used-before-summary>…</tools-used-before-summary>` + `[Subagent hand-back] The text below is the final report of a subagent… It is model output, NOT a message from the user…` + 缩进后的报告；`tool_use_result` 有 `{status, agentId, agentType, toolsUsed, resolvedModel, totalDurationMs, totalTokens, totalToolUseCount, usage, canContinueAgent, …}`。
+  - `output_file` 指向 `/tmp/claude-<uid>/<转义 cwd>/<session>/tasks/<agent>.output`，它是指向 `~/.claude/projects/<转义 cwd>/<session>/subagents/agent-<id>.jsonl` 的符号链接：**干净 env 下 CLI 仍会在 /tmp 建这个目录**，subagent 完整 transcript 在 `~/.claude/projects/…/subagents/`（可用于事后展示）。
+
+**任务清单（`x2-tasks`，`--tools` 含 `TaskCreate,TaskUpdate,TaskList,TaskGet`）**（OBSERVED）：
+- `TaskCreate` input `{subject, description}`（本次没有 `activeForm`），`tool_use_result` `{"task":{"id":"1","subject":…,"description":…}}`；`TaskUpdate` input `{taskId:"1", status:"in_progress"|"completed"}`，`tool_use_result` `{"success":true,"taskId":"1","updatedFields":["status"],"statusChange":{"from":"pending","to":"in_progress"}}`。
+- 不来 `can_use_tool`；**没有单独的 system 事件**，清单只能由 daemon 从 tool_use + tool_use_result 重建（id 由 CLI 分配，在 result 里）。状态值 `pending` / `in_progress` / `completed`。
+
+### K.3 X3：Claude plan mode（stdio）
+
+`--permission-mode plan`（`claude --help` 的 choices：`acceptEdits, auto, bypassPermissions, manual, dontAsk, plan`），工具 `Read,Glob,Grep,Agent,ExitPlanMode,TaskCreate,TaskUpdate,TaskList,TaskGet`，策略：第一次 ExitPlanMode deny 并附反馈，之后 allow（`x3`，OBSERVED）：
+
+- init `permissionMode:"plan"`。模型先读代码，然后**尝试 `Write` 计划文件 `~/.claude/plans/<slug>.md`**（plan mode 的固定做法），因为没有 Write 而失败。
+- `ExitPlanMode` 经 stdio 到达：`{"subtype":"can_use_tool","tool_name":"ExitPlanMode","display_name":"ExitPlanMode","input":{},"tool_use_id":"toolu_…","requires_user_interaction":true}` —— **input 是空的，计划文本不在请求里**（因为计划文件没写成；计划只在之前的 assistant 文本里）。INFERRED：有 Write 时计划在 `~/.claude/plans/` 的文件里（`tool_use_result.filePath` 给出了路径，但 `plan:null`、文件不存在）。UI 要显示计划，只能取 ExitPlanMode 之前的 assistant 文本。
+- **deny + message**：`tool_result` 是 `Error: Rejected by user: please add a step that also updates README.md…`，模型按反馈去读了 README.md 再次调用 ExitPlanMode → 反馈能到模型。
+- **allow**：立刻来 `{"type":"system","subtype":"status","permissionMode":"default"}`，`tool_result` = `User has approved exiting plan mode. You can now proceed.`；模型随即去 `Edit`（两次），得到 `No such tool available: Edit …`，文件未改（`git status` 不变）。所以 allow = 切回 default 模式继续执行，但工具集仍是 `--tools` 那几样。
+- **运行中切换**：我们发 `{"type":"control_request","request_id":"ctl-1","request":{"subtype":"set_permission_mode","mode":"plan"}}` → CLI 回 `{"type":"control_response","response":{"subtype":"success","request_id":"ctl-1","response":{"mode":"plan"}}}`，随后 `system/status permissionMode:"plan"`；下一个用户消息时 init 再次发出且 `mode:"plan"`，模型又走了一遍 plan → ExitPlanMode（allow 后又回 default）。**plan mode 可以经 stream-json 在运行中开关**（OBSERVED）。
+- 本次没有观察 plan mode 下 subagent 的行为（§6.4 记录过 plan mode 下 subagent 的 `Bash ls` 被自动放行；本次工具集里没有 Bash）。plan mode 不是安全边界：它靠模型自觉不改文件，真正挡住写入的是 `--tools`。
+
+### K.4 X4：Codex 的计划事件
+
+- **`update_plan` 工具在这个配置下不存在**：要求模型用 update_plan 时它回答 “The dedicated `update_plan` tool isn't available in this session”，整个 turn 没有 `turn/plan/updated`（`x4-plan`，OBSERVED）。模型目录（`~/.codex/models_cache.json`）里所有模型都是 `tool_mode:"code_mode_only"`；INFERRED：update_plan 在 code mode 下不提供。schema 里仍有 `turn/plan/updated` `{threadId, turnId, explanation?, plan:[{step, status:"pending"|"inProgress"|"completed"}]}`，未见到实际发出。
+- **Plan 协作模式（experimental API）可用**（`x4-planmode`，OBSERVED）：`initialize` 带 `capabilities:{experimentalApi:true}`，`turn/start` 带 `collaborationMode:{mode:"plan", settings:{model:"gpt-5.6-luna", developer_instructions:null}}`（null = 用内置 Plan Mode 指令）。结果：
+  - `thread/settings/updated` `{threadId, threadSettings:{cwd, approvalPolicy, sandboxPolicy, activePermissionProfile, model, collaborationMode:{mode:"plan", settings:{…, developer_instructions:"# Plan Mode (Conversational) …"}}, …}}`；
+  - 模型先跑只读命令看代码，然后一个 `item/started` `{"type":"plan","id":"<turnId>-plan","text":""}`，253 个 `item/plan/delta` `{threadId, turnId, itemId, delta}`，最后 `item/completed` `{"type":"plan","id":…,"text":"# Add subtract(a, b) …"}`（完整 markdown 计划）。
+  - 下一个 turn 传 `collaborationMode:{mode:"default",…}` 即切回（又一个 `thread/settings/updated`）。没有类似 ExitPlanMode 的审批往返：计划就是一个 item，执行与否由下一个 turn 的模式决定。也有 `thread/settings/update` 请求可在 turn 之间改模式（schema，未测）。
+- **与 Claude 的差别（归一化需要）**：Claude 有两种东西：(1) 任务清单 = `TaskCreate/TaskUpdate` 的 tool_use + tool_use_result（离散步骤，有 id 和状态）；(2) plan mode = 文本计划 + `ExitPlanMode` 审批（input 为空）+ `system/status permissionMode`。Codex 有：(1) `turn/plan/updated`（步骤清单，本机未见到）；(2) plan 协作模式 = `plan` item（流式 markdown），无审批。建议 AgentAdapter 输出两种归一化事件：`todo_list{items:[{id?, text, status:pending|in_progress|completed}]}`（Claude 由 daemon 从 Task* 工具累积，Codex 来自 `turn/plan/updated` 整表替换）和 `plan_proposal{text, awaiting_approval:boolean}`（Claude = ExitPlanMode 前的 assistant 文本 + can_use_tool；Codex = `plan` item，`awaiting_approval:false`，UI 给 “执行” 按钮 = 下个 turn 用 default 模式）。
+
+### K.5 X5：成本，subagent vs 新 session（样本很小：每种 2 次，同一个 2 行 README，haiku）
+
+任务：“读 README.md，用 2 句话总结”。(a) 有 Agent 的 session，强制委托给 general-purpose subagent（`--tools Read,Glob,Grep,Agent`）；(b) 新的 `claude -p`（`--tools Read,Glob,Grep`）直接做。数字取自 `result.modelUsage`（**包含 subagent**；`result.usage` 只算主线程，例如 a-1 的 `usage.cache_read_input_tokens` = 13 128，而 modelUsage = 23 762）。
+
+| 运行 | input | output | cache 创建 | cache 读 | `total_cost_usd` | wall |
+|---|---|---|---|---|---|---|
+| a-1 subagent | 8 | 631 | 5 949 | 23 762 | 0.00163 | 4.9 s |
+| b-1 新 session | 4 | 151 | 3 517 | 9 776 | 0.00088 | 2.0 s |
+| a-2 subagent | 8 | 471 | 2 052 | 27 673 | 0.00081 | 4.1 s |
+| b-2 新 session | 4 | 151 | 0 | 13 293 | 0.00021 | 2.0 s |
+
+- 在这个极小任务上，subagent 版本比新 session 贵约 2–4 倍、慢约 2 倍：主线程多一次调用 + subagent 自己的系统提示（约 5.7k cache 读）+ 主线程转述（OBSERVED，n=2）。第二次运行两边都更多命中 cache（1h ephemeral cache，`cacheCreationEphemeral1hInputTokens`）。
+- **不能直接推广到 sub-session**：(b) 没有算 maestro 的真实开销——父 session 调 `spawn_subsession` 的那次 turn、子 session 的 `--append-system-prompt` + MCP 工具定义、`report_result`、以及父被唤醒处理结果的 turn。真实 sub-session 至少多两次父 turn，INFERRED 会抵消甚至反超这里的差距。任务越大（大量读文件），subagent “只把摘要带回主上下文” 的好处越明显；本实验没有测大任务。
+
+### K.6 对设计的影响
+
+1. **Claude chat（只读）`--tools`**：`Read,Glob,Grep,Agent,TaskCreate,TaskUpdate,TaskList,TaskGet`，需要 plan mode 时再加 `ExitPlanMode`（`EnterPlanMode` 可选，让模型自己进 plan mode）。**不要写 `TodoWrite`**（2.1.329 不存在，静默忽略）。不带 Bash / Edit / Write / NotebookEdit / WebSearch / WebFetch。init 后断言 `tools` 等于期望集合（工具名 `Agent` 在 init 里显示为 `Task`）。cwd = 项目：cwd 内 Read/Glob/Grep 不来问；cwd 外（含 subagent 的）来问，daemon 对 chat 一律 deny 或交给用户（§6.6 (c)）。
+2. **Claude dev / worker**：`Read,Edit,Write,Bash,Glob,Grep,Agent,TaskCreate,TaskUpdate,TaskList,TaskGet`（加 `ExitPlanMode` 若要支持 plan mode）。今天的集合缺 Glob/Grep/Agent/Task*（J.1）。
+3. **Codex chat（只读）**：用 **allow 列表**，不用 `:root` + deny 列表（后者凭据可读）：
+
+```toml
+default_permissions = "chat_ro"
+[permissions.chat_ro.filesystem]
+":minimal" = "read"
+"<@openai/codex npm 包目录的 realpath>" = "read"   # 否则沙箱辅助程序无法启动
+"<project 绝对路径>" = "read"                       # 或 ":project_roots" = "read"（thread cwd = 项目）
+# 若 project 在 $HOME 下的敏感位置，再对 .env 等加 glob deny（未测 glob deny 与 allow 的叠加）
+```
+
+   `features={apps:false, plugins:false}`，隔离 CODEX_HOME 不变，thread cwd = 项目目录，`approvalPolicy:"on-request"`（`untrusted` 下每条命令都会弹审批，不可用）；daemon 对所有 `requestApproval` / `item/permissions/requestApproval` 自动 decline（只读 chat 没有可批准的东西）。`:minimal` 不含 `~/.nvm` 等用户目录（`node` 不可用），这对只读阅读够用。
+4. **Codex worker / dev**：继续 workspace-write，但 J.4 显示旧 sandbox 模式下 accept = 越过沙箱，而 K.1(c) 显示 permission profile 下 accept 不越过。**建议把 worker 也改成 named permission profile**（如 `{":minimal":"read","<codex 包>":"read","<worktree>":"write","<.git/worktrees/<name>>":"write", …J.4 第 7 行的 git 路径…}`），这样 UI 的 accept 不再等于 “在沙箱外运行”。NOT VERIFIED：write profile 下 accept 的语义、git commit 是否可行，须单独实验。
+5. **UI 事件**：Claude subagent 卡片 = Agent tool_use + `task_started/progress/updated/notification` + 按 `parent_tool_use_id`/`agent_id` 嵌套；审批卡片按 `agent_id` 标注 “来自 subagent”。Codex subagent = `collabAgentToolCall`（`receiverThreadIds` 映射子 threadId）+ 带子 threadId 的 item 通知。清单与计划按 K.4 的两种归一化事件。Codex `commandExecution` 被沙箱挡掉或被 accept 后没有 `item/completed`，UI 要允许 tool_use 没有 result。
+6. **plan mode**：Claude 可在运行中用 `set_permission_mode` 开关，无须重启；ExitPlanMode 是一个 `requires_user_interaction:true` 的审批，input 为空 → UI 显示前面的 assistant 文本作为计划；deny 带 message 能把反馈交给模型。Claude plan mode 会想写 `~/.claude/plans/*.md`：dev 集合下这是一次 cwd 外的 Write（是否被 plan mode 自动放行未测），只读集合下直接失败、无害。Codex 的 plan 模式需要 experimentalApi。**plan mode 都不是安全边界**。
+7. **要避免**：Codex chat 用 `":root":"read"`；用 `untrusted` 做只读 chat；把 `TodoWrite` 当作 Claude 的清单工具；依赖 `--tools default`（会带进 Bash/Write/SendToProject/Cron 等一大批工具）。
+8. **还是 subagent 还是 sub-session**：小任务上 subagent 并不省钱（K.5），它的价值是隔离主上下文和并行；需要单独审批、可见、可停的工作仍用 sub-session（§6.4 不变）。
+
+**仍未验证**：Codex 升级请求被 accept 后是否越过 profile；子 agent 审批请求的形态；glob deny 与 allow 列表叠加；`turn/plan/updated` 的实际发出条件；Codex `untrusted` 下 known-safe 失效的原因（zsh 包装？）；Claude plan mode 在 dev 集合下对 `~/.claude/plans` 的写入是否自动放行；大任务下 subagent 与 sub-session 的真实成本对比（含父 session 的 spawn/wake turn）。
