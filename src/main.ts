@@ -19,7 +19,8 @@ const store = new Store(cfg.dbPath, { log: (m) => console.log(`[${APP_NAME}] ${m
 const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg.claudeBin, codexBin: cfg.codexBin,
   defaultModel: cfg.defaultModel, defaultModels: { codex: cfg.codexDefaultModel }, idleMs: cfg.idleMinutes * 60_000, maxRunning: cfg.maxRunning,
   // The CLIs run on this host and always reach the MCP endpoint over loopback (bound below).
-  mcpUrl: `http://127.0.0.1:${cfg.port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren });
+  mcpUrl: `http://127.0.0.1:${cfg.port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren,
+  parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000 });
 const handler = createHandler({ store, manager, token });
 
 // Bind only loopback + the Tailscale address; never 0.0.0.0 (design §8.2).
@@ -47,6 +48,7 @@ console.log(`[${APP_NAME}] idle -> dormant after ${cfg.idleMinutes} min; max ${c
   console.log(`[${APP_NAME}] child env: whitelist; ${env.dropped.length} host variables dropped, ${env.kept.length} passed (${env.kept.join(", ")}); MAESTRO_CHILD_ENV_PASSTHROUGH: ${cfg.childEnvPassthrough.length ? cfg.childEnvPassthrough.join(", ") : "(empty)"}`);
   if (env.refused.length) console.warn(`[${APP_NAME}] MAESTRO_CHILD_ENV_PASSTHROUGH: never passed (CLAUDE*/ANTHROPIC*/OPENAI*/CODEX*): ${env.refused.join(", ")}`);
 }
+console.log(`[${APP_NAME}] parent approval of medium-risk worker requests: ${cfg.parentApprove ? `ON (timeout ${cfg.parentApproveTimeoutSec}s, then the user is asked)` : "off (MAESTRO_PARENT_APPROVE=1 enables it)"}`);
 try { console.log(`[${APP_NAME}] Codex chat sandbox profile chat_min reads: :minimal + ${resolveCodexPackageDir(cfg.codexBin)}`); }
 catch (e: any) { console.warn(`[${APP_NAME}] Codex chat sessions will fail to start: ${e.message}`); }
 console.log(`[${APP_NAME}] MCP server '${APP_NAME}' at http://127.0.0.1:${cfg.port}${MCP_PATH} (per-session tokens)`);

@@ -57,7 +57,16 @@ export interface Config {
    * even when listed here (design §6.7, §8.4).
    */
   childEnvPassthrough: string[];
+  /**
+   * MAESTRO_PARENT_APPROVE (default OFF): medium-risk approval requests of a worker are first sent to its chat parent
+   * session (MCP tool approve_request); high risk and always-deny are never routed (design §6.6, step 2b).
+   */
+  parentApprove: boolean;
+  /** MAESTRO_PARENT_APPROVE_TIMEOUT_SEC (default 120): without an answer the request falls back to the user card. */
+  parentApproveTimeoutSec: number;
 }
+
+const truthy = (v: string | undefined) => /^(1|true|yes|on)$/i.test((v ?? "").trim());
 
 function num(v: string | undefined, def: number, min: number): number {
   const n = v == null || v === "" ? def : Number(v);
@@ -81,5 +90,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxDepth: Math.floor(num(env.MAESTRO_MAX_DEPTH, 2, 1)),
     maxChildren: Math.floor(num(env.MAESTRO_MAX_CHILDREN, 8, 1)),
     childEnvPassthrough: childEnvPassthrough(env),
+    parentApprove: truthy(env.MAESTRO_PARENT_APPROVE),
+    parentApproveTimeoutSec: num(env.MAESTRO_PARENT_APPROVE_TIMEOUT_SEC, 120, 0.05),
   };
 }

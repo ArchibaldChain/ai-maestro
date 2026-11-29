@@ -176,6 +176,7 @@ body.sb-collapsed .sidebar { display: none; }
 .st { width: 8px; height: 8px; border-radius: 50%; flex: none; margin-right: 2px; }
 .st-running, .st-waking { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
 .st-awaiting_input { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.st-awaiting_parent { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft, var(--chip)); }
 .st-queued { border: 1.5px dashed var(--muted); }
 .st-idle { border: 1.5px solid var(--faint); }
 .st-dormant { background: var(--faint); opacity: .45; width: 6px; height: 6px; margin-right: 3px; }
@@ -411,6 +412,8 @@ pre.io.bad { color: var(--bad); }
 .ap-reasons { margin: 4px 0 8px; padding-left: 20px; font-size: 13px; color: var(--fg2); }
 .ap-reasons li { margin: 2px 0; overflow-wrap: anywhere; }
 .approval.risk-high .ap-reasons { color: var(--bad); }
+.ap-route { margin: 4px 0 8px; font-size: 12.5px; color: var(--accent); }
+.ap-route.escalated { color: var(--warn); font-weight: 500; }
 .ap-note { margin: 4px 0 8px; font-size: 12.5px; color: var(--muted); }
 .ap-path { margin: 6px 0 2px; font: 12.5px var(--mono); color: var(--fg2); overflow-wrap: anywhere; }
 .ap-x { margin-top: 8px; }

@@ -94,7 +94,10 @@
   }
 
   // ---- sidebar tree ----
-  const WAIT = (s, waiting) => (waiting && waiting.has(s.id)) || s.status === "awaiting_input";
+  // waiting = ids with a request the user must decide; pwaiting = ids whose request is only waiting for the parent
+  // session (step 2b, may still escalate): those are shown separately and not counted as "needs input".
+  const WAIT = (s, waiting, pwaiting) => (waiting && waiting.has(s.id)) || (s.status === "awaiting_input" && !(pwaiting && pwaiting.has(s.id)));
+  const PWAIT = (s, waiting, pwaiting) => !!(pwaiting && pwaiting.has(s.id)) && !(waiting && waiting.has(s.id));
   const BUSY = new Set(["running", "waking", "queued"]);
   const byCreated = (a, b) => (a.created_at > b.created_at ? 1 : a.created_at < b.created_at ? -1 : a.id > b.id ? 1 : -1);
 
@@ -104,7 +107,7 @@
    * Returns [{ id, name, count, recent, roots: [node] }] newest project first; node = { s, kids, desc, wait, busy }
    * where wait/busy count descendants (excluding the node itself).
    */
-  function buildTree(sessions, waiting) {
+  function buildTree(sessions, waiting, pwaiting) {
     const list = [...sessions];
     const ids = new Map(list.map((s) => [s.id, s]));
     const kidsOf = new Map();
@@ -117,10 +120,11 @@
       seen.add(s.id);
       const kids = (kidsOf.get(s.id) || []).filter((k) => !seen.has(k.id)).sort(byCreated).map(mk);
       const desc = kids.reduce((n, k) => n + 1 + k.desc, 0);
-      const wait = kids.reduce((n, k) => n + (WAIT(k.s, waiting) ? 1 : 0) + k.wait, 0);
+      const wait = kids.reduce((n, k) => n + (WAIT(k.s, waiting, pwaiting) ? 1 : 0) + k.wait, 0);
+      const pwait = kids.reduce((n, k) => n + (PWAIT(k.s, waiting, pwaiting) ? 1 : 0) + k.pwait, 0);
       const busy = kids.reduce((n, k) => n + (BUSY.has(k.s.status) ? 1 : 0) + k.busy, 0);
       const recent = kids.reduce((m, k) => (k.recent > m ? k.recent : m), s.updated_at || "");
-      return { s, kids, desc, wait, busy, recent };
+      return { s, kids, desc, wait, pwait, busy, recent };
     };
     const isRoot = (s) => { const p = s.parent_session_id && ids.get(s.parent_session_id); return !(p && p.project_id === s.project_id && p.id !== s.id); };
     const roots = list.filter(isRoot).sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1)).map(mk);
@@ -128,10 +132,10 @@
     const projects = new Map();
     for (const r of roots) {
       const k = r.s.project_id || r.s.project_name || "";
-      if (!projects.has(k)) projects.set(k, { id: k, name: r.s.project_name || "(no project)", count: 0, recent: "", wait: 0, busy: 0, roots: [] });
+      if (!projects.has(k)) projects.set(k, { id: k, name: r.s.project_name || "(no project)", count: 0, recent: "", wait: 0, pwait: 0, busy: 0, roots: [] });
       const g = projects.get(k);
       g.roots.push(r); g.count += 1 + r.desc; if (r.recent > g.recent) g.recent = r.recent;
-      g.wait += (WAIT(r.s, waiting) ? 1 : 0) + r.wait; g.busy += (BUSY.has(r.s.status) ? 1 : 0) + r.busy;
+      g.wait += (WAIT(r.s, waiting, pwaiting) ? 1 : 0) + r.wait; g.pwait += (PWAIT(r.s, waiting, pwaiting) ? 1 : 0) + r.pwait; g.busy += (BUSY.has(r.s.status) ? 1 : 0) + r.busy;
     }
     const out = [...projects.values()];
     for (const g of out) g.roots.sort((a, b) => (b.recent > a.recent ? 1 : -1));

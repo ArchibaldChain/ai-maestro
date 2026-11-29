@@ -62,3 +62,15 @@ test("parseList variants", () => {
   assert.equal(L.parseList("#2 Fix thing [completed]")[0].status, "completed");
   assert.deepEqual(L.parseList(undefined), []);
 });
+
+test("buildTree: requests waiting only for the parent session are not 'need input' and roll up separately", () => {
+  const sessions = [S("a"), S("b", { parent_session_id: "a", status: "awaiting_input" }), S("c", { parent_session_id: "a", status: "awaiting_input" })];
+  const g = L.buildTree(sessions, new Set(["c"]), new Set(["b"]));
+  assert.equal(g[0].roots[0].wait, 1); // c: the user decides
+  assert.equal(g[0].roots[0].pwait, 1); // b: the parent decides first
+  assert.equal(g[0].wait, 1); assert.equal(g[0].pwait, 1);
+  // old two-argument call keeps its meaning: awaiting_input = needs input
+  assert.equal(L.buildTree(sessions, new Set())[0].wait, 2);
+  // escalated: the same session is in `waiting`, never in pwaiting
+  assert.equal(L.buildTree(sessions, new Set(["b", "c"]), new Set())[0].pwait, 0);
+});

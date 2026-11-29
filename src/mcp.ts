@@ -56,6 +56,13 @@ export const TOOLS: Record<string, ToolDef> = {
     description: "Interrupt and stop a descendant and all of its own sub-sessions (process stops, data kept; send_to_session wakes it again).",
     inputSchema: { type: "object", required: ["session_id"], additionalProperties: false, properties: { ...idArg } },
   },
+  approve_request: {
+    name: "approve_request",
+    description: "Answer an approval request of one of your sub-sessions that was sent to you as a message starting with '[approval request from subsession ...]'. Only medium-risk requests are ever sent to you. Allow only what the task clearly needs; deny when unsure (the user is asked if you do not answer in time).",
+    inputSchema: { type: "object", required: ["session_id", "request_id", "allow"], additionalProperties: false, properties: {
+      ...idArg, request_id: { type: "string", description: "request_id from the notice" }, allow: { type: "boolean" },
+      message: { type: "string", description: "Optional: shown to the sub-session when you deny (say what to do instead)" } } },
+  },
   search_history: {
     name: "search_history",
     description: "Full-text search over your own and your descendants' history. Returns short snippets with seq.",
@@ -75,11 +82,13 @@ export const TOOLS: Record<string, ToolDef> = {
 };
 
 export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "search_history"];
+/** Chat tools when parent approval is enabled (MAESTRO_PARENT_APPROVE): the same plus approve_request. */
+export const CHAT_TOOLS_PARENT_APPROVE = [...CHAT_TOOLS, "approve_request"];
 /** Design §5.5 gives workers only report_result; it is silent on workers spawning, so they cannot (no nested spawn in M3 step 1). */
 export const WORKER_TOOLS = ["report_result"];
 
-export function toolsForRole(role: Role): string[] {
-  if (role === "chat") return CHAT_TOOLS;
+export function toolsForRole(role: Role, parentApprove = false): string[] {
+  if (role === "chat") return parentApprove ? CHAT_TOOLS_PARENT_APPROVE : CHAT_TOOLS;
   if (role === "worker") return WORKER_TOOLS;
   return []; // maestro: M4
 }
@@ -125,7 +134,7 @@ export class McpTools {
   private readonly manager: SessionManager;
   constructor(d: McpDeps) { this.store = d.store; this.manager = d.manager; }
 
-  list(caller: SessionRow): ToolDef[] { return toolsForRole(caller.role).map((n) => TOOLS[n]); }
+  list(caller: SessionRow): ToolDef[] { return toolsForRole(caller.role, this.manager.parentApprove).map((n) => TOOLS[n]); }
 
   private target(caller: SessionRow, id: unknown): SessionRow {
     if (typeof id !== "string" || !id) throw new ToolError("session_id required");
@@ -144,7 +153,7 @@ export class McpTools {
   }
 
   async call(caller: SessionRow, name: string, args: any): Promise<string> {
-    if (!toolsForRole(caller.role).includes(name)) throw new ToolError(`tool '${name}' is not available to ${caller.role} sessions`);
+    if (!toolsForRole(caller.role, this.manager.parentApprove).includes(name)) throw new ToolError(`tool '${name}' is not available to ${caller.role} sessions`);
     args = args && typeof args === "object" ? args : {};
     switch (name) {
       case "spawn_subsession": {
@@ -195,6 +204,15 @@ export class McpTools {
         const t = this.target(caller, args.session_id);
         const stopped = await this.manager.stopTree(t.id, "parent");
         return fitResult({ stopped: stopped.map((s) => s.name) });
+      }
+      case "approve_request": {
+        const t = this.target(caller, args.session_id);
+        if (typeof args.request_id !== "string" || !args.request_id) throw new ToolError("request_id required");
+        if (typeof args.allow !== "boolean") throw new ToolError("allow (boolean) required");
+        if (args.message != null && typeof args.message !== "string") throw new ToolError("message must be a string");
+        try { this.manager.parentDecide(caller.id, t.id, args.request_id, args.allow, args.message ? clip(args.message, 1000) : undefined); }
+        catch (e: any) { throw new ToolError(e.message); }
+        return fitResult({ recorded: true, session_id: t.id, behavior: args.allow ? "allow" : "deny" });
       }
       case "search_history": {
         if (typeof args.query !== "string" || !args.query.trim()) throw new ToolError("query required");

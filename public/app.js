@@ -497,6 +497,7 @@ function createConversation(root, opts) {
       card.append(ul);
     }
     if (pol && pol.note) card.append(el("div", "ap-note", pol.note));
+    if (p.routing || (pol && pol.tier === "ask_parent")) { const rn = el("div", "ap-route"); card.append(rn); card.dataset.routed = "1"; paintRoute(rn, opts.routingOf(sessionId, p.request_id) || p.routing); }
     const i = r.input && typeof r.input === "object" ? r.input : {};
     const cmd = pol && pol.command != null ? pol.command : (tool === "Bash" || tool === "command") ? (Array.isArray(i.command) ? i.command.join(" ") : String(i.command ?? "")) : null;
     if (cmd != null) {
@@ -560,6 +561,16 @@ function createConversation(root, opts) {
     return card;
   }
 
+  /** Medium-risk request routed to the parent session (step 2b): who may answer, until when; later "escalated to you". */
+  function paintRoute(node, rt) {
+    if (!rt) { node.textContent = ""; node.hidden = true; return; }
+    node.hidden = false;
+    node.className = "ap-route " + rt.state;
+    node.textContent = rt.state === "waiting"
+      ? `Sent to parent session ${rt.parentName}; it may answer until ${new Date(rt.deadline).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}. You can still decide now.`
+      : `Parent session ${rt.parentName} did not answer (${rt.reason || "timed out"}): your decision is needed.`;
+  }
+
   /** Auto-resolved request (policy allow/deny, chat auto-decline): a muted line under its tool row, never a card. */
   function autoNote(p) {
     const verb = p.behavior === "allow" ? (p.rule ? "auto-allowed by project rule" : "auto-allowed") : p.tier ? "denied by policy" : "auto-declined";
@@ -573,14 +584,15 @@ function createConversation(root, opts) {
     }
     const g = group(); attach(g); g.body.append(n); refresh(g);
   }
-  function resolveCard(card, behavior) {
+  function resolveCard(card, behavior, by) {
     card.classList.add("done");
     card.querySelector(".ap-title").textContent = card.dataset.tool;
     for (const x of card.querySelectorAll(".ap-actions, .ap-rule")) x.remove();
     card.classList.remove("confirming");
     let st = card.querySelector(".ap-state");
     if (!st) { st = el("span", "ap-state"); card.querySelector(".ap-head").append(st); }
-    st.textContent = behavior === "allow" ? "Allowed" : behavior === "deny" ? "Denied" : "Expired";
+    st.textContent = (behavior === "allow" ? "Allowed" : behavior === "deny" ? "Denied" : "Expired") + (by ? " by parent " + by.name : "");
+    const rn = card.querySelector(".ap-route"); if (rn) rn.remove();
     st.className = "ap-state " + (behavior || "expired");
   }
 
@@ -611,6 +623,9 @@ function createConversation(root, opts) {
     if (p.appserver) return { q: `Codex app-server ${p.appserver}${p.thread ? " · thread " + p.thread : ""}` };
     if (p.dev_mode != null) return { l: `Dev mode ${p.dev_mode ? "on" : "off"} · ${p.note}` };
     if (p.spawned) return { l: `Started sub-session ${p.spawned.name} (${p.spawned.agent}${p.spawned.branch ? " · " + p.spawned.branch : ""}${p.spawned.wake_when_done ? " · wakes this session when done" : ""})` };
+    if (p.approval_routed) return { l: `${p.approval_routed.tool_name} request sent to parent session ${p.approval_routed.parent} (answers within ${p.approval_routed.timeout_s}s, else it asks you)` };
+    if (p.approval_escalated) return { l: `Parent session ${p.approval_escalated.parent} did not answer (${p.approval_escalated.reason}): ${p.approval_escalated.tool_name} now needs you` };
+    if (p.approval_route_failed) return { q: `Could not send the request to the parent session: ${p.approval_route_failed.error}` };
     if (p.report) return { l: `Reported ${p.report.status}: ${short(p.report.summary, 200)}` };
     return {};
   }
@@ -622,7 +637,7 @@ function createConversation(root, opts) {
       case "user_msg": {
         closeGroup();
         // who sent it: the user, the parent session (task / send_to_session) or a sub-session notice (wake)
-        const ORIGIN = { "tool:spawn_subsession": "Task from parent session", "tool:send_to_session": "Message from parent session", wake: "Sub-session notice" };
+        const ORIGIN = { "tool:spawn_subsession": "Task from parent session", "tool:send_to_session": "Message from parent session", wake: "Sub-session notice", "approval-request": "Approval request from sub-session" };
         const origin = ORIGIN[e.trigger];
         const w = el("div", "msg-user" + (origin ? " from-session" : ""));
         if (origin) w.append(el("div", "msg-origin", origin));
@@ -655,8 +670,10 @@ function createConversation(root, opts) {
       case "approval_resp": {
         if (p.auto) { autoNote(p); break; }
         const card = c.cards.get(p.request_id);
-        if (card) resolveCard(card, p.behavior === "allow" ? "allow" : "deny");
-        else loud(`${p.behavior === "allow" ? "Allowed" : "Denied"}: ${p.tool_name}`);
+        const by = p.decided_by && p.decided_by.type === "parent" ? p.decided_by : null;
+        if (card) resolveCard(card, p.behavior === "allow" ? "allow" : "deny", by);
+        else loud(`${p.behavior === "allow" ? "Allowed" : "Denied"}${by ? " by parent " + by.name : ""}: ${p.tool_name}`);
+        if (by && p.parent_note) { const n = noteRow(`Parent ${by.name}: ${p.parent_note}`); if (card) card.append(n); else { const g = group(); attach(g); g.body.append(n); refresh(g); } }
         break;
       }
       case "usage": {
@@ -698,7 +715,11 @@ function createConversation(root, opts) {
 
   /** Drop buttons of cards whose request is no longer pending (answered elsewhere, or process exited). */
   function syncApprovals(sessionId) {
-    for (const [id, card] of c.cards) if (!card.classList.contains("done") && !opts.isPending(sessionId, id)) resolveCard(card, null);
+    for (const [id, card] of c.cards) {
+      if (card.classList.contains("done")) continue;
+      if (!opts.isPending(sessionId, id)) resolveCard(card, null);
+      else { const rn = card.querySelector(".ap-route"); if (rn) paintRoute(rn, opts.routingOf(sessionId, id)); }
+    }
   }
   /** No more live tool output is coming (turn ended): stop row spinners. */
   function settle() {
@@ -883,8 +904,15 @@ for (const id of ["quota", "quota-top"]) $(id).onclick = (ev) => {
   pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + "px";
   pop.style.top = (r.top - h - 8 > 8 && r.top > window.innerHeight / 2 ? r.top - h - 8 : r.bottom + 8) + "px";
 };
+// Sessions waiting for the user vs. only for their parent session (a medium-risk request routed to the parent, step 2b).
+function waitSets() {
+  const waiting = new Set(), pwaiting = new Set();
+  for (const a of state.approvals) if (!(a.routing && a.routing.state === "waiting")) waiting.add(a.sessionId);
+  for (const a of state.approvals) if (a.routing && a.routing.state === "waiting" && !waiting.has(a.sessionId)) pwaiting.add(a.sessionId);
+  return { waiting, pwaiting };
+}
 function renderAwaiting() {
-  const n = state.approvals.length;
+  const n = state.approvals.filter((a) => !(a.routing && a.routing.state === "waiting")).length;
   $("awaiting").hidden = n === 0; $("awaiting").textContent = String(n);
   document.title = (n ? `(${n}) ` : "") + "Maestro";
 }
@@ -892,12 +920,13 @@ function renderAwaiting() {
 // ---- sidebar: session list ----
 function statusLabel(s) {
   const r = s.runtime || {};
+  if (s.status === "awaiting_input" && waitSets().pwaiting.has(s.id)) return "Waiting for parent";
   if (s.status === "queued" && r.queue_position) return `Queued #${r.queue_position}`;
   return STATUS_LABEL[s.status] || s.status;
 }
-function statusIcon(status, waiting) {
-  const st = waiting ? "awaiting_input" : status;
-  const i = el("span", "st st-" + st); i.title = STATUS_LABEL[st] || st;
+function statusIcon(status, waiting, pw) {
+  const st = waiting ? "awaiting_input" : pw ? "awaiting_parent" : status;
+  const i = el("span", "st st-" + st); i.title = pw && !waiting ? "Waiting for parent session" : STATUS_LABEL[st] || st;
   return i;
 }
 // Session tree (design §9): sub-sessions nested under their parent (parent_session_id), collapsible; a collapsed
@@ -910,7 +939,7 @@ const tree = {
   pcollapsed(id) { return store.get("tree:p:" + id) === "1"; },
   ptoggle(id) { store.set("tree:p:" + id, tree.pcollapsed(id) ? "" : "1"); renderSessions(); },
 };
-const isWaiting = (s, waiting) => waiting.has(s.id) || s.status === "awaiting_input";
+const isWaiting = (s, waiting, pw) => waiting.has(s.id) || (s.status === "awaiting_input" && !(pw && pw.has(s.id)));
 const LIVE_ST = ["running", "waking", "queued", "awaiting_input", "idle"];
 function sessionRow(s, waiting, o = {}) {
   const li = el("li", "sb-row" + (s.id === state.current ? " active" : "") + (waiting ? " awaiting" : "") + (o.depth ? " child" : ""));
@@ -932,13 +961,14 @@ function sessionRow(s, waiting, o = {}) {
   if (o.collapsed && o.kids && o.kids.length) {
     const parts = [];
     if (o.rollup > 0) parts.push(`${o.rollup} need input`);
+    else if (o.pwaitN > 0) parts.push(`${o.pwaitN} waiting for parent`);
     else if (o.busyN > 0) parts.push(`${o.busyN} running`);
     else parts.push(String(o.descCount));
-    const chip = el("span", "sb-roll" + (o.rollup > 0 ? " wait" : o.busyN > 0 ? " busy" : ""), parts[0]);
-    chip.title = o.rollup > 0 ? "A sub-session needs input" : o.busyN > 0 ? "A sub-session is running" : `${o.descCount} sub-session${o.descCount === 1 ? "" : "s"}`;
+    const chip = el("span", "sb-roll" + (o.rollup > 0 ? " wait" : o.pwaitN > 0 || o.busyN > 0 ? " busy" : ""), parts[0]);
+    chip.title = o.rollup > 0 ? "A sub-session needs input" : o.pwaitN > 0 ? "A sub-session's request is waiting for its parent session to decide" : o.busyN > 0 ? "A sub-session is running" : `${o.descCount} sub-session${o.descCount === 1 ? "" : "s"}`;
     b.append(chip);
   }
-  b.append(statusIcon(s.status, waiting));
+  b.append(statusIcon(s.status, waiting, o.pw));
   b.onclick = () => { location.hash = "s=" + s.id; if (isNarrow()) setDrawer(false); };
   const more = el("button", "sb-more"); more.type = "button"; more.setAttribute("aria-label", "Session actions"); more.append(icon("more"));
   more.onclick = (ev) => { ev.stopPropagation(); openMenu(more, sessionActions(s)); };
@@ -947,22 +977,23 @@ function sessionRow(s, waiting, o = {}) {
 }
 function roleLabel(s) { return s.role === "worker" ? "worker" : s.role === "maestro" ? "maestro" : s.dev_mode ? "chat · dev" : "chat"; }
 function renderSessions() {
-  const waiting = new Set(state.approvals.map((a) => a.sessionId));
+  const { waiting, pwaiting } = waitSets();
   const all = [...state.sessions.values()];
   const byRecent = (a, b) => (b.updated_at > a.updated_at ? 1 : -1);
-  const aw = all.filter((s) => isWaiting(s, waiting)).sort(byRecent);
+  const aw = all.filter((s) => isWaiting(s, waiting, pwaiting)).sort(byRecent);
   const ulA = $("sessions-await");
   ulA.textContent = ""; $("sessions").textContent = "";
   for (const s of aw) ulA.append(sessionRow(s, true));
   $("grp-await").hidden = aw.length === 0; $("await-n").textContent = String(aw.length);
   const host = $("sessions");
-  for (const g of MaestroLogic.buildTree(all, waiting)) {
+  for (const g of MaestroLogic.buildTree(all, waiting, pwaiting)) {
     const pc = tree.pcollapsed(g.id);
     const sec = el("section", "sb-proj");
     const h = el("button", "sb-ph" + (pc ? "" : " open")); h.type = "button"; h.setAttribute("aria-expanded", String(!pc));
     h.title = g.name;
     h.append(icon("chevRight", "ph-chev"), el("span", "ph-name", g.name));
     if (pc && g.wait) h.append(el("span", "sb-roll wait", `${g.wait} need input`));
+    else if (pc && g.pwait) h.append(el("span", "sb-roll busy", `${g.pwait} waiting for parent`));
     else if (pc && g.busy) h.append(el("span", "sb-roll busy", `${g.busy} running`));
     h.append(el("span", "ph-count", String(g.count)));
     h.onclick = () => tree.ptoggle(g.id);
@@ -971,7 +1002,7 @@ function renderSessions() {
       const list = el("ul", "sb-list");
       const put = (n, depth) => {
         const collapsed = tree.collapsed(n.s.id);
-        list.append(sessionRow(n.s, isWaiting(n.s, waiting), { depth, kids: n.kids, collapsed, descCount: n.desc, rollup: n.wait, busyN: n.busy }));
+        list.append(sessionRow(n.s, isWaiting(n.s, waiting, pwaiting), { depth, kids: n.kids, collapsed, descCount: n.desc, rollup: n.wait, pwaitN: n.pwait, busyN: n.busy, pw: pwaiting.has(n.s.id) }));
         if (!collapsed) for (const k of n.kids) put(k, depth + 1);
       };
       for (const r of g.roots) put(r, 0);
@@ -1165,6 +1196,7 @@ $("fsb-pick").onclick = () => {
 function isPending(sessionId, requestId) { return state.approvals.some((a) => a.sessionId === sessionId && a.requestId === requestId); }
 const conv = createConversation($("log-inner"), {
   isPending,
+  routingOf: (sid, rid) => { const a = state.approvals.find((x) => x.sessionId === sid && x.requestId === rid); return a ? a.routing || null : null; },
   cwd: () => (state.sessions.get(state.current) || {}).cwd,
   answer: (sid, rid, allow) => api("POST", `/api/sessions/${sid}/permissions/${encodeURIComponent(rid)}`, { allow }),
   addRule: (sid, rule) => {
@@ -1232,7 +1264,7 @@ function renderHead() {
 // Child view: link back to the parent. Parent view: compact strip of child cards (name, agent, status, last report line).
 function renderTreeBar(s) {
   const bar = $("tree-bar"); bar.textContent = "";
-  const waiting = new Set(state.approvals.map((a) => a.sessionId));
+  const { waiting, pwaiting } = waitSets();
   const par = s.parent_session_id && state.sessions.get(s.parent_session_id);
   if (s.parent_session_id) {
     const a = el("a", "tb-parent"); a.href = "#s=" + s.parent_session_id;
@@ -1244,12 +1276,12 @@ function renderTreeBar(s) {
   if (kids.length) {
     const strip = el("div", "kids"); strip.setAttribute("role", "list");
     for (const k of kids) {
-      const w = isWaiting(k, waiting);
+      const w = isWaiting(k, waiting, pwaiting), pw = pwaiting.has(k.id);
       const c = el("a", "kid" + (w ? " awaiting" : "")); c.href = "#s=" + k.id; c.setAttribute("role", "listitem");
-      const top = el("div", "kid-top"); top.append(statusIcon(k.status, w), el("span", "kid-name", k.name), el("span", "kid-agent", AGENT_LABEL[k.agent] || k.agent));
+      const top = el("div", "kid-top"); top.append(statusIcon(k.status, w, pw), el("span", "kid-name", k.name), el("span", "kid-agent", AGENT_LABEL[k.agent] || k.agent));
       const n = tree.desc(k.id).length;
       if (n) top.append(el("span", "kid-n", `+${n}`));
-      const line = w ? "Needs input" : k.report ? `${k.report.status}: ${firstLine(k.report.summary)}` : statusLabel(k);
+      const line = w ? "Needs input" : pw ? "Waiting for this session to approve" : k.report ? `${k.report.status}: ${firstLine(k.report.summary)}` : statusLabel(k);
       c.title = `${k.name} · ${statusLabel(k)}${k.report ? "\n" + k.report.summary : ""}`;
       c.append(top, el("div", "kid-line" + (w ? " wait" : k.report && k.report.status !== "done" ? " bad" : ""), line));
       strip.append(c);

@@ -423,7 +423,7 @@ memory 与会话笔记已 DEFERRED（§7.1）。
 | (b) 父批准 | 未命中 allowlist，但在该 project 的“委托范围”（delegation scope）内 | 请求路由给父 session，由父通过工具（如 `approve_request(id, allow\|deny)`）回答；daemon 把结果回给子 session |
 | (c) 仅用户 | 联网、安装依赖、删除 worktree 之外的文件、`git push`、读取 secret / 凭据、任何 project 目录之外的访问 | 只能用户在 UI 决定；父若尝试批准 (c) 类请求，daemon 一律拒绝并记录 |
 
-**已实现的分级（2a，二十一；`src/policy.ts`，单元测试 `test/policy.test.ts`、`test/approvals.test.ts`；真实验证见 m0-results.md M）**。上表的 (a) 与 (c) 已落地；(b) 父批准属 2b，未实现——判定类型里已预留 `ask_parent`，今天按 `ask_user` 处理。适用范围：worker 与 dev mode chat（dev mode 的作用域 = 项目目录）；无工具的 Claude chat 若收到请求一律 `ask_user`（medium）；Codex chat 由 adapter 自动 decline（不变）。
+**已实现的分级（2a，二十一；`src/policy.ts`，单元测试 `test/policy.test.ts`、`test/approvals.test.ts`；真实验证见 m0-results.md M）**。上表的 (a) 与 (c) 已落地；(b) 父批准（2b，二十三）已实现，**默认关闭**（见下“父批准（2b）”）；关闭时 `ask_parent` 从不产生。适用范围：worker 与 dev mode chat（dev mode 的作用域 = 项目目录）；无工具的 Claude chat 若收到请求一律 `ask_user`（medium）；Codex chat 由 adapter 自动 decline（不变）。
 
 | 输出 | 含义 | 处理 |
 |---|---|---|
@@ -451,6 +451,7 @@ memory 与会话笔记已 DEFERRED（§7.1）。
 - 其他 Claude 工具：未预先放行的 MCP 工具 medium、WebFetch/WebSearch high、ExitPlanMode low，均为卡片。
 - **已知误判方向**（详见 m0-results.md M.4）：偏保守——`cmd && cmd2`、`2>/dev/null`、`| head` 都会成为 medium 卡片；`cd /tmp`、`ls /usr/bin` 等项目外只读参数是 high。漏判只可能来自分类器看不到的东西（被 Claude 自己放行、不来问的只读命令，§6.7 已知限制；用户配置的 git textconv / fsmonitor / pager 在只读 git 命令里运行；脚本内部行为），所以 Bash 的底线仍要靠 OS 沙箱（2c）。
 
+- **父批准（2b，二十三；默认关闭）**：环境变量 `MAESTRO_PARENT_APPROVE=1` 开启（全局开关；未做 per-project 开关），`MAESTRO_PARENT_APPROVE_TIMEOUT_SEC`（默认 120）为父的答复时限。开启后，**仅** worker 的 **medium 风险、`ask_user`、种类为命令 / 文件读写 / fileChange** 的请求变为 `ask_parent`（`policy.routeToParent`）；high、deny、auto-allow、种类 `other`（未预批的 MCP 工具、ExitPlanMode 等）、**Codex 命令**（accept = 沙箱外运行）永不路由。路由方式：daemon 给直接父 chat session 发一条用户消息（trigger `approval-request`，含 `session_id` / `request_id`、摘要、命令、风险原因；若父 dormant 则按常规唤醒），父用 MCP 工具 `approve_request({session_id, request_id, allow, message?})` 回答（仅开关打开时才在父的工具集里；只能答自己直接子 session 的、仍处于 `waiting` 的路由请求）。daemon 在 `approval_req` 事件 payload 里记 `routing`，另记 `status` 事件 `approval_routed` / `approval_escalated`；父的决定记为 `approval_resp`（trigger `parent`、`decided_by:{type:"parent",id,name}`、`tier:"ask_parent"`、`parent_note`，text “approved|denied by parent <name>: …”）。**回退**：父已 archived / 无法接收消息 → 立即成为普通用户卡；超时无答复 → `routing.state` 变 `escalated`，请求仍待决，用户卡片提示“父未答复”。用户随时可以直接答（先到先得，父之后的答复被拒绝）。UI：子 session 的卡片显示“Sent to parent session X…”，答复后标签为 “Allowed by parent X”；侧栏 / 状态里“等待父批准”的子 session 不计入 “Needs input”（单独的 “N waiting for parent” 汇总，升级后才计入）。
 - **委托范围**：用户在 UI 按 project 设置，决定哪些类别可交给父批准；范围之外的一律按 (c) 处理。
 - **日志与可见性**：所有父批准都记录（请求、判定级别、批准者、结果）并在 UI 可见。用户可一键把某个 pattern 提升为 auto-allow（写入 `allow_rule`，`source` 标明），也可随时撤销。
 - **预授权**：`spawn_subsession` 可携带预授权规则，但永远不得超出该 project 的 allowlist / 委托范围，超出部分 daemon 忽略并记录。

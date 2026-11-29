@@ -8,7 +8,9 @@ import path from "node:path";
  *
  *  allow     - answered at once, recorded as an approval_resp event with auto:true (no card)
  *  ask_user  - UI approval card, with risk label and reasons
- *  ask_parent- reserved for step 2b (parent session approves); not produced yet, degrades to ask_user
+ *  ask_parent- step 2b: only for medium-risk requests of a worker whose parent may decide (ctx.parentApprove); the
+ *              daemon routes it to the chat parent (MCP approve_request) and falls back to the user card on timeout.
+ *              High risk and deny are never routed. Without ctx.parentApprove (default) it is never produced.
  *  deny      - answered at once with a reason, recorded, no card
  */
 export type Tier = "allow" | "ask_parent" | "ask_user" | "deny";
@@ -38,6 +40,8 @@ export interface PolicyContext {
   dataDir: string;
   /** Allow rules of the session's project. Only ever applied to medium-risk clean Bash commands. */
   rules?: AllowRule[];
+  /** Step 2b: the session has a chat parent that may answer medium-risk requests (set by the manager when enabled). */
+  parentApprove?: boolean;
 }
 
 export interface PolicyRequest {
@@ -795,7 +799,23 @@ export function unwrapCodexCommand(command: unknown): string {
   return s;
 }
 
+/**
+ * Step 2b routing, applied after the base decision: only a plain medium-risk ask_user of a worker becomes ask_parent.
+ * Codex commands never route (an accepted Codex command runs outside the sandbox, J.4). high / deny / allow are untouched.
+ */
+export function routeToParent(ctx: PolicyContext, d: Decision): Decision {
+  if (!ctx.parentApprove || ctx.role !== "worker" || ctx.profile !== "worker") return d;
+  if (d.tier !== "ask_user" || d.risk !== "medium") return d;
+  if (d.kind === "other") return d;
+  if (ctx.agent === "codex" && d.kind === "command") return d;
+  return { ...d, tier: "ask_parent", reasons: [...d.reasons, "medium risk: your parent session may decide"] };
+}
+
 export function decide(ctx: PolicyContext, req: PolicyRequest): Decision {
+  return routeToParent(ctx, decideBase(ctx, req));
+}
+
+function decideBase(ctx: PolicyContext, req: PolicyRequest): Decision {
   const deny = denyRoots(ctx);
   const tool = req.tool;
   if (ctx.profile === "chat") {
@@ -835,6 +855,6 @@ export function decide(ctx: PolicyContext, req: PolicyRequest): Decision {
   return { tier: "ask_user", risk: "medium", kind: "other", reasons: [`no rule for tool ${tool}`], summary: tool };
 }
 
-/** Step 2a: nothing routes to a parent yet; a future ask_parent decision is shown to the user. */
+/** Tier to act on when the parent route is unavailable (disabled, no live parent, timeout): the user card. */
 export function effectiveTier(t: Tier): Exclude<Tier, "ask_parent"> { return t === "ask_parent" ? "ask_user" : t; }
 export { maxRisk };

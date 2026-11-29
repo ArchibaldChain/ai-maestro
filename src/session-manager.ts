@@ -22,6 +22,8 @@ export interface PendingApproval {
   ts: string;
   /** Policy decision that sent this request to the user (risk label, reasons, rule offer). */
   policy?: Decision;
+  /** Step 2b: set while/after the request was routed to the chat parent (it may answer via approve_request until `deadline`). */
+  routing?: { parentId: string; parentName: string; deadline: string; state: "waiting" | "escalated"; reason?: string };
 }
 
 /** Live (non-persisted) notifications pushed over SSE in addition to persisted events. */
@@ -80,6 +82,10 @@ export interface ManagerOptions {
   maxChildren?: number;
   /** Home dir for the policy's always-deny list (~/.ssh, ~/.codex, ...). Default os.homedir(); tests use a fake home. */
   home?: string;
+  /** Step 2b (default off): route medium-risk worker approvals to the chat parent first (MAESTRO_PARENT_APPROVE). */
+  parentApprove?: boolean;
+  /** How long the parent has to answer before the request falls back to the user card. Default 120 s. */
+  parentApproveTimeoutMs?: number;
 }
 
 function sumUsage(prev: any, u: any, costDelta: number) {
@@ -116,6 +122,9 @@ export class SessionManager extends EventEmitter {
   readonly maxRunning: number;
   readonly maxDepth: number;
   readonly maxChildren: number;
+  readonly parentApprove: boolean;
+  readonly parentApproveTimeoutMs: number;
+  private approvalTimers = new Map<string, NodeJS.Timeout>();
   private readonly o: ManagerOptions;
   private shuttingDown = false;
   private pendingStarts = new Set<Promise<AgentSession>>();
@@ -128,6 +137,8 @@ export class SessionManager extends EventEmitter {
     this.maxRunning = Math.max(1, o.maxRunning ?? 6);
     this.maxDepth = Math.max(1, o.maxDepth ?? 2);
     this.maxChildren = Math.max(1, o.maxChildren ?? 8);
+    this.parentApprove = !!o.parentApprove;
+    this.parentApproveTimeoutMs = Math.max(50, o.parentApproveTimeoutMs ?? 120_000);
     o.store.markAllDormant();
     for (const [agent, ad] of this.adapters) {
       const last = o.store.latestEvent("rate_limit", agent);
@@ -303,7 +314,7 @@ export class SessionManager extends EventEmitter {
     const ad = this.adapters.get(s.agent);
     const t = ad?.toolset({ role: s.role, profile, cwd: s.cwd });
     return {
-      mcp_tools: this.o.mcpUrl ? toolsForRole(s.role).map((n) => `${MCP_SERVER_NAME}.${n}`) : [],
+      mcp_tools: this.o.mcpUrl ? toolsForRole(s.role, this.parentApprove).map((n) => `${MCP_SERVER_NAME}.${n}`) : [],
       agent: s.agent,
       role: s.role,
       profile,
@@ -336,10 +347,11 @@ export class SessionManager extends EventEmitter {
 
   private spec(s: SessionRow, token: string | null): SessionSpec {
     const profile = profileOf(s);
-    const tools = toolsForRole(s.role);
+    const tools = toolsForRole(s.role, this.parentApprove);
     const mcpServers = this.o.mcpUrl && token && tools.length ? [{ name: MCP_SERVER_NAME, url: this.o.mcpUrl, token, tools }] : [];
     return { sessionId: s.id, cwd: s.cwd, role: s.role, profile, model: s.model, nativeId: s.native_id, mcpServers,
-      instructions: instructionsFor(s, profile, mcpServers.length > 0, s.parent_session_id ? this.o.store.getSession(s.parent_session_id)?.name ?? null : null) };
+      instructions: instructionsFor(s, profile, mcpServers.length > 0, s.parent_session_id ? this.o.store.getSession(s.parent_session_id)?.name ?? null : null,
+        this.parentApprove ? this.parentApproveTimeoutMs / 1000 : 0) };
   }
 
   sendMessage(id: string, text: string, trigger = "user") {
@@ -470,7 +482,8 @@ export class SessionManager extends EventEmitter {
   policyContext(s: SessionRow): PolicyContext {
     const project = this.o.store.getProject(s.project_id);
     return { role: s.role, profile: profileOf(s), agent: s.agent, cwd: s.cwd, projectDir: project?.path ?? s.cwd,
-      home: this.policyHome, dataDir: this.policyDataDir, rules: project ? this.o.store.listRules(project.id) : [] };
+      home: this.policyHome, dataDir: this.policyDataDir, rules: project ? this.o.store.listRules(project.id) : [],
+      parentApprove: this.parentApprove && !!this.canRouteTo(s) };
   }
 
   private decideFor(id: string, live: Live, r: ApprovalRequest): Decision | null {
@@ -506,16 +519,91 @@ export class SessionManager extends EventEmitter {
     return true;
   }
 
+  /** The chat parent that may answer this worker's medium-risk requests (step 2b), or null. */
+  private canRouteTo(s: SessionRow): SessionRow | null {
+    if (s.role !== "worker" || !s.parent_session_id) return null;
+    const p = this.o.store.getSession(s.parent_session_id);
+    return p && p.role === "chat" && p.status !== "archived" ? p : null;
+  }
+
+  private dropApproval(key: string): PendingApproval | undefined {
+    const a = this.approvals.get(key);
+    this.approvals.delete(key);
+    const t = this.approvalTimers.get(key);
+    if (t) { clearTimeout(t); this.approvalTimers.delete(key); }
+    return a;
+  }
+
+  /**
+   * Step 2b: send a medium-risk request to the chat parent as a message (wakes it if dormant) and arm the fallback timer.
+   * Returns false (-> user card at once) when the parent cannot be messaged. High risk / deny never get here (policy +
+   * the check below).
+   */
+  private routeApproval(childId: string, a: PendingApproval, r: ApprovalRequest, d: Decision): PendingApproval["routing"] | null {
+    if (d.tier !== "ask_parent" || d.risk !== "medium") return null;
+    const child = this.o.store.getSession(childId);
+    const parent = child ? this.canRouteTo(child) : null;
+    if (!child || !parent) return null;
+    const clip = (x: string, n: number) => (x.length > n ? x.slice(0, n - 1) + "…" : x);
+    const secs = Math.round(this.parentApproveTimeoutMs / 1000);
+    const text = [`[approval request from subsession ${child.name}] ${clip(d.summary.replace(/\s+/g, " "), 300)}`,
+      `(tool ${r.toolName}, risk ${d.risk}${d.reasons.length ? `: ${clip(d.reasons.join("; "), 300)}` : ""}).`,
+      d.command ? `Command: ${clip(d.command.replace(/\s+/g, " "), 400)}.` : "",
+      `Decide with ${MCP_SERVER_NAME} approve_request(session_id="${child.id}", request_id="${r.requestId}", allow=true|false, message?). Allow only what the task clearly needs; if you do not answer within ${secs}s the user is asked instead.`]
+      .filter(Boolean).join(" ");
+    try { this.sendMessage(parent.id, text, "approval-request"); }
+    catch (e: any) { this.record(childId, { kind: "status", payload: { approval_route_failed: { request_id: r.requestId, error: e.message } } }); return null; }
+    const key = `${childId}/${r.requestId}`;
+    const routing = { parentId: parent.id, parentName: parent.name, deadline: new Date(Date.now() + this.parentApproveTimeoutMs).toISOString(), state: "waiting" as const };
+    const timer = setTimeout(() => this.escalateApproval(key, "parent did not answer in time"), this.parentApproveTimeoutMs);
+    timer.unref();
+    this.approvalTimers.set(key, timer);
+    this.record(childId, { kind: "status", trigger: "policy", payload: { approval_routed: { request_id: r.requestId, tool_name: r.toolName, parent: parent.name, parent_id: parent.id, timeout_s: secs } },
+      text: `approval ${r.toolName} sent to parent ${parent.name} (${secs}s)` });
+    return routing;
+  }
+
+  /** The parent did not answer in time (or went away): the request stays pending, now as a normal user card. */
+  private escalateApproval(key: string, reason: string) {
+    const a = this.approvals.get(key);
+    const t = this.approvalTimers.get(key);
+    if (t) { clearTimeout(t); this.approvalTimers.delete(key); }
+    if (!a?.routing || a.routing.state !== "waiting") return;
+    a.routing = { ...a.routing, state: "escalated", reason };
+    this.record(a.sessionId, { kind: "status", trigger: "policy", payload: { approval_escalated: { request_id: a.requestId, tool_name: a.toolName, parent: a.routing.parentName, reason } },
+      text: `approval ${a.toolName} escalated to the user (${reason})` });
+    this.publish({ kind: "approvals", approvals: this.listApprovals() });
+  }
+
+  /** MCP approve_request: the chat parent answers a routed request of its direct child. */
+  parentDecide(parentId: string, sessionId: string, requestId: string, allow: boolean, message?: string) {
+    const parent = this.o.store.getSession(parentId);
+    const key = `${sessionId}/${requestId}`;
+    const a = this.approvals.get(key);
+    if (!parent || !a || !a.routing || a.routing.parentId !== parentId) throw new Error("no pending approval request from that sub-session is waiting for you (already answered, escalated to the user, or never routed to you)");
+    if (a.routing.state !== "waiting") throw new Error("this request was already escalated to the user; they decide now");
+    if (a.policy?.tier !== "ask_parent" || a.policy.risk !== "medium") throw new Error("only medium-risk requests can be answered by a parent");
+    this.finishApproval(sessionId, key, a, allow, allow ? undefined : message || `Denied by parent session ${parent.name}`,
+      { trigger: "parent", by: { type: "parent", id: parent.id, name: parent.name }, note: message });
+  }
+
   respondApproval(sessionId: string, requestId: string, allow: boolean, message?: string) {
     const key = `${sessionId}/${requestId}`;
     const a = this.approvals.get(key);
     if (!a) throw new Error("no such pending approval");
+    this.finishApproval(sessionId, key, a, allow, allow ? undefined : message || "Denied by user", { trigger: "user" });
+  }
+
+  private finishApproval(sessionId: string, key: string, a: PendingApproval, allow: boolean, denyMessage: string | undefined,
+    who: { trigger: "user" | "parent"; by?: { type: "parent"; id: string; name: string }; note?: string }) {
     const live = this.live.get(sessionId);
     if (!live?.handle?.alive) throw new Error("session process is not running");
-    live.handle.respondApproval(requestId, { allow, message });
-    this.approvals.delete(key);
-    this.record(sessionId, { kind: "approval_resp", trigger: "user", payload: { request_id: requestId, tool_name: a.toolName,
-      behavior: allow ? "allow" : "deny", message: allow ? undefined : message || "Denied by user", ...(a.policy ? { risk: a.policy.risk } : {}) } });
+    live.handle.respondApproval(a.requestId, { allow, message: denyMessage });
+    this.dropApproval(key);
+    this.record(sessionId, { kind: "approval_resp", trigger: who.trigger, payload: { request_id: a.requestId, tool_name: a.toolName,
+      behavior: allow ? "allow" : "deny", message: denyMessage, ...(a.policy ? { risk: a.policy.risk } : {}),
+      ...(who.by ? { decided_by: who.by, tier: "ask_parent", ...(who.note ? { parent_note: who.note.slice(0, 500) } : {}) } : {}) },
+      text: who.by ? `${allow ? "approved" : "denied"} by parent ${who.by.name}: ${a.toolName}${who.note ? ` (${who.note.slice(0, 200)})` : ""}` : undefined });
     this.publish({ kind: "approvals", approvals: this.listApprovals() });
     this.setStatus(sessionId, this.hasApprovals(sessionId) ? "awaiting_input" : "running");
   }
@@ -550,6 +638,8 @@ export class SessionManager extends EventEmitter {
 
   async shutdown() {
     this.shuttingDown = true;
+    for (const t of this.approvalTimers.values()) clearTimeout(t);
+    this.approvalTimers.clear();
     for (const l of this.live.values()) this.clearIdle(l);
     await Promise.allSettled([...this.pendingStarts]); // a handle still starting would otherwise outlive the store
     await Promise.all([...this.live.keys()].map((id) => this.stopProcess(id)));
@@ -581,8 +671,9 @@ export class SessionManager extends EventEmitter {
         const a: PendingApproval = { sessionId: id, requestId: r.requestId, toolName: r.toolName, input: r.input,
           description: r.description, agentId: r.agentId, agent: live.adapter.agent, ts: new Date().toISOString(), ...(policy ? { policy } : {}) };
         this.approvals.set(`${id}/${r.requestId}`, a);
+        if (policy) { const routing = this.routeApproval(id, a, r, policy); if (routing) a.routing = routing; }
         this.clearIdle(live);
-        const payload = policy && r.payload && typeof r.payload === "object" ? { ...(r.payload as object), policy } : r.payload;
+        const payload = policy && r.payload && typeof r.payload === "object" ? { ...(r.payload as object), policy, ...(a.routing ? { routing: a.routing } : {}) } : r.payload;
         this.record(id, { kind: "approval_req", agent_id: r.agentId ?? null, payload,
           text: `${policy ? `[${policy.risk}] ` : ""}${r.toolName} ${JSON.stringify(r.input)}${policy ? ` (${policy.reasons.join("; ")})` : ""}`.slice(0, 2000) });
         this.publish({ kind: "approvals", approvals: this.listApprovals() });
@@ -591,7 +682,7 @@ export class SessionManager extends EventEmitter {
       }
       case "approvals_dropped": {
         let n = 0;
-        for (const rid of e.requestIds) if (this.approvals.delete(`${id}/${rid}`)) n++;
+        for (const rid of e.requestIds) if (this.dropApproval(`${id}/${rid}`)) n++;
         if (n) this.publish({ kind: "approvals", approvals: this.listApprovals() });
         return;
       }
@@ -620,7 +711,7 @@ export class SessionManager extends EventEmitter {
       }
       case "exit": {
         const dropped = [...this.approvals.keys()].filter((k) => k.startsWith(`${id}/`));
-        for (const k of dropped) this.approvals.delete(k);
+        for (const k of dropped) this.dropApproval(k);
         if (dropped.length) this.publish({ kind: "approvals", approvals: this.listApprovals() });
         this.clearIdle(live);
         const wasTurn = live.turnActive;
@@ -642,7 +733,7 @@ export class SessionManager extends EventEmitter {
 }
 
 /** Short per-role instructions (G5: <= 2K chars; asserted in tests). */
-export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | "cwd" | "branch">, profile: PermissionProfile, mcp: boolean, parentName: string | null): string {
+export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | "cwd" | "branch">, profile: PermissionProfile, mcp: boolean, parentName: string | null, parentApproveSec = 0): string {
   const head = `You are running inside Maestro session "${s.name}" (agent ${s.agent}, role ${s.role}, profile ${profile}).`;
   if (s.role === "worker") {
     return [head, `You are a worker sub-session${parentName ? ` started by session "${parentName}"` : ""}. Work only in ${s.cwd}${s.branch ? ` (git worktree on branch ${s.branch}; commit there if useful)` : ""}.`,
@@ -654,5 +745,6 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
       : s.agent === "codex" ? "Your shell runs in a sandbox that sees only minimal system files: not the project, not the home directory, no network; nothing it writes is kept; approval requests are declined." : "You have no file or shell tools.",
     `To read or change code, run commands or do other project work, delegate with the ${MCP_SERVER_NAME} tool spawn_subsession (one clear, self-contained task each; in a git project it runs in its own worktree and branch).`,
     "Set wake_when_done:true to get a short message when it finishes; otherwise check with list_children / read_session. Use send_to_session for follow-ups and stop_session to stop one.",
-    "Each sub-session costs quota: do not spawn for things you can answer yourself."].join(" ");
+    "Each sub-session costs quota: do not spawn for things you can answer yourself.",
+    parentApproveSec > 0 ? `A sub-session's medium-risk approval request reaches you as a message starting with "[approval request from subsession". Answer it with approve_request (allow true/false, optional message). Allow only what that sub-session's task clearly needs, deny when unsure; unanswered requests go to the user after ${Math.round(parentApproveSec)}s.` : ""].filter(Boolean).join(" ");
 }
