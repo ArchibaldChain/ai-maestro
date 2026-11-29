@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-29（十四）：解决 §5.5 与 §12 想法的冲突（DECIDED）：**chat session 永远不给代码读取工具**，§5.5 不变；要理解代码就派生只读 worker 并取其报告（代价：简单问题也多一个 session / 延迟 / 额度，已接受）；§12 的只读 `git_diff` / 路径受限读取工具改为仅可用于 worker 身份。新增 §6.8「Worker 身份（worker role）」（DECIDED 方向，**未实现**，排在后期 M4+，晚于分级审批与能力模型）：按 `spawn_subsession` 可选参数 `worker_role` 选命名能力包（developer / reviewer / tester / researcher），建立在 §6.7 能力模型之上，与 `session.role`（session 种类）分开存放；鼓励跨 vendor 评审。术语决定：worker 永远指 sub-session（我们的 DB 行、树上可见、自有 MCP 身份与工具 profile），CLI 内部 subagent（Claude Agent 工具、Codex multi_agent）不是 worker（§6.4 补充）。§6.4、§11、§12 同步更新。本条只改文档。
 > 变更记录：2026-11-29（十三）：新增 §6.7「运行身份、沙箱现状与限制/沙箱计划」，记录现状事实（daemon 与子进程以普通 OS 用户运行、Claude 无 OS 沙箱、内置工具与 MCP 工具的归属）、能力（capability）胶水层方向（已决定，未实现）、限制与沙箱的分步计划（顺序已决定，具体规则待步骤 0 实验后定）；§11 M3 第 2 步加指针；§12 新增一组未决想法（均不承诺）。本条只改文档，不涉及代码。
 > 变更记录：2026-11-28（十二）：M3 第 1 步落地（§11 M3 状态）。产品决定：**用户手动建的 session 只能是 chat**；worker 只由 session 经 `spawn_subsession` 创建（`POST /api/sessions` 对 role≠chat 返回 400；UI 去掉 Role 选择；Codex 默认 chat，无 dev mode）。daemon 自带 MCP server `maestro-ai`：streamable HTTP `POST /mcp`（与 Web UI 同一监听地址），**每 session 一个 bearer token**（内存中，进程/thread 启动时签发、退出时作废；与 UI token 互不通用）；Claude 经 `--mcp-config` 文件里的 `${MAESTRO_MCP_TOKEN}` 占位 + 子进程 env 传入，Codex 经 thread 级 `mcp_servers.<name>.http_headers`。工具按角色分配：chat = spawn_subsession / list_children / read_session / send_to_session / stop_session / search_history；worker = report_result（worker 不能再派生，§5.5 未授权）。目标 session 一律按 parent 链校验为调用者的后代。worktree：`<project>/.maestro-ai/worktrees/<name>`，分支 `maestro/<name>`，`.maestro-ai/` 写入 `.git/info/exclude`。schema v3：`session.report`、`session.branch`。上限 `MAESTRO_MAX_DEPTH`（默认 2）、`MAESTRO_MAX_CHILDREN`（默认 8 个活子 session）。停止策略：停父默认只停父（子继续跑），UI 另有 "Stop with N sub-sessions"（`POST /stop {cascade:true}`）；`stop_session` 总是连同目标的后代一起停。分级审批（§6.6）推迟到 M3 第 2 步。§2、§3.2、§4、§5.1、§5.4、§5.5、§6.2、§6.6、§9、§11 同步更新；实跑记录见 m0-results.md I。
 > 变更记录：2026-11-27（十一）：新建 session 表单的 model 由自由文本改为下拉（§9）：`GET /api/models?agent=claude|codex`；Codex 列表来自 app-server `model/list`（仅 hidden=false，内存缓存约 10 分钟，失败时返回空列表 + `error`，不缓存太久），Claude 为静态默认 + opus/sonnet/haiku（`src/config.ts`，`MAESTRO_CLAUDE_MODELS` 可覆盖）；创建 Codex session 时按列表校验（列表取不到则跳过），不在列表则 400 并列出有效 id。失败 turn 的 JSON 错误体在 UI 显示为一行可读消息（HTTP 状态、code，model_not_found 带提示）+ 可折叠原始 JSON（`public/errfmt.js`）。
@@ -342,6 +343,7 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - 内置 subagent 在父进程内运行，继承父的限制（S1/S2），不能单独对话、不能单独停止。
 - 我们不单独管理它们。控制手段只有两个：(a) 不想要时，从 session 的工具集里去掉 Agent 工具；(b) UI 只读展示——Claude 用 stream 中的 `parent_tool_use_id` / task 事件分组；Codex 的 subagent 事件在 `exec --json` 中不可见，在 app-server 中未验证。
 - 任何需要单独管理、对话、停止、改权限的工作，一律用 `spawn_subsession`（可见 session，受 §5.4 工具管理）。
+- **术语（DECIDED）**：本文的 **worker** 永远指 **sub-session**——我们 DB 里的一行、在 UI 树上可见、有自己的 MCP 身份与工具 profile。CLI 内部的 **subagent**（Claude 的 Agent 工具、Codex 的 multi_agent）**不是 worker**：它们不可见（只读展示）、不能单独管理，并继承所属 session 的 profile（Codex 的继承在 S5c 中为 OBSERVED；Claude subagent 的 Bash 是否走我们的 stdio 审批 UNVERIFIED，见下一条与 §6.7 步骤 0）。Worker 身份（§6.8）只作用于 worker sub-session，不作用于 CLI subagent。
 - 未验证：Claude subagent 的 Bash 是否走 stdio approval（只读 `ls` 已知无提示直接运行，其余未测）；`allow` + `updatedInput` 是否生效。
 
 ### 6.5 allowlist 与 UI 可见性
@@ -379,7 +381,7 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 
 **能力（capability）胶水层（DECIDED 方向，未实现）**
 
-用“每 session 的能力列表”取代粗粒度的 chat / dev / worker profile，能力如 `read_project`、`write_project`、`run_commands`、`network`、`spawn_sessions` 等。`AgentAdapter`（§13.2）按 vendor 把能力翻译成具体配置：优先用内置工具；vendor 缺该能力时改用 maestro MCP 工具（例如 Codex chat 的只读代码访问，用路径受限的 MCP `read_file` / `git_diff`，见 §12）。审批分级按**能力**指派，不按工具名。现状：只有 profile 层和归一化审批事件，能力层未建。
+用“每 session 的能力列表”取代粗粒度的 chat / dev / worker profile，能力如 `read_project`、`write_project`、`run_commands`、`network`、`spawn_sessions` 等。`AgentAdapter`（§13.2）按 vendor 把能力翻译成具体配置：优先用内置工具；vendor 缺该能力时改用 maestro MCP 工具（例如 Codex 只读 worker 身份的代码访问，用路径受限的 MCP `read_file` / `git_diff`，见 §6.8 与 §12；chat session 不给代码读取工具，§5.5）。审批分级按**能力**指派，不按工具名。现状：只有 profile 层和归一化审批事件，能力层未建。
 
 **限制与沙箱计划（DECIDED 顺序；各步具体规则以步骤 0 的结果为准）**
 
@@ -399,6 +401,38 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - **步骤 4：父批准级与 UI**（§6.6 的 (b) 级：父可批准大部分请求，(c) 仅用户级保持不变）。
 
 **已知限制**：路径检查对文件工具是可靠的；但 Bash 是自由文本，**单靠规则无法做到安全**（引号、变量展开、脚本内部调用等都能绕过模式匹配）。所以对 Bash，规则只是减少打扰的策略，真正的底线只能来自 OS 级沙箱（或更低权限的 OS 用户，见 §12）；在这些落地前，Bash 的安全依赖“询问用户”。
+
+### 6.8 Worker 身份（worker role / 工人身份）
+
+标注同 §6.7。状态：**DECIDED 方向，NOT BUILT**；排在后期（M4 及以后，具体里程碑待定），晚于 §6.6 分级审批与 §6.7 能力模型——没有能力模型就没有可靠的“身份 = 能力包”。
+
+**定义**：worker 身份是一个有名字的**能力包**（§6.7 的 capability 集合），在 `spawn_subsession` 时选定（新增可选参数，暂名 `worker_role`；不传 = developer，即今天的 worker）。身份在 session 创建时固定，和 agent / model 一样不在运行中改。
+
+**命名注意**：现有 `session.role` 列（chat / worker / maestro）是 session 的**种类**，不是这里的身份。为避免混淆，身份用**单独字段**（DB 列暂名 `worker_role`，备选 `persona`），不复用、不扩展 `session.role` 的 CHECK。只有 `session.role = worker` 的行才可能有非空 `worker_role`。
+
+**初始身份**
+
+| 身份 | 能力 | 说明 |
+|---|---|---|
+| developer | 在自己 worktree 内读写；allowlist 内的 build / test 命令 | 等同今天的 worker |
+| reviewer | 只读；通过只读工具看 diff / 日志；无写、无网络 | 输出评审报告（经 `report_result`） |
+| tester | 读 + 运行测试命令；不改源码 | 失败时报告失败，不自己去修 |
+| researcher | 只读；以后可选 web | 调研并报告 |
+
+**按 vendor 的强制方式（全部 UNVERIFIED，须在能力模型落地时逐项实验）**
+
+- Claude reviewer：`--tools` 只给读类工具（无 Edit / Write / Bash），外加 maestro 的只读 MCP `git_diff`（路径受限；MCP 工具在沙箱外运行，必须自己限范围，§6.7）。
+- Codex reviewer：用只读沙箱（read-only sandbox）；是否需要同样的 `git_diff` MCP 取决于只读沙箱下 `git diff` 能否直接运行。
+- tester：Bash 走 allowlist + 询问（§6.5 / §6.6）；Bash 单靠规则不安全（§6.7 已知限制），真正底线仍要靠 OS 沙箱。
+- researcher 的 web 能力属“仅用户”级（§6.6），默认关。
+
+**跨 vendor 评审（鼓励）**：例如 Claude 写的代码交给 Codex 评审。因为 agent / model 在 session 创建时就固定，每个 worker 本来就能选不同 vendor，所以这天然成立，不需要额外机制。
+
+**典型流程**：父 chat session `spawn_subsession(worker_role=developer)` → 在 developer 的分支上派 reviewer → 再派 tester；每个都经 `report_result` 回报，由父决定下一步（继续修、合并、还是问用户）。
+
+**与 chat session 的关系（DECIDED）**：chat session **永远不获得**代码读取 / 搜索工具（§5.5 不变）。要理解代码，chat session 派一个只读 worker（reviewer / researcher）并拿它的报告。代价：简单问题也多一个 session、更多延迟和额度——已接受，换来 chat 的工具面和上下文保持最小。只读 `git_diff` / 路径受限读取工具只可能出现在 worker 身份里，不给 chat。
+
+**术语**：这里的 worker 是 **sub-session**；CLI 内部 subagent（Claude Agent 工具、Codex multi_agent）不是 worker，不带身份，继承所属 session 的 profile（见 §6.4）。
 
 ---
 
@@ -545,6 +579,8 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 | **M4** | Maestro 角色 session + 专用工具 + awaiting 提示（Web UI 内置顶/标红，tab 标题计数） | 从手机让 Maestro 角色 在指定 project 开 session 并取回结果；Maestro 角色 上下文中不出现 awaiting 事件 |
 | **M5** | memory 层 + task record + handoff + 额度监控/切换 | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 Codex session，新 session 能凭 brief 继续任务 |
 
+**后期（未排期）**：§6.8 的 worker 身份（developer / reviewer / tester / researcher）排在 M4 之后（DECIDED 方向，NOT BUILT），前置为 §6.6 分级审批与 §6.7 能力模型。
+
 **M0 spike 列表**：
 
 | # | 问题 | 方法 | 状态 / 结论 |
@@ -579,7 +615,7 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 未决想法（**UNDECIDED**，只记录，不承诺；沙箱/限制的已定计划见 §6.7）：
 - 给 daemon 单独的低权限 OS 用户：最彻底，但很重（project 目录和凭据都要重新配置）。
 - 用户自定义工具（名称、输入 schema、脚本、允许的角色、审批级别），以及 per-project 的外部 MCP server 供 worker 使用（chat session 默认关闭）。
-- 给 chat session 的只读 maestro MCP 工具：`read_file`（路径受限）与 `git_diff` / `git_status`。注意这与 §5.5 “明确不提供 chat 的代码读取工具”冲突，若采用须同时改该条。
+- 只读 maestro MCP 工具 `read_file`（路径受限）与 `git_diff` / `git_status`：**DECIDED：只可能用于 worker 身份（reviewer 等，§6.8），chat session 永远不给**（§5.5 保持不变）。chat 要理解代码就派只读 worker 取报告；代价是简单问题多一个 session / 延迟 / 额度，已接受。
 - 开启 web search / fetch：用 CLI 内置，还是 daemon 自己的 `web_fetch`（带域名 allowlist）；归“仅用户”级（§6.6）；Codex 自带的 web 工具须另行检查/关闭。
 - A2A 协议：本机父子 session 用 MCP 已够，不需要；以后可能作为外部 agent / 多节点（§13.1、§13.2）的一种 AgentAdapter；协议成熟度**未核实**。
 - worker session 的 opt-in 浏览器 / computer-use：按 session 开启，仅用户批准，最好用独立的、未登录的浏览器 profile；在我们的 headless stream-json 启动方式下**未验证**。
