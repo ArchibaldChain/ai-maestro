@@ -1,6 +1,6 @@
 // Real end-to-end run of M3 step 1 against the installed CLIs (subscription login, no API keys):
 // a chat session calls spawn_subsession, the worker runs in a real git worktree of a scratch repo, its write goes
-// through the UI approval flow (approved here via the API), it calls report_result, and the parent is woken by
+// through the approval flow (M3 step 2a: auto-allowed by the policy inside the worktree; other cards approved here via the API), it calls report_result, and the parent is woken by
 // wake_when_done. Plus negative checks on identity / descendant scoping that need no model turns.
 // Usage: node scripts/e2e-subsession-real.ts <scratch-dir> [claude|codex|both] [codex-model]
 // The daemon runs in-process (scripts/inproc-daemon.ts) on a random loopback port with <scratch>/data as data dir.
@@ -95,7 +95,10 @@ async function runCase(agent: "claude" | "codex", model: string | undefined, nam
   const wt = path.join(repo, ".maestro-ai", "worktrees", name);
   log("child", JSON.stringify({ id: c.id, role: c.role, agent: c.agent, model: c.model, cwd: c.cwd, branch: c.branch, status: c.status, report: c.report }));
   check(`${agent}: child is a worker in the worktree on maestro/${name}`, c.role === "worker" && c.cwd === wt && c.branch === `maestro/${name}`);
-  check(`${agent}: write went through the approval flow`, decisions.some((d) => d.startsWith("ALLOW")));
+  const autoAllowed = (await get(`/api/sessions/${child.id}/events`)).some((e: any) => e.kind === "approval_resp" && JSON.parse(e.payload).auto
+    && JSON.parse(e.payload).behavior === "allow" && /hello\.txt/.test(e.text ?? ""));
+  // M3 step 2a: a write inside the worker's own worktree is auto-allowed by the policy (no card)
+  check(`${agent}: write went through the approval flow (card allowed or auto-allowed by the policy)`, decisions.some((d) => d.startsWith("ALLOW")) || autoAllowed);
   const hello = path.join(wt, "hello.txt");
   check(`${agent}: hello.txt in the worktree contains hi`, fs.existsSync(hello) && fs.readFileSync(hello, "utf8").trim() === "hi");
   check(`${agent}: main working tree untouched`, !fs.existsSync(path.join(repo, "hello.txt")) && git(repo, "status", "--porcelain") === "");

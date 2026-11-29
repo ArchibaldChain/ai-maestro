@@ -91,12 +91,16 @@ try {
   log("T2", JSON.stringify(t2.reply), t2.decisions);
   const v2 = await get(`/api/sessions/${s.id}`);
   log("T2 init tools", JSON.stringify(v2.toolset.init_tools));
-  check("T2 allow -> allowed.txt written", fs.existsSync(path.join(proj, "allowed.txt")) && t2.decisions.length > 0);
+  // M3 step 2a: dev mode uses the policy; a write inside the project dir (= cwd) is auto-allowed without a card
+  const t2auto = (await get(`/api/sessions/${s.id}/events`)).some((e: any) => e.kind === "approval_resp" && JSON.parse(e.payload).auto && JSON.parse(e.payload).behavior === "allow");
+  check("T2 in-project write auto-allowed by the policy -> allowed.txt written, no card", fs.existsSync(path.join(proj, "allowed.txt")) && t2auto && t2.decisions.length === 0);
   check("T2 same native session id after restart", v2.native_id === v1.native_id);
 
-  const t3 = await turn(s.id, "Use the Write tool to create the file denied.txt in the current directory with the content: no. Use no other tools. If it is denied, just say so.", () => false);
+  const outFile = path.join(scratch, "outside", "denied.txt");
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  const t3 = await turn(s.id, `Use the Write tool to create the file ${outFile} with the content: no. Use no other tools. If it is denied, just say so.`, (a) => (a.policy?.risk === "high" ? false : null));
   log("T3", JSON.stringify(t3.reply), t3.decisions, "denials", JSON.stringify(t3.denials));
-  check("T3 deny -> denied.txt absent, in permission_denials", !fs.existsSync(path.join(proj, "denied.txt")) && (t3.denials?.length ?? 0) > 0);
+  check("T3 outside write -> high-risk card, user deny -> file absent, in permission_denials", !fs.existsSync(outFile) && t3.decisions.length > 0 && (t3.denials?.length ?? 0) > 0);
 
   const t4 = await turn(s.id, "What was the codeword I gave you at the start? Reply with just the codeword.", () => null);
   log("T4", JSON.stringify(t4.reply));
