@@ -334,8 +334,10 @@ class CodexSession implements AgentSession, ThreadHandler {
       toolName = `mcp__${p.serverName}`; input = { message: p.message, tool_params: p._meta?.tool_params };
       description = p._meta?.tool_description ?? description;
     }
+    const readPaths = (Array.isArray(p.commandActions) ? p.commandActions : []).map((a: any) => a?.path).filter((x: unknown) => typeof x === "string" && x);
     this.sink({ type: "approval_req", request: { requestId, toolName, input, description,
-      payload: { request_id: requestId, request: { subtype: method, tool_name: toolName, input, description }, codex: { method, params: p } } } });
+      payload: { request_id: requestId, request: { subtype: method, tool_name: toolName, input, description }, codex: { method, params: p } },
+      hints: { toolUseId: p.itemId ?? null, readPaths, grantRoot: typeof p.grantRoot === "string" ? p.grantRoot : null } } });
   }
 
   onServerDown(willRestart: boolean) {
@@ -500,8 +502,8 @@ export class CodexAdapter implements AgentAdapter {
     const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
     return { profile: spec.profile, configured_tools: ["shell (exec_command)", "apply_patch", "built-in Codex tools"],
       mcp_servers: [MCP_SERVER_NAME, "(user-configured Codex MCP servers load; they run outside the sandbox)"],
-      sandbox: (s as any).sandbox ?? "permission profile 'chat'", approval_policy: String(s.approvalPolicy),
-      notes: "workspace-write sandbox; commands/file changes outside the safe set ask for approval in the UI" };
+      sandbox: (s as any).sandbox ?? "permission profile 'chat'", approval_policy: `${s.approvalPolicy} + daemon policy: file changes inside the worktree are auto-accepted; every command asks you (with a risk label), because an accepted command runs outside the sandbox`,
+      notes: "workspace-write sandbox; credential dirs are always declined" };
   }
 
   private async open(spec: SessionSpec, resumeId: string | null, sink: Sink) {

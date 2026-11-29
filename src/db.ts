@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { migrate, type MigrateResult } from "./migrations.ts";
+import type { AllowRule, RuleKind } from "./policy.ts";
 
 export type SessionStatus =
   | "running" | "queued" | "waking" | "idle" | "awaiting_input" | "dormant" | "error" | "archived";
@@ -110,6 +111,31 @@ export class Store {
 
   getProject(id: string): ProjectRow | undefined {
     return this.db.prepare("SELECT * FROM project WHERE id = ?").get(id) as ProjectRow | undefined;
+  }
+
+  /** Project by id or by its (unique) name: the `<key>` of /api/projects/<key>/... */
+  projectByKey(key: string): ProjectRow | undefined {
+    return this.db.prepare("SELECT * FROM project WHERE id = ? OR name = ? LIMIT 1").get(key, key) as ProjectRow | undefined;
+  }
+
+  listProjects(): ProjectRow[] {
+    return this.db.prepare("SELECT * FROM project ORDER BY name").all() as unknown as ProjectRow[];
+  }
+
+  /** Allow rules of one project (schema v4, design §6.5), oldest first. */
+  listRules(projectId: string): AllowRule[] {
+    return this.db.prepare("SELECT * FROM allow_rule WHERE project = ? ORDER BY created_at, id").all(projectId) as unknown as AllowRule[];
+  }
+
+  addRule(r: { project: string; kind: RuleKind; pattern: string; createdBy: string; note?: string | null }): AllowRule {
+    const id = crypto.randomUUID();
+    this.db.prepare("INSERT INTO allow_rule (id, project, kind, pattern, created_by, created_at, note) VALUES (?,?,?,?,?,?,?)")
+      .run(id, r.project, r.kind, r.pattern, r.createdBy, now(), r.note ?? null);
+    return this.db.prepare("SELECT * FROM allow_rule WHERE id = ?").get(id) as unknown as AllowRule;
+  }
+
+  deleteRule(projectId: string, id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM allow_rule WHERE project = ? AND id = ?").run(projectId, id).changes) > 0;
   }
 
   /** Non-archived session of a project with this name (sub-session names must be unique per project). */

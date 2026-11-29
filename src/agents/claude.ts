@@ -81,10 +81,14 @@ class ClaudeSession implements AgentSession {
         }
         return;
       }
-      case "permission_request":
+      case "permission_request": {
+        const r = e.raw?.request ?? {};
+        const str = (v: unknown) => (typeof v === "string" && v ? v : null);
         this.sink({ type: "approval_req", request: { requestId: e.requestId, toolName: e.toolName, input: e.input,
-          description: e.description, agentId: e.agentId, payload: e.raw } });
+          description: e.description, agentId: e.agentId, payload: e.raw,
+          hints: { toolUseId: str(e.toolUseId), blockedPath: str(r.blocked_path), decisionReason: str(r.decision_reason), decisionReasonType: str(r.decision_reason_type) } } });
         return;
+      }
       case "rate_limit": {
         const q = normalizeClaudeQuota(e.info);
         if (q) this.sink({ type: "quota", quota: q, raw: e.info });
@@ -146,7 +150,8 @@ export class ClaudeAdapter implements AgentAdapter {
   validate(_spec: Pick<SessionSpec, "role" | "profile">) { /* all roles supported */ }
 
   toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
-    return { profile: spec.profile, configured_tools: [...PROFILE_TOOLS[spec.profile]], mcp_servers: ["maestro-ai (strict: no other MCP server)"] };
+    return { profile: spec.profile, configured_tools: [...PROFILE_TOOLS[spec.profile]], mcp_servers: ["maestro-ai (strict: no other MCP server)"],
+      ...(spec.profile === "chat" ? {} : { approval_policy: "stdio, decided by the daemon policy: writes inside the session dir and read-only commands are auto-allowed; protected files, paths outside, network, installs and other risky commands ask you; credential dirs are denied" }) };
   }
 
   private open(spec: SessionSpec, resumeId: string | null, sink: Sink): AgentSession {

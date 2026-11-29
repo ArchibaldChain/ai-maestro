@@ -1,12 +1,14 @@
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { MCP_SERVER_NAME } from "./config.ts";
 import { createAdapterRegistry } from "./agents/registry.ts";
 import { toolsForRole } from "./mcp.ts";
 import { createWorktree, gitToplevel, SUBSESSION_NAME } from "./worktree.ts";
-import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, Quota, SessionSpec } from "./agents/types.ts";
+import { decide, effectiveTier, type Decision, type PolicyContext } from "./policy.ts";
+import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, ApprovalRequest, Quota, SessionSpec } from "./agents/types.ts";
 import type { AgentKind, EventRow, PermissionProfile, Role, SessionRow, SessionStatus, Store } from "./db.ts";
 
 export interface PendingApproval {
@@ -18,6 +20,8 @@ export interface PendingApproval {
   agentId?: string;
   agent?: AgentKind;
   ts: string;
+  /** Policy decision that sent this request to the user (risk label, reasons, rule offer). */
+  policy?: Decision;
 }
 
 /** Live (non-persisted) notifications pushed over SSE in addition to persisted events. */
@@ -74,6 +78,8 @@ export interface ManagerOptions {
   /** Sub-session limits: depth below a top-level session, live children per parent. */
   maxDepth?: number;
   maxChildren?: number;
+  /** Home dir for the policy's always-deny list (~/.ssh, ~/.codex, ...). Default os.homedir(); tests use a fake home. */
+  home?: string;
 }
 
 function sumUsage(prev: any, u: any, costDelta: number) {
@@ -457,6 +463,49 @@ export class SessionManager extends EventEmitter {
     this.setStatus(id, "running");
   }
 
+  get policyHome() { return this.o.home ?? os.homedir(); }
+  get policyDataDir() { return path.resolve(this.o.dataDir); }
+
+  /** Policy context of a session (design §6.6): role, agent, cwd/worktree, project dir, the project's allow rules. */
+  policyContext(s: SessionRow): PolicyContext {
+    const project = this.o.store.getProject(s.project_id);
+    return { role: s.role, profile: profileOf(s), agent: s.agent, cwd: s.cwd, projectDir: project?.path ?? s.cwd,
+      home: this.policyHome, dataDir: this.policyDataDir, rules: project ? this.o.store.listRules(project.id) : [] };
+  }
+
+  private decideFor(id: string, live: Live, r: ApprovalRequest): Decision | null {
+    const s = this.o.store.getSession(id);
+    if (!s) return null;
+    try {
+      const h = r.hints ?? {};
+      return decide(this.policyContext(s), { tool: r.toolName, input: r.input, blockedPath: h.blockedPath, decisionReason: h.decisionReason,
+        decisionReasonType: h.decisionReasonType, readPaths: h.readPaths, grantRoot: h.grantRoot });
+    } catch (err: any) {
+      // never auto-resolve on a policy bug: the request goes to the user as before
+      this.record(id, { kind: "error", payload: { policy_error: String(err?.message ?? err), tool_name: r.toolName } });
+      return null;
+    }
+  }
+
+  /**
+   * allow / deny decisions are answered at once: no card, one approval_resp event (auto:true + tier, risk, reasons, rule)
+   * that the UI shows as a muted line under the tool. Returns false when the request must go to the user.
+   */
+  private autoResolve(id: string, live: Live, r: ApprovalRequest, d: Decision): boolean {
+    const tier = effectiveTier(d.tier);
+    if (tier === "ask_user" || !live.handle?.alive) return false;
+    const allow = tier === "allow";
+    const message = allow ? undefined : `Denied by Maestro policy: ${d.reasons.join("; ")}. This is a fixed rule; do not retry it another way. Ask the user if you really need it.`;
+    try { live.handle.respondApproval(r.requestId, { allow, message }); }
+    catch (err: any) { this.record(id, { kind: "error", payload: { policy_respond_failed: err.message, request_id: r.requestId } }); return false; }
+    const verb = allow ? (d.rule ? "auto-allowed by project rule" : "auto-allowed") : "denied by policy";
+    this.record(id, { kind: "approval_resp", trigger: "policy", agent_id: r.agentId ?? null,
+      payload: { request_id: r.requestId, tool_name: r.toolName, tool_use_id: r.hints?.toolUseId ?? null, behavior: allow ? "allow" : "deny", auto: true,
+        tier, risk: d.risk, reasons: d.reasons, summary: d.summary, ...(d.rule ? { rule: d.rule } : {}), ...(message ? { message } : {}) },
+      text: `${verb} ${r.toolName}: ${d.summary} (${d.reasons.join("; ")})`.slice(0, 2000) });
+    return true;
+  }
+
   respondApproval(sessionId: string, requestId: string, allow: boolean, message?: string) {
     const key = `${sessionId}/${requestId}`;
     const a = this.approvals.get(key);
@@ -466,7 +515,7 @@ export class SessionManager extends EventEmitter {
     live.handle.respondApproval(requestId, { allow, message });
     this.approvals.delete(key);
     this.record(sessionId, { kind: "approval_resp", trigger: "user", payload: { request_id: requestId, tool_name: a.toolName,
-      behavior: allow ? "allow" : "deny", message: allow ? undefined : message || "Denied by user" } });
+      behavior: allow ? "allow" : "deny", message: allow ? undefined : message || "Denied by user", ...(a.policy ? { risk: a.policy.risk } : {}) } });
     this.publish({ kind: "approvals", approvals: this.listApprovals() });
     this.setStatus(sessionId, this.hasApprovals(sessionId) ? "awaiting_input" : "running");
   }
@@ -527,12 +576,15 @@ export class SessionManager extends EventEmitter {
       }
       case "approval_req": {
         const r = e.request;
+        const policy = this.decideFor(id, live, r);
+        if (policy && this.autoResolve(id, live, r, policy)) return;
         const a: PendingApproval = { sessionId: id, requestId: r.requestId, toolName: r.toolName, input: r.input,
-          description: r.description, agentId: r.agentId, agent: live.adapter.agent, ts: new Date().toISOString() };
+          description: r.description, agentId: r.agentId, agent: live.adapter.agent, ts: new Date().toISOString(), ...(policy ? { policy } : {}) };
         this.approvals.set(`${id}/${r.requestId}`, a);
         this.clearIdle(live);
-        this.record(id, { kind: "approval_req", agent_id: r.agentId ?? null, payload: r.payload,
-          text: `${r.toolName} ${JSON.stringify(r.input)}`.slice(0, 2000) });
+        const payload = policy && r.payload && typeof r.payload === "object" ? { ...(r.payload as object), policy } : r.payload;
+        this.record(id, { kind: "approval_req", agent_id: r.agentId ?? null, payload,
+          text: `${policy ? `[${policy.risk}] ` : ""}${r.toolName} ${JSON.stringify(r.input)}${policy ? ` (${policy.reasons.join("; ")})` : ""}`.slice(0, 2000) });
         this.publish({ kind: "approvals", approvals: this.listApprovals() });
         this.setStatus(id, "awaiting_input");
         return;
@@ -594,7 +646,7 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
   const head = `You are running inside Maestro session "${s.name}" (agent ${s.agent}, role ${s.role}, profile ${profile}).`;
   if (s.role === "worker") {
     return [head, `You are a worker sub-session${parentName ? ` started by session "${parentName}"` : ""}. Work only in ${s.cwd}${s.branch ? ` (git worktree on branch ${s.branch}; commit there if useful)` : ""}.`,
-      "Never run git push and never touch files outside this directory. Writes and commands may need the user's approval; wait for it.",
+      "Never run git push and never touch files outside this directory. Writes and commands may need the user's approval; wait for it. A request denied by Maestro policy is final: do not retry it another way.",
       mcp ? `When the task is finished, failed or blocked, call the report_result tool of the ${MCP_SERVER_NAME} MCP server once with status and a short summary: that is how your result reaches your parent.` : ""].filter(Boolean).join(" ");
   }
   if (!mcp) return `${head} Work only in ${s.cwd}.`;

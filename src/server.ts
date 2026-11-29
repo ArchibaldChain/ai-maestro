@@ -7,6 +7,7 @@ import { createMcpHandler } from "./mcp.ts";
 import { tokenEquals } from "./net.ts";
 import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
 import { ModelCatalog } from "./models.ts";
+import { canonicalRulePattern } from "./policy.ts";
 import type { Store } from "./db.ts";
 import type { LiveMessage, SessionManager } from "./session-manager.ts";
 
@@ -167,6 +168,35 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: "chat" }); }
         catch (e: any) { throw new HttpError(400, e.message); }
         return send(res, 201, sessionView(s.id));
+      }
+
+      if (req.method === "GET" && p === "/api/projects") {
+        return send(res, 200, store.listProjects().map((x) => ({ id: x.id, name: x.name, path: x.path, rules: store.listRules(x.id).length })));
+      }
+
+      // Per-project allow rules (design §6.5; schema v4). UI token only; JSON POST (CSRF guard in readJson).
+      const pr = /^\/api\/projects\/([^/]+)\/rules(?:\/([0-9a-f-]{36}))?$/.exec(p);
+      if (pr) {
+        const project = store.projectByKey(decodeURIComponent(pr[1]));
+        if (!project) throw new HttpError(404, "no such project");
+        if (req.method === "GET" && !pr[2]) return send(res, 200, store.listRules(project.id));
+        if (req.method === "POST" && !pr[2]) {
+          const b = await readJson(req);
+          if (b.note != null && (typeof b.note !== "string" || b.note.length > 200)) throw new HttpError(400, "note must be a string (max 200 chars)");
+          let pattern: string;
+          try {
+            pattern = canonicalRulePattern(b.kind, b.pattern, { role: "worker", profile: "worker", agent: "claude", cwd: project.path, projectDir: project.path,
+              home: manager.policyHome, dataDir: manager.policyDataDir, rules: [] });
+          } catch (e: any) { throw new HttpError(400, e.message); }
+          const dup = store.listRules(project.id).find((r) => r.kind === b.kind && r.pattern === pattern);
+          if (dup) return send(res, 200, dup);
+          return send(res, 201, store.addRule({ project: project.id, kind: b.kind, pattern, createdBy: "user", note: b.note ?? null }));
+        }
+        if (req.method === "DELETE" && pr[2]) {
+          if (!store.deleteRule(project.id, pr[2])) throw new HttpError(404, "no such rule");
+          return send(res, 200, { ok: true });
+        }
+        throw new HttpError(405, "method not allowed");
       }
 
       const m = /^\/api\/sessions\/([0-9a-f-]{36})(\/.*)?$/.exec(p);

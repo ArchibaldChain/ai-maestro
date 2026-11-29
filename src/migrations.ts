@@ -161,6 +161,25 @@ ALTER TABLE session ADD COLUMN branch TEXT;
 CREATE INDEX IF NOT EXISTS session_project_name ON session(project_id, name);`);
     },
   },
+  {
+    // M3 step 2a (design §6.5, §6.6): per-project allow rules for medium-risk clean Bash commands. A new table only:
+    // the event table and its append-only / FTS triggers are not touched.
+    version: 4,
+    name: "allow_rule table (per-project Bash allow rules, M3 step 2a)",
+    up: (db) => {
+      db.exec(`CREATE TABLE allow_rule (
+  id TEXT PRIMARY KEY,
+  project TEXT NOT NULL REFERENCES project(id),
+  kind TEXT NOT NULL CHECK (kind IN ('bash_exact','bash_prefix')),
+  pattern TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  note TEXT,
+  UNIQUE (project, kind, pattern)
+);
+CREATE INDEX allow_rule_project ON allow_rule(project);`);
+    },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

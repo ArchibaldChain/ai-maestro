@@ -106,11 +106,19 @@ test("codex worker: refuses maestro role, streams, approvals allow/deny, auto-ac
     ap = await t.approval(s.id);
     t.manager.respondApproval(s.id, ap.approvals[0].requestId, false, "no");
     await t.reply(s.id, "cmd: declined");
-    // file change approval carries the diff from item/started
+    assert.equal(a1.policy.risk, "medium"); assert.equal(a1.policy.tier, "ask_user"); // Codex commands always go to the user
+    // file change inside the session cwd: auto-accepted by the policy (no card, approval_resp auto:true)
     t.manager.sendMessage(s.id, "PATCH");
+    await t.reply(s.id, "patch: accepted");
+    const auto = t.store.eventsAfter(0, s.id).filter((e) => e.kind === "approval_resp").map((e) => JSON.parse(e.payload)).find((p) => p.auto);
+    assert.equal(auto.tier, "allow"); assert.equal(auto.tool_name, "file_change"); assert.match(auto.reasons[0], /inside worktree/);
+    assert.ok(auto.tool_use_id.startsWith("patch-"));
+    // file change outside: card with risk high; it carries the diff from item/started
+    t.manager.sendMessage(s.id, "PATCH@/etc/maestro-test-outside.txt");
     ap = await t.approval(s.id);
     assert.equal(ap.approvals[0].toolName, "file_change");
-    assert.equal(ap.approvals[0].input.changes[0].path, "hello.txt");
+    assert.equal(ap.approvals[0].input.changes[0].path, "/etc/maestro-test-outside.txt");
+    assert.equal(ap.approvals[0].policy.risk, "high");
     t.manager.respondApproval(s.id, ap.approvals[0].requestId, false);
     await t.reply(s.id, "patch: declined");
     // elicitation: our own server auto-accepted, any other server goes to the UI
@@ -135,9 +143,9 @@ test("codex worker: refuses maestro role, streams, approvals allow/deny, auto-ac
     assert.match(start.params.developerInstructions, /Maestro session/);
     assert.ok(!JSON.stringify(calls).includes("danger-full-access"));
     const decisions = calls.filter((c) => c.response != null).map((c) => c.result);
-    assert.deepEqual(decisions.slice(0, 3), [{ decision: "accept" }, { decision: "decline" }, { decision: "decline" }]);
-    assert.deepEqual(decisions[3], { action: "accept", content: {} });
-    assert.deepEqual(decisions[4], { action: "decline" });
+    assert.deepEqual(decisions.slice(0, 4), [{ decision: "accept" }, { decision: "decline" }, { decision: "accept" }, { decision: "decline" }]);
+    assert.deepEqual(decisions[4], { action: "accept", content: {} });
+    assert.deepEqual(decisions[5], { action: "decline" });
     const kinds = new Set(t.store.eventsAfter(0, s.id).map((e) => e.kind));
     for (const k of ["user_msg", "assistant_msg", "tool_use", "tool_result", "approval_req", "approval_resp", "usage", "rate_limit", "status"] as const) assert.ok(kinds.has(k), k);
     assert.ok(fs.readFileSync(path.join(t.dir, "sessions", s.id, "raw.jsonl"), "utf8").includes("item/agentMessage/delta"));

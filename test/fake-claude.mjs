@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Fake `claude -p --input-format stream-json --output-format stream-json` for tests.
 // Emits event shapes copied from real 2.1.329 output (docs/m0-samples, probe runs).
-// Trigger words in the user message: WRITE -> can_use_tool round trip (writes out.txt in cwd on allow); CRASH -> exit 3;
+// Trigger words in the user message: WRITE -> can_use_tool round trip (writes out.txt in cwd on allow; WRITE@<path> writes
+// that path instead, relative to cwd); BASH{<command>} -> Bash can_use_tool round trip (nothing is run); CRASH -> exit 3;
 // GARBAGE -> non-JSON line; SLOW -> 400 ms turn. Only the text before the first "MCPCALL:" is scanned for these words.
 // MCPCALL:<tool> <json args to end of message> -> calls the tool on the server from --mcp-config (streamable HTTP, ${VAR}
 // expanded from env like the real CLI) and replies "mcp <tool>: <result text>".  MCPLIST -> replies with the tool names.
@@ -58,9 +59,26 @@ async function turn(text) {
   if (pre.includes("SLOW")) await new Promise((r) => setTimeout(r, 400));
   const denials = [];
   let reply = `echo: ${text}`;
+  const bash = /BASH\{([^}]*)\}/.exec(pre);
+  if (bash) {
+    const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
+    const input = { command: bash[1], description: "fake bash" };
+    out({ type: "assistant", message: { id: "msg_b", role: "assistant", content: [{ type: "tool_use", id: toolUseId, name: "Bash", input }] }, parent_tool_use_id: null, session_id: sessionId });
+    const requestId = crypto.randomUUID();
+    const decision = await new Promise((resolve) => {
+      waiters.set(requestId, resolve);
+      out({ type: "control_request", request_id: requestId, request: { subtype: "can_use_tool", tool_name: "Bash", display_name: "Bash", input,
+        description: "fake bash", permission_suggestions: [], tool_use_id: toolUseId } });
+    });
+    const ok = decision.behavior === "allow";
+    out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: !ok, content: ok ? "(not run)" : decision.message }] }, parent_tool_use_id: null, session_id: sessionId });
+    if (!ok) denials.push({ tool_name: "Bash", tool_use_id: toolUseId, tool_input: input });
+    reply = ok ? "bash: allowed" : `bash: denied: ${decision.message}`;
+  }
   if (pre.includes("WRITE")) {
     const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
-    const input = { file_path: process.cwd() + "/out.txt", content: "hi" };
+    const target = /WRITE@(\S+)/.exec(pre)?.[1];
+    const input = { file_path: target ? (target.startsWith("/") ? target : process.cwd() + "/" + target) : process.cwd() + "/out.txt", content: "hi" };
     out({ type: "assistant", message: { id: "msg_1", role: "assistant", content: [{ type: "tool_use", id: toolUseId, name: "Write", input }] }, parent_tool_use_id: null, session_id: sessionId });
     const requestId = crypto.randomUUID();
     const decision = await new Promise((resolve) => {

@@ -102,12 +102,7 @@ test("spawn_subsession end to end (fake claude): worktree, approval on the child
     assert.match(fs.readFileSync(path.join(repo, ".git", "info", "exclude"), "utf8"), /^\.maestro-ai\/$/m);
     assert.equal(git(repo, "status", "--porcelain"), ""); // main tree untouched
 
-    // the worker's write goes through the normal approval flow, on the child
-    const ap = await t.next((m) => m.kind === "approvals" && m.approvals.some((a) => a.sessionId === child.id));
-    const a = (ap as any).approvals.find((x: any) => x.sessionId === child.id);
-    assert.equal(a.toolName, "Write");
-    assert.equal(t.store.getSession(child.id)!.status, "awaiting_input");
-    assert.equal((await t.post(`/api/sessions/${child.id}/permissions/${a.requestId}`, { allow: true })).status, 200);
+    // the worker's write inside its own worktree is auto-allowed by the policy: no card, an auto approval_resp event
 
     // report_result recorded, parent woken with a short notice (trigger wake)
     await t.reply(child.id, /^mcp report_result: /);
@@ -136,6 +131,9 @@ test("spawn_subsession end to end (fake claude): worktree, approval on the child
     const full = parse((await t.reply(boss.id, /^mcp read_session: \{"id"[^]*"lines"/)).event.text);
     assert.ok(full.lines.some((l: string) => /user \(tool:spawn_subsession\): WRITE hello/.test(l)));
     assert.ok(full.lines.some((l: string) => /approval Write: allow/.test(l)));
+    assert.ok(!t.msgs.some((m) => m.kind === "approvals" && m.approvals.some((a) => a.sessionId === child.id)), "no card for the in-worktree write");
+    const autoResp = t.store.eventsAfter(0, child.id).filter((e) => e.kind === "approval_resp").map((e) => JSON.parse(e.payload));
+    assert.equal(autoResp.length, 1); assert.equal(autoResp[0].auto, true); assert.equal(autoResp[0].tier, "allow");
     t.manager.sendMessage(boss.id, call("search_history", { query: "wrote", session_id: child.id }));
     const sh = parse((await t.reply(boss.id, /^mcp search_history: /)).event.text);
     assert.ok(sh.hits.some((x: any) => x.session === "w1"));

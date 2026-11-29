@@ -2,7 +2,7 @@
 // Fake `codex app-server` (stdio JSON-RPC) for tests. Message shapes follow codex-cli 0.154.0
 // (docs/m0-samples/codex-appserver-s4.txt and `codex app-server generate-json-schema`).
 // Trigger words in a user message:
-//   CMD -> commandExecution approval round trip    PATCH -> fileChange approval round trip
+//   CMD -> commandExecution approval round trip    PATCH -> fileChange approval round trip (PATCH@<path>: that path, default hello.txt)
 //   MCP:<server> -> mcpServer/elicitation/request   DIE -> exit(1) mid-turn
 //   SRVSTART:<server> -> mcpServer/startupStatus/updated for <server> during the turn
 //   env FAKE_CODEX_STARTUP_MCP=a,b -> startupStatus events for these servers right after thread/start
@@ -112,7 +112,7 @@ async function runTurn(threadId, turnId, text) {
   }
   if (text.includes("PATCH")) {
     const itemId = "patch-" + crypto.randomUUID();
-    const item = { type: "fileChange", id: itemId, status: "inProgress", changes: [{ path: "hello.txt", kind: { type: "add" }, diff: "+hi\n" }] };
+    const item = { type: "fileChange", id: itemId, status: "inProgress", changes: [{ path: /PATCH@(\S+)/.exec(text)?.[1] ?? "hello.txt", kind: { type: "add" }, diff: "+hi\n" }] };
     notify("item/started", { threadId, turnId, item });
     const r = await serverRequest("item/fileChange/requestApproval", { threadId, turnId, itemId, startedAtMs: Date.now(), reason: null });
     const ok = r?.decision === "accept";

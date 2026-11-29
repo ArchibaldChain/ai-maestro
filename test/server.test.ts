@@ -90,9 +90,22 @@ test("HTTP + SSE: auth, create session, stream, approval allow/deny, usage, rate
     assert.equal(s.parent_session_id, null);
     assert.equal((await post("/api/sessions", { cwd: "/definitely/not/here" })).status, 400);
 
-    // turn 1: WRITE -> allow
+    // turn 0: WRITE inside the project dir (dev mode: cwd = project) -> auto-allowed by the policy, no card
     assert.equal((await post(`/api/sessions/${s.id}/messages`, { text: "WRITE please" })).status, 202);
+    const auto = await sse.next((m) => m.event === "event" && m.data.kind === "approval_resp" && m.data.session_id === s.id);
+    const ap0 = JSON.parse(auto.data.payload);
+    assert.equal(ap0.auto, true); assert.equal(ap0.tier, "allow"); assert.equal(ap0.risk, "low"); assert.equal(ap0.behavior, "allow");
+    assert.ok(ap0.tool_use_id); assert.match(auto.data.text, /^auto-allowed Write: Writes out\.txt/);
+    await sse.next((m) => m.event === "event" && m.data.kind === "assistant_msg" && m.data.text === "done: allowed");
+    assert.ok(fs.existsSync(path.join(projDir, "out.txt")));
+    assert.ok(!sse.msgs.some((m) => m.event === "approvals" && m.data.approvals.length), "no card for an auto-allowed write");
+
+    // turn 1: WRITE outside the project -> card (risk high) -> allow
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-out-"));
+    assert.equal((await post(`/api/sessions/${s.id}/messages`, { text: `WRITE@${outDir}/x.txt please` })).status, 202);
     const ap = await sse.next((m) => m.event === "approvals" && m.data.approvals.length === 1);
+    assert.equal(ap.data.approvals[0].policy.risk, "high");
+    assert.match(ap.data.approvals[0].policy.summary, /^Outside project: /);
     const reqId = ap.data.approvals[0].requestId;
     assert.equal((await (await fetch(`${base}/api/sessions/${s.id}`, { headers: auth })).json()).status, "awaiting_input");
     assert.equal((await post(`/api/sessions/${s.id}/permissions/${reqId}`, { allow: true })).status, 200);
@@ -103,19 +116,19 @@ test("HTTP + SSE: auth, create session, stream, approval allow/deny, usage, rate
     const rl = await sse.next((m) => m.event === "rate_limit");
     assert.equal(rl.data.info.unifiedWindows.five_hour.utilization, 0.96);
 
-    // turn 2: WRITE -> deny
-    await post(`/api/sessions/${s.id}/messages`, { text: "WRITE again" });
+    // turn 2: WRITE outside -> deny
+    await post(`/api/sessions/${s.id}/messages`, { text: `WRITE@${outDir}/y.txt again` });
     const ap2 = await sse.next((m) => m.event === "approvals" && m.data.approvals.length === 1 && m.data.approvals[0].requestId !== reqId);
     await post(`/api/sessions/${s.id}/permissions/${ap2.data.approvals[0].requestId}`, { allow: false, message: "nope" });
     await sse.next((m) => m.event === "event" && m.data.kind === "assistant_msg" && m.data.text === "done: denied");
     await sse.next((m) => m.event === "session" && m.data.session.id === s.id && m.data.session.status === "idle"
-      && JSON.parse(m.data.session.total_usage ?? "{}").turns === 2);
+      && JSON.parse(m.data.session.total_usage ?? "{}").turns === 3);
 
     const view = await (await fetch(`${base}/api/sessions/${s.id}`, { headers: auth })).json();
     assert.equal(view.status, "idle");
     assert.ok(view.native_id);
     assert.deepEqual(view.toolset.init_tools, ["Read", "Edit", "Write", "Bash"]);
-    assert.equal(view.total_usage.turns, 2);
+    assert.equal(view.total_usage.turns, 3);
     assert.equal(view.context_tokens, 1115);
 
     // event log: kinds and append-only

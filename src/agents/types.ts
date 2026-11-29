@@ -56,6 +56,21 @@ export interface ApprovalRequest {
   agentId?: string;
   /** Payload persisted in the approval_req event. Shape: {request_id, request:{tool_name, input, description?, agent_id?}, ...}. */
   payload: unknown;
+  /** Normalized extras for the approval policy (src/policy.ts); vendor parsing stays in the adapter. */
+  hints?: ApprovalHints;
+}
+
+export interface ApprovalHints {
+  /** id of the tool_use event this request belongs to (Claude tool_use_id / Codex itemId): auto-decisions attach to it in the UI */
+  toolUseId?: string | null;
+  /** Claude can_use_tool: CLI-resolved path (symlink target, `$PWD/..`), decision reason (m0-results J.2) */
+  blockedPath?: string | null;
+  decisionReason?: string | null;
+  decisionReasonType?: string | null;
+  /** Codex commandActions[].path (absolute) */
+  readPaths?: string[];
+  /** Codex fileChange grantRoot */
+  grantRoot?: string | null;
 }
 
 export interface ApprovalDecision { allow: boolean; message?: string; updatedInput?: unknown }
