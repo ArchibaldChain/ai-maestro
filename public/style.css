@@ -374,6 +374,48 @@ pre.io.bad { color: var(--bad); }
 .ap-state.allow { background: var(--ok-soft); color: var(--ok); }
 .ap-state.deny { background: var(--bad-soft); color: var(--bad); }
 .ap-state.expired { background: var(--chip); color: var(--muted); }
+/* risk labels (M3 step 2a): low / medium / high */
+.approval.risk-low { border-color: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.approval.risk-medium { border-color: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.approval.risk-high { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+.approval.risk-high .ap-ic { color: var(--bad); }
+.approval.risk-medium .ap-ic { color: var(--warn); }
+.approval.risk-low .ap-ic { color: var(--ok); }
+.approval.done { border-color: var(--line2); box-shadow: none; }
+.risk-badge { flex: none; font-size: 11.5px; font-weight: 700; padding: 3px 9px; border-radius: 999px; letter-spacing: .02em; }
+.risk-badge.low { background: var(--ok-soft); color: var(--ok); }
+.risk-badge.medium { background: var(--warn-soft); color: var(--warn); }
+.risk-badge.high { background: var(--bad); color: #fff; }
+.ap-sum { margin: 8px 0 4px; font-size: 14px; font-weight: 500; color: var(--fg); overflow-wrap: anywhere; }
+.ap-reasons { margin: 4px 0 8px; padding-left: 20px; font-size: 13px; color: var(--fg2); }
+.ap-reasons li { margin: 2px 0; overflow-wrap: anywhere; }
+.approval.risk-high .ap-reasons { color: var(--bad); }
+.ap-note { margin: 4px 0 8px; font-size: 12.5px; color: var(--muted); }
+.ap-path { margin: 6px 0 2px; font: 12.5px var(--mono); color: var(--fg2); overflow-wrap: anywhere; }
+.ap-x { margin-top: 8px; }
+pre.ap-cmd { margin: 0; padding: 8px 10px; background: var(--code-bg); border-radius: 8px; font: 12.5px/1.5 var(--mono); color: var(--fg);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.ap-cmd.ap-clamp { max-height: calc(3 * 1.5em + 16px); overflow: hidden; -webkit-mask-image: linear-gradient(#000 calc(100% - 14px), transparent); mask-image: linear-gradient(#000 calc(100% - 14px), transparent); }
+pre.ap-cmd.ap-clamp.open { max-height: 50vh; overflow: auto; -webkit-mask-image: none; mask-image: none; }
+pre.ap-cmd.preview { color: var(--fg2); }
+pre.ap-cmd mark.hl { background: var(--bad-soft); color: var(--bad); font-weight: 700; border-radius: 3px; padding: 0 2px; outline: 1px solid var(--bad); outline-offset: -1px; }
+.ap-more { min-height: 36px; padding: 6px 2px; color: var(--accent); font-size: 13px; font-weight: 500; }
+.ap-more:hover { text-decoration: underline; }
+.ap-raw { margin-top: 6px; font-size: 12px; color: var(--faint); }
+.ap-raw summary { cursor: pointer; padding: 4px 0; }
+.ap-raw pre.io { margin-top: 4px; max-height: 200px; }
+.btn.primary.armed { background: var(--bad); border-color: var(--bad); }
+.approval.confirming .ap-actions::before { content: "High risk: tap again to allow"; flex: 1; align-self: center; font-size: 12.5px; color: var(--bad); }
+.ap-rule { margin-top: 10px; padding: 10px; border: 1px solid var(--line2); border-radius: 10px; background: var(--elev2); font-size: 13px; }
+.ap-rule-h { color: var(--fg2); margin-bottom: 6px; }
+.ap-rule-opt { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 2px 0; cursor: pointer; }
+.ap-rule-opt input { width: 18px; height: 18px; flex: none; }
+.ap-rule-k { flex: none; color: var(--muted); }
+.ap-rule-opt code { font: 12.5px var(--mono); overflow-wrap: anywhere; min-width: 0; }
+.act-note.auto { font-size: 11.5px; color: var(--faint); }
+.act-note.auto.bad { color: var(--bad); }
+.auto-chip { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: var(--chip); color: var(--muted); }
+.auto-chip.bad { background: var(--bad-soft); color: var(--bad); }
 
 /* errors + working */
 .err-line { display: flex; gap: 10px; align-items: flex-start; margin: 12px 0; padding: 10px 12px; border-radius: 10px; background: var(--bad-soft);
@@ -477,7 +519,12 @@ body.modal { overflow: hidden; }
   .fsb-foot .btn { flex: none; }
   .quota { padding: 5px 10px; }
   .code-copy { min-height: 32px; padding: 4px 10px; }
-  .ap-actions .btn { flex: 1; }
+  .ap-actions .btn { flex: 1; min-width: 0; padding: 7px 8px; }
+  .ap-actions { flex-wrap: wrap; }
+  .approval.confirming .ap-actions::before { flex-basis: 100%; text-align: center; }
+  .ap-more { min-height: 44px; }
+  .ap-raw summary { min-height: 44px; display: flex; align-items: center; }
+  .ap-rule-opt { min-height: 44px; }
   .status-row { justify-content: center; }
   .toast { bottom: calc(120px + env(safe-area-inset-bottom)); }
 }

@@ -410,33 +410,149 @@ function createConversation(root, opts) {
   }
 
   // ---- approvals ----
+  const RISK_LABEL = { low: "Low risk", medium: "Medium risk", high: "High risk" };
+
+  /** Text with the risky substrings (outside paths, network tools, rm/sudo, |, $( ...) wrapped in <mark>; never via innerHTML. */
+  function highlighted(text, marks) {
+    const f = document.createDocumentFragment();
+    const list = [...new Set([...(marks || []), "|", "$(", "`", ";", "&&", "||", ">"])].filter((m) => m && text.includes(m)).sort((a, b) => b.length - a.length);
+    if (!list.length) { f.append(text); return f; }
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(list.map((m) => (/^[\w.-]+$/.test(m) ? `(?<![\\w./-])${esc(m)}(?![\\w/-])` : esc(m))).join("|"), "g");
+    let last = 0;
+    for (const mt of text.matchAll(re)) {
+      if (mt.index > last) f.append(text.slice(last, mt.index));
+      f.append(el("mark", "hl", mt[0]));
+      last = mt.index + mt[0].length;
+    }
+    if (last < text.length) f.append(text.slice(last));
+    return f;
+  }
+
+  /** Monospace block collapsed to ~3 lines (CSS) with an expander; the full text is always in the DOM, never truncated. */
+  function expandable(node, label) {
+    const wrap = el("div", "ap-x");
+    node.classList.add("ap-clamp");
+    const more = el("button", "ap-more", label); more.type = "button"; more.hidden = true;
+    more.onclick = () => {
+      const open = node.classList.toggle("open");
+      more.textContent = open ? "Show less" : label;
+    };
+    wrap.append(node, more);
+    // only offer the expander when the text is actually clipped
+    requestAnimationFrame(() => { if (node.scrollHeight > node.clientHeight + 2 || node.classList.contains("open")) more.hidden = false; });
+    return wrap;
+  }
+
+  function previewOf(tool, input) {
+    const i = input && typeof input === "object" ? input : {};
+    if (tool === "Write") return { label: "Show full content", text: String(i.content ?? "") };
+    if (tool === "Edit") return { label: "Show full diff", text: String(i.old_string ?? "").split("\n").map((l) => "- " + l).join("\n") + "\n" + String(i.new_string ?? "").split("\n").map((l) => "+ " + l).join("\n") };
+    if (tool === "MultiEdit") return { label: "Show full diff", text: (i.edits || []).map((e) => String(e.old_string ?? "").split("\n").map((l) => "- " + l).join("\n") + "\n" + String(e.new_string ?? "").split("\n").map((l) => "+ " + l).join("\n")).join("\n…\n") };
+    if (tool === "NotebookEdit") return { label: "Show full content", text: String(i.new_source ?? "") };
+    if (tool === "file_change") return { label: "Show full diff", text: (i.changes || []).map((ch) => `${ch.kind || "change"} ${ch.path}\n${ch.diff || ""}`).join("\n") };
+    return null;
+  }
+
   function approvalCard(sessionId, p, live) {
     const r = p.request || {};
-    const d = describeTool(r.tool_name, r.input);
-    const card = el("div", "approval"); card.dataset.req = p.request_id; card.dataset.tool = (r.tool_name || "tool") + (r.agent_id ? " (subagent)" : "");
-    const h = el("div", "ap-head"); h.append(icon("shield", "ap-ic"), el("span", "ap-title", `Allow ${r.tool_name || "tool"}${r.agent_id ? " (subagent)" : ""}?`));
+    const pol = p.policy || null;
+    const tool = r.tool_name || "tool";
+    const d = describeTool(tool, r.input);
+    const risk = pol ? pol.risk : null;
+    const card = el("div", "approval" + (risk ? " risk-" + risk : "")); card.dataset.req = p.request_id; card.dataset.tool = tool + (r.agent_id ? " (subagent)" : "");
+    const h = el("div", "ap-head"); h.append(icon("shield", "ap-ic"), el("span", "ap-title", `Allow ${tool}${r.agent_id ? " (subagent)" : ""}?`));
+    if (risk) h.append(el("span", "risk-badge " + risk, RISK_LABEL[risk] || risk));
     card.append(h);
-    if (r.description || d.desc) card.append(el("div", "ap-desc", rel(r.description || String(d.desc))));
-    card.append(el("pre", "io", pretty(r.input ?? {})));
+    const summary = pol ? pol.summary : (r.description || (d.desc ? String(d.desc) : ""));
+    if (summary) card.append(el("div", "ap-sum", rel(summary)));
+    if (pol && pol.reasons && pol.reasons.length) {
+      const ul = el("ul", "ap-reasons");
+      for (const x of pol.reasons) ul.append(el("li", null, rel(x)));
+      card.append(ul);
+    }
+    if (pol && pol.note) card.append(el("div", "ap-note", pol.note));
+    const i = r.input && typeof r.input === "object" ? r.input : {};
+    const cmd = pol && pol.command != null ? pol.command : (tool === "Bash" || tool === "command") ? (Array.isArray(i.command) ? i.command.join(" ") : String(i.command ?? "")) : null;
+    if (cmd != null) {
+      const pre = el("pre", "ap-cmd"); pre.append(highlighted(cmd, pol && pol.highlights));
+      card.append(expandable(pre, "Show full command"));
+    } else {
+      const pv = previewOf(tool, r.input);
+      if (pv) {
+        if (d.file || (d.files && d.files.length)) card.append(el("div", "ap-path", rel(d.file || d.files.join(", "))));
+        card.append(expandable(el("pre", "ap-cmd preview", pv.text || "(empty)"), pv.label));
+      } else card.append(expandable(el("pre", "ap-cmd", pretty(r.input ?? {})), "Show all"));
+    }
+    if (r.description && pol && r.description !== cmd && r.description !== (d.file || "")) card.append(el("div", "ap-desc", "Agent says: " + rel(r.description)));
+    const raw = el("details", "ap-raw"); raw.append(el("summary", null, "Raw request"), el("pre", "io", pretty(r.input ?? {}))); card.append(raw);
     if (live || opts.isPending(sessionId, p.request_id)) {
       const row = el("div", "ap-actions");
       const deny = el("button", "btn", "Deny"), allow = el("button", "btn primary", "Allow");
       deny.type = allow.type = "button";
-      const answer = async (ok) => {
-        allow.disabled = deny.disabled = true;
-        try { await opts.answer(sessionId, p.request_id, ok); }
-        catch (e) { opts.onError(e); allow.disabled = deny.disabled = false; }
+      const btns = [deny, allow];
+      const answer = async (ok, before) => {
+        btns.forEach((b) => (b.disabled = true));
+        try { if (before) await before(); await opts.answer(sessionId, p.request_id, ok); }
+        catch (e) { opts.onError(e); btns.forEach((b) => (b.disabled = false)); }
       };
-      allow.onclick = () => answer(true); deny.onclick = () => answer(false);
-      row.append(deny, allow); card.append(row);
+      deny.onclick = () => answer(false);
+      let armed = null;
+      allow.onclick = () => {
+        // high risk: a second, explicit tap
+        if (risk === "high" && !allow.classList.contains("armed")) {
+          allow.classList.add("armed"); allow.textContent = "Allow anyway";
+          card.classList.add("confirming");
+          clearTimeout(armed); armed = setTimeout(() => { allow.classList.remove("armed"); allow.textContent = "Allow"; card.classList.remove("confirming"); }, 6000);
+          return;
+        }
+        answer(true);
+      };
+      if (pol && pol.offerRule && opts.addRule) {
+        const ruleBtn = el("button", "btn", "Allow for project…"); ruleBtn.type = "button"; btns.push(ruleBtn);
+        const box = el("div", "ap-rule"); box.hidden = true;
+        box.append(el("div", "ap-rule-h", "Allow this command for this project from now on (never applies to high-risk commands):"));
+        const name = "rule-" + p.request_id;
+        const opt = (value, kind, text, checked) => {
+          const lab = el("label", "ap-rule-opt"); const inp = el("input"); inp.type = "radio"; inp.name = name; inp.value = value; inp.dataset.kind = kind; inp.checked = !!checked;
+          lab.append(inp, el("span", "ap-rule-k", kind === "bash_exact" ? "Exactly" : "Starts with"), el("code", null, text)); return lab;
+        };
+        box.append(opt(pol.offerRule.exact, "bash_exact", pol.offerRule.exact, true));
+        for (const pre of pol.offerRule.prefixes.slice().reverse()) box.append(opt(pre, "bash_prefix", pre + " …"));
+        const save = el("button", "btn primary", "Save rule and allow"); save.type = "button"; btns.push(save);
+        const cancel = el("button", "btn", "Cancel"); cancel.type = "button";
+        const brow = el("div", "ap-actions"); brow.append(cancel, save); box.append(brow);
+        ruleBtn.onclick = () => { box.hidden = false; row.hidden = true; };
+        cancel.onclick = () => { box.hidden = true; row.hidden = false; };
+        save.onclick = () => {
+          const sel = box.querySelector(`input[name="${name}"]:checked`);
+          answer(true, () => opts.addRule(sessionId, { kind: sel.dataset.kind, pattern: sel.value }));
+        };
+        row.append(deny, ruleBtn, allow); card.append(row, box);
+      } else { row.append(deny, allow); card.append(row); }
     } else resolveCard(card, null);
     c.cards.set(p.request_id, card);
     return card;
   }
+
+  /** Auto-resolved request (policy allow/deny, chat auto-decline): a muted line under its tool row, never a card. */
+  function autoNote(p) {
+    const verb = p.behavior === "allow" ? (p.rule ? "auto-allowed by project rule" : "auto-allowed") : p.tier ? "denied by policy" : "auto-declined";
+    const why = (p.reasons && p.reasons.length ? p.reasons.join("; ") : p.message || p.method || "");
+    const n = noteRow(`${verb}${why ? ": " + rel(why) : ""}`, "auto " + (p.behavior === "allow" ? "ok" : "bad"));
+    const r = p.tool_use_id && c.rows.get(p.tool_use_id);
+    if (r) {
+      r.body.prepend(n);
+      r.meta.prepend(el("span", "auto-chip " + (p.behavior === "allow" ? "ok" : "bad"), p.behavior === "allow" ? "auto" : "denied"));
+      return;
+    }
+    const g = group(); attach(g); g.body.append(n); refresh(g);
+  }
   function resolveCard(card, behavior) {
     card.classList.add("done");
     card.querySelector(".ap-title").textContent = card.dataset.tool;
-    const row = card.querySelector(".ap-actions"); if (row) row.remove();
+    for (const x of card.querySelectorAll(".ap-actions, .ap-rule")) x.remove();
+    card.classList.remove("confirming");
     let st = card.querySelector(".ap-state");
     if (!st) { st = el("span", "ap-state"); card.querySelector(".ap-head").append(st); }
     st.textContent = behavior === "allow" ? "Allowed" : behavior === "deny" ? "Denied" : "Expired";
@@ -512,6 +628,7 @@ function createConversation(root, opts) {
       }
       case "approval_req": closeGroup(); put(approvalCard(e.session_id, p, live)); break;
       case "approval_resp": {
+        if (p.auto) { autoNote(p); break; }
         const card = c.cards.get(p.request_id);
         if (card) resolveCard(card, p.behavior === "allow" ? "allow" : "deny");
         else loud(`${p.behavior === "allow" ? "Allowed" : "Denied"}: ${p.tool_name}`);
@@ -1006,6 +1123,11 @@ const conv = createConversation($("log-inner"), {
   isPending,
   cwd: () => (state.sessions.get(state.current) || {}).cwd,
   answer: (sid, rid, allow) => api("POST", `/api/sessions/${sid}/permissions/${encodeURIComponent(rid)}`, { allow }),
+  addRule: (sid, rule) => {
+    const s = state.sessions.get(sid);
+    if (!s) return Promise.reject(new Error("unknown session"));
+    return api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/rules`, rule).then(() => toast(`Rule saved for this project: ${rule.pattern}`));
+  },
   onError: (e) => toast(e.message),
   onDenial: addDenial,
 });
