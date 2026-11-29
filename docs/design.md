@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-29（十三）：新增 §6.7「运行身份、沙箱现状与限制/沙箱计划」，记录现状事实（daemon 与子进程以普通 OS 用户运行、Claude 无 OS 沙箱、内置工具与 MCP 工具的归属）、能力（capability）胶水层方向（已决定，未实现）、限制与沙箱的分步计划（顺序已决定，具体规则待步骤 0 实验后定）；§11 M3 第 2 步加指针；§12 新增一组未决想法（均不承诺）。本条只改文档，不涉及代码。
 > 变更记录：2026-11-28（十二）：M3 第 1 步落地（§11 M3 状态）。产品决定：**用户手动建的 session 只能是 chat**；worker 只由 session 经 `spawn_subsession` 创建（`POST /api/sessions` 对 role≠chat 返回 400；UI 去掉 Role 选择；Codex 默认 chat，无 dev mode）。daemon 自带 MCP server `maestro-ai`：streamable HTTP `POST /mcp`（与 Web UI 同一监听地址），**每 session 一个 bearer token**（内存中，进程/thread 启动时签发、退出时作废；与 UI token 互不通用）；Claude 经 `--mcp-config` 文件里的 `${MAESTRO_MCP_TOKEN}` 占位 + 子进程 env 传入，Codex 经 thread 级 `mcp_servers.<name>.http_headers`。工具按角色分配：chat = spawn_subsession / list_children / read_session / send_to_session / stop_session / search_history；worker = report_result（worker 不能再派生，§5.5 未授权）。目标 session 一律按 parent 链校验为调用者的后代。worktree：`<project>/.maestro-ai/worktrees/<name>`，分支 `maestro/<name>`，`.maestro-ai/` 写入 `.git/info/exclude`。schema v3：`session.report`、`session.branch`。上限 `MAESTRO_MAX_DEPTH`（默认 2）、`MAESTRO_MAX_CHILDREN`（默认 8 个活子 session）。停止策略：停父默认只停父（子继续跑），UI 另有 "Stop with N sub-sessions"（`POST /stop {cascade:true}`）；`stop_session` 总是连同目标的后代一起停。分级审批（§6.6）推迟到 M3 第 2 步。§2、§3.2、§4、§5.1、§5.4、§5.5、§6.2、§6.6、§9、§11 同步更新；实跑记录见 m0-results.md I。
 > 变更记录：2026-11-27（十一）：新建 session 表单的 model 由自由文本改为下拉（§9）：`GET /api/models?agent=claude|codex`；Codex 列表来自 app-server `model/list`（仅 hidden=false，内存缓存约 10 分钟，失败时返回空列表 + `error`，不缓存太久），Claude 为静态默认 + opus/sonnet/haiku（`src/config.ts`，`MAESTRO_CLAUDE_MODELS` 可覆盖）；创建 Codex session 时按列表校验（列表取不到则跳过），不在列表则 400 并列出有效 id。失败 turn 的 JSON 错误体在 UI 显示为一行可读消息（HTTP 状态、code，model_not_found 带提示）+ 可折叠原始 JSON（`public/errfmt.js`）。
 > 变更记录：2026-11-27（十）：M2 收尾：S5c 配方落地，Codex 现在可以做 chat 角色（Maestro 角色仍等 M4）。chat session 跑在**独立的** `codex app-server` 进程上，其 `CODEX_HOME` 是每进程临时目录（0700，位于 `<数据目录>/tmp/codex-home-<pid>-*`），只含当次复制的真实 `auth.json`（0600）和 `[features] apps=false plugins=false` 的 `config.toml`；thread 配 deny profile + `features`，不传 sandbox，不注入任何 MCP（maestro-ai 的 MCP 到 M3 才有）；启动断言：出现 maestro-ai 以外的 `mcpServer/startupStatus/updated` 即终止 thread 并置 session 为 error。worker 仍走共享的正常 home app-server。`supportsHardToolBlock=true`（仅隔离 home 模式成立）。真实 e2e 发现：不能把 thread 的 cwd 本身设为 deny（Codex 创建 session 时读 AGENTS.md 失败），所以 thread 跑在空的每 session 目录里，deny 项目目录。§6.2、§11、§12 同步更新。
@@ -365,6 +366,40 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - **风险**：prompt injection 仍可能诱导父批准 (b) 类请求，但影响被委托范围限住；(c) 类不可被模型绕过。
 - **里程碑**：M1 只有用户审批（全部请求由用户 allow/deny）；分级审批原计划随 `spawn_subsession` 落地，现拆到 **M3 第 2 步**。M3 第 1 步：worker 的每个写入/命令审批仍在 UI 由用户决定（卡片出现在子 session 上，父的树行/子卡片显示 "needs input" 汇总）；审批路由仍以 session id 为键，未来按父路由时不需改数据模型。
 
+### 6.7 运行身份、沙箱现状与限制/沙箱计划
+
+标注：**OBSERVED** = 本机实测；**DOCUMENTED** = 来自文档/既有章节；**DECIDED** = 已与用户决定；**UNDECIDED** = 尚未决定（见 §12）；**UNVERIFIED** = 未验证。
+
+**现状事实**
+
+- daemon 及其拉起的全部 CLI 子进程都以 OS 用户 `archibald`（uid 1000）运行，不是 root；本机没有免密 sudo（`sudo -n true` 要求输入密码，OBSERVED 2026-11-29）。所以 worker 的 Bash 拥有该用户自己的文件和网络权限，包括 `~/.ssh`、`~/.claude`、`~/.codex`、`~/.maestro-ai`（含 token 文件）。
+- 沙箱由 CLI 自己实现，不是 maestro-ai 实现的。Codex 有 OS 级沙箱：worker = `workspace-write`；chat = 我们的 `permissions.chat.filesystem` deny profile；S5b 观察到内置读取途径被拦（§6.2）。Claude 目前**不使用任何 OS 沙箱**：隔离 = 工具集（chat 用 `--tools ""`）+ 逐次审批（`--permission-prompt-tool stdio`，§6.1）。Claude Code 有可选的 Bash sandbox 功能，我们尚未启用也未验证（**UNVERIFIED**，在 WSL2 上尤其如此）。
+- 内置工具（Claude：Read/Edit/Write/Bash/WebFetch/WebSearch；Codex：shell / apply_patch / web search）实现在 CLI 内部，我们只能开关和限制。maestro 自己的工具是 `src/mcp.ts` 里的 MCP 工具，两个 CLI 共用。MCP 工具在 daemon 里运行，**在 CLI 沙箱之外**，所以每个 MCP 工具必须自己做路径/范围限制，并走审批分级（§6.6）。
+- 目前两个 CLI 都只加载 `maestro-ai` 这一个 MCP server（Claude 用 strict config，Codex 用隔离 CODEX_HOME）；用户自己的 MCP 配置不生效。web search / fetch 在所有 profile 中都关闭。
+
+**能力（capability）胶水层（DECIDED 方向，未实现）**
+
+用“每 session 的能力列表”取代粗粒度的 chat / dev / worker profile，能力如 `read_project`、`write_project`、`run_commands`、`network`、`spawn_sessions` 等。`AgentAdapter`（§13.2）按 vendor 把能力翻译成具体配置：优先用内置工具；vendor 缺该能力时改用 maestro MCP 工具（例如 Codex chat 的只读代码访问，用路径受限的 MCP `read_file` / `git_diff`，见 §12）。审批分级按**能力**指派，不按工具名。现状：只有 profile 层和归一化审批事件，能力层未建。
+
+**限制与沙箱计划（DECIDED 顺序；各步具体规则以步骤 0 的结果为准）**
+
+原则：**沙箱 = 由内核强制的底线；审批规则 = 决定“谁被询问”的策略。两者都需要。**
+
+- **步骤 0：四个小实验**（一个 subagent，不写产品代码），都是 **UNVERIFIED** 直到做完：
+  1. Claude 的 stdio 权限请求里，Read/Edit/Write/Bash 各带什么内容（是否有完整路径）；cwd 之外的读取是会来问我们，还是被自动放行。
+  2. Claude 的 Bash sandbox 能否在 WSL2 + headless stream-json 模式下运行，是否真的拦住 workspace 之外的写入和网络，以及审批是否仍然工作。
+  3. Codex worker 能否在 worktree 里 `git commit`（worktree 的 git 数据在主 `.git` 中，沙箱可能拦截）。
+  4. Claude subagent 的 Bash 是否走我们的 stdio 审批（§6.4 已列为未验证）。
+- **步骤 1：能力模型 + daemon 内的确定性判定函数**。输入：角色、工具、规范化后的路径/命令；输出：`allow` / `ask-parent` / `ask-user` / `deny`；配合 `allow_rule` 表（§6.5）。判定归 daemon，不归 LLM（§6.6）。
+- **步骤 2：规则**。
+  - 文件工具：仅当路径的 realpath（解析 `..` 与符号链接）落在该 session 的 worktree 内才自动放行，否则问用户。
+  - Bash：只对一个很短的 allowlist（如 `git status`、`npm test`）自动放行；含管道、重定向、`$()`、子 shell 的一律询问。
+  - 永远拒绝或仅用户可批：`~/.ssh`、`~/.claude`、`~/.codex`、`~/.maestro-ai`（含 token）、`git push`、联网、安装依赖、worktree 之外的删除、project 目录之外的任何访问。
+- **步骤 3：沙箱**。Codex 已有。Claude 的 Bash sandbox 只有在实验 2 证明可用时才启用；否则 Bash 保持 allowlist + 询问。
+- **步骤 4：父批准级与 UI**（§6.6 的 (b) 级：父可批准大部分请求，(c) 仅用户级保持不变）。
+
+**已知限制**：路径检查对文件工具是可靠的；但 Bash 是自由文本，**单靠规则无法做到安全**（引号、变量展开、脚本内部调用等都能绕过模式匹配）。所以对 Bash，规则只是减少打扰的策略，真正的底线只能来自 OS 级沙箱（或更低权限的 OS 用户，见 §12）；在这些落地前，Bash 的安全依赖“询问用户”。
+
 ---
 
 ## 7. Memory 与 Handoff
@@ -506,7 +541,7 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 - 未验证：真实 Codex 在**新** app-server 进程（崩溃重启 / daemon 重启后）中 `thread/resume`；真实 fileChange 审批；`item/permissions/requestApproval` 应答形态；Codex chat 的 dev mode（不支持）；手机端实际操作；Codex 凭据副本在长时间运行中的 refresh token 轮换（见 §6.2）。
 | **M3** | maestro-ai MCP server + `spawn_subsession` + `list_children` / `read_session` / `send_to_session` / `stop_session`（§5.4）+ session 树 + wake_when_done | chat session 派出 worker 子 session 改代码；树上可见；完成通知只在 opt-in 时出现且 ≤500 字符 |
 
-**M3 状态（2026-11-28，第 1 步完成）**：见变更记录（十二）。代码：`src/mcp.ts`（协议 + 工具）、`src/worktree.ts`、`src/session-manager.ts`（spawn / token / wake / stopTree）、`src/migrations.ts` v3、`public/app.js` 侧栏树与 tree-bar。测试：`test/mcp.test.ts`（fake claude 经真实 HTTP 调 MCP：spawn + worktree + 子审批 + report + wake、身份与后代检查、上限、级联停止、G4/G5/G7）、`test/codex.test.ts`（thread 级 `mcp_servers` 注入）。真实 e2e：`scripts/e2e-subsession-real.ts`，Claude haiku 与 Codex gpt-5.6-luna 均 PASS（m0-results.md I）；`e2e-codex-real.ts`（改为进程内 daemon，worker 经 manager 创建）与 `e2e-codex-chat-real.ts` 回归 PASS。第 2 步：分级审批 / allow_rule（§6.5、§6.6）。未验证：见 m0-results.md I.3。
+**M3 状态（2026-11-28，第 1 步完成）**：见变更记录（十二）。代码：`src/mcp.ts`（协议 + 工具）、`src/worktree.ts`、`src/session-manager.ts`（spawn / token / wake / stopTree）、`src/migrations.ts` v3、`public/app.js` 侧栏树与 tree-bar。测试：`test/mcp.test.ts`（fake claude 经真实 HTTP 调 MCP：spawn + worktree + 子审批 + report + wake、身份与后代检查、上限、级联停止、G4/G5/G7）、`test/codex.test.ts`（thread 级 `mcp_servers` 注入）。真实 e2e：`scripts/e2e-subsession-real.ts`，Claude haiku 与 Codex gpt-5.6-luna 均 PASS（m0-results.md I）；`e2e-codex-real.ts`（改为进程内 daemon，worker 经 manager 创建）与 `e2e-codex-chat-real.ts` 回归 PASS。第 2 步：分级审批 / allow_rule（§6.5、§6.6）；其前置的限制/沙箱计划与步骤 0 的四个小实验见 §6.7（计划已定，**未实现、实验未做**）。未验证：见 m0-results.md I.3。
 | **M4** | Maestro 角色 session + 专用工具 + awaiting 提示（Web UI 内置顶/标红，tab 标题计数） | 从手机让 Maestro 角色 在指定 project 开 session 并取回结果；Maestro 角色 上下文中不出现 awaiting 事件 |
 | **M5** | memory 层 + task record + handoff + 额度监控/切换 | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 Codex session，新 session 能凭 brief 继续任务 |
 
@@ -540,6 +575,15 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 4. ~~手机通知~~ → 暂只做 Web UI 内通知：awaiting_input 的 session 在列表中置顶/标红，浏览器 tab 标题显示待处理数。暂不做 Web Push / ntfy，以后可加（见 §2、§8.2、§9）。
 5. ~~worktree 位置~~ → `<project>/.maestro-ai/worktrees/<session-name>`，便于在 IDE 中看到。把 `.maestro-ai/worktrees/` 加入 project 的 `.git/info/exclude`（不用 `.gitignore`，不被跟踪）。不用 `.claude/worktrees`，因为那是 Claude Code 自己的目录，对 Codex session 不合适（见 §3.2、§5.1）。
 6. ~~空闲超时与并发上限~~ → 空闲 60 分钟后 dormant，并发运行进程上限 6，两者均可配置；超出上限的请求排队（`queued`），不拒绝（见 §4、§8.4）。dormant 只释放本地资源；唤醒的 token 成本与不 dormant 相同，因为 prompt cache 在服务端按过期时间失效（见 §4）。
+
+未决想法（**UNDECIDED**，只记录，不承诺；沙箱/限制的已定计划见 §6.7）：
+- 给 daemon 单独的低权限 OS 用户：最彻底，但很重（project 目录和凭据都要重新配置）。
+- 用户自定义工具（名称、输入 schema、脚本、允许的角色、审批级别），以及 per-project 的外部 MCP server 供 worker 使用（chat session 默认关闭）。
+- 给 chat session 的只读 maestro MCP 工具：`read_file`（路径受限）与 `git_diff` / `git_status`。注意这与 §5.5 “明确不提供 chat 的代码读取工具”冲突，若采用须同时改该条。
+- 开启 web search / fetch：用 CLI 内置，还是 daemon 自己的 `web_fetch`（带域名 allowlist）；归“仅用户”级（§6.6）；Codex 自带的 web 工具须另行检查/关闭。
+- A2A 协议：本机父子 session 用 MCP 已够，不需要；以后可能作为外部 agent / 多节点（§13.1、§13.2）的一种 AgentAdapter；协议成熟度**未核实**。
+- worker session 的 opt-in 浏览器 / computer-use：按 session 开启，仅用户批准，最好用独立的、未登录的浏览器 profile；在我们的 headless stream-json 启动方式下**未验证**。
+- **未决策**：`spawn_subsession` 本身是否需要用户批准（现状：立即启动，只有 worker 的写入/命令才询问）。
 
 技术待验证：
 - 切换 dev mode（改工具集后 `--resume` / `thread/resume`）是否无损续接（M1/M2 测，§6.3）。
