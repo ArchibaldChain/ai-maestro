@@ -833,3 +833,30 @@ Codex chat 父 session 起 gpt-5.6-luna worker（worktree `maestro/pol-codex`）
 ### M.5 仍未验证（只有单元测试覆盖）
 
 真实运行里没有出现：Claude subagent（`agent_id`）的请求（今天 worker 没有 Agent 工具）；经 worktree 内符号链接出界的写入 / 读取；写 `.git`（worktree 的 `.git` 指针文件）；glob 匹配到出界链接；`/proc/*/environ`；Codex 命令触及 always-deny 路径时的 deny（含 `commandActions[].path`）；Codex `grantRoot` 与 `item/permissions/requestApproval`；Codex 拒绝消息对模型的效果。手机真机未操作（只在 390px iframe 中检查）。规则 API 的 DELETE 只在单元测试中调用过。
+
+## N. worker_role 与工具名验证（2026-11-29，Claude Code 2.1.329）
+
+方法：`scripts/e2e-roles-real.ts <scratch>`（`npm run e2e:roles -- <scratch>`），**在 `env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY` 下**运行；一次性进程内 daemon（随机回环端口 18xxx，数据目录在 `/tmp/.../roles-scratch/data`，不碰 7777 与 `~/.maestro-ai`），子进程走 env 白名单（`apiKeySource: none`，订阅登录），haiku。另有一次不带 daemon 的直接 `claude -p --tools ... --output-format stream-json --verbose` 探测（清空 env，只留 HOME / PATH / TERM），只读 init 事件。
+
+### N.1 `--tools` 里这些名字都有效（OBSERVED）
+
+- `--tools "Read,Edit,Write,Bash,Glob,Grep,TaskCreate,TaskUpdate,TaskList,TaskGet,Agent"` 的 init 事件 `tools`：`Task, Bash, Edit, Glob, Grep, Read, TaskCreate, TaskGet, TaskList, TaskUpdate, Write`（11 项；没有一个名字被静默丢弃）。
+- **`Agent` 在 init 里列为 `Task`**（同一个工具；J.1 的 “Agent 只在 --tools 含 Agent 时存在” 成立）；但**模型调用时的 `tool_use.name` 是 `Agent`**，subagent 自己的调用带 `agent_id`。所以 UI / 日志 / 过滤里看到 init 的 `Task` 不要和 `TaskCreate` 等清单工具混淆。
+- 在 `--strict-mcp-config` + 我们的 MCP 下，init 另有 `mcp__maestro-ai__report_result`（worker 的 MCP 工具）。
+
+### N.2 三种角色的实跑（OBSERVED）
+
+| 角色 | init 工具 | 观察 |
+|---|---|---|
+| worker | `Task`(=Agent), Bash, Edit, Glob, Grep, Read, TaskCreate/Get/List/Update, Write, + MCP report_result | 模型真的调用了 `Glob`（`*.md` → README.md, notes.md）、`Grep`（命中 notes.md）、`TaskCreate`（“Task #1 created successfully: e2e probe”，格式与 `public/logic.js` 的 “#N” 假设一致）、`TaskList`（`#1 [pending] e2e probe`，也符合 `parseList`）、`Agent`（返回 “Async agent launched successfully …”，subagent 的 `Glob` 以 `agent_id` 出现在事件里，无卡片），`Write` 到自己 cwd 内 → 自动放行（无卡片，`approval_resp auto`）。Glob / Grep / Read 在 cwd 内都是 Claude 自己放行，**不来 `can_use_tool`**（盲区，同 §6.7 已知限制；subagent 的 `Glob *` 还列出了 `.git/…` 下的文件） |
+| reviewer | Bash, Glob, Grep, Read, TaskCreate/Get/List/Update, + report_result（**无** Write / Edit / Task） | `git status` 由 Claude 自己放行（无事件）；`npm test` → daemon **直接 deny、无卡片**（“reviewer role: Bash is limited to the read-only allowlist”）；`rv.txt` 未创建；模型在最后一行列出的工具与 init 一致 |
+| tester | 同 reviewer | `npm test --silent` → **medium 卡片**（脚本批准，输出 `tests-ok`）；模型尝试 `Write` → 工具结果 `<tool_use_error>Error: No such tool available: Write. Write is disabled for this session, in subagents as well as here.</tool_use_error>`（`--tools` 硬挡住，不经审批）；`tt.txt` 未创建 |
+
+- 真实父 session（chat，haiku）用 `spawn_subsession({name:"rev-kid", worker_role:"reviewer", wake_when_done:true, task})` 起了 reviewer：行里 `worker_role = reviewer`，`toolset.configured_tools = Read,Glob,Grep,Bash,TaskCreate,TaskUpdate,TaskList,TaskGet`，它读 README.md 后 `report_result` 成功。
+- 脚本 `E2E PASS`（14 项）。完整每角色输出在 `<scratch>/results.json`。
+
+### N.3 仍未验证
+
+- 只跑了 n=1 的 haiku 用例；reviewer 没有真的尝试 `Write` / `Agent`（模型没去试），所以“reviewer 调用 Write 的拒绝文本”只在 tester 上观察到（同一个 `--tools` 机制）。
+- 父批准（2b）、Codex 的 reviewer `sandbox: read-only` 都没有在本脚本里真实跑（见 O 与 design 二十三）。
+- 角色下的 Claude plan mode、角色 + dev mode 组合：未测。
