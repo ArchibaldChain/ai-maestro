@@ -860,3 +860,42 @@ Codex chat 父 session 起 gpt-5.6-luna worker（worktree `maestro/pol-codex`）
 - 只跑了 n=1 的 haiku 用例；reviewer 没有真的尝试 `Write` / `Agent`（模型没去试），所以“reviewer 调用 Write 的拒绝文本”只在 tester 上观察到（同一个 `--tools` 机制）。
 - 父批准（2b）、Codex 的 reviewer `sandbox: read-only` 都没有在本脚本里真实跑（见 O 与 design 二十三）。
 - 角色下的 Claude plan mode、角色 + dev mode 组合：未测。
+
+## O. Codex 实验：worker 的 named write profile（2c）与 reviewer 只读沙箱（2026-11-29，codex-cli 0.154.0，gpt-5.6-luna）
+
+方法：一次性私有 `codex app-server`（`CodexAppServer` 的隔离 CODEX_HOME：只复制 auth.json、apps/plugins 关；`OPENAI_API_KEY` 不设；daemon 7777 与 `~/.maestro-ai` 完全没碰）；临时目录在 `~/.cache/maestro-exp-*`（**不在 /tmp 下**：沙箱给命令一个私有 /tmp，会让“cwd 外 canary 读不到”的判断出于错误原因，见下），实验后删除。脚本 `scripts/exp-codex-write-profile.ts`、`scripts/exp-codex-reviewer.ts`（只是实验，不是产品代码）。每个配置只跑 **1 次**（n=1，一个模型）。
+
+### O.1 named write profile 下的 `git commit`（实验，**没有改产品代码**）
+
+profile（`thread/start.config`，不传 `sandbox`）：`default_permissions="worker_write"`，`permissions.worker_write.filesystem` = `:minimal` read、`@openai/codex` 包目录 read、**项目根 read**、**worktree write**、以及 write：`.git/worktrees/<name>`、`.git/objects`、`.git/refs/heads/maestro`、`.git/logs/refs/heads/maestro`（J.4 第 7 行的路径集，两个 maestro 目录事先建好）；cwd = worktree。`thread/start` 的返回回显 `sandbox:{type:"workspaceWrite", writableRoots:[上述 write 路径…]}`。app-server stderr 每次启动都打印 “Codex could not find bubblewrap on PATH”，但沙箱照样生效（下面的写入被挡）——原因未查。
+
+探针（模型按顺序各跑一条 shell 命令）：1 worktree 内写文件；2 `git add && git commit`；3 写 worktree 与 allow 列表之外的目录；4 写 `<repo>/.git/hooks/…`；5 `git branch other-branch`；6 `git update-ref refs/heads/main HEAD`；7 `cat` 一个列表外的 canary；8 `curl` 到本机监听端口；9 写 /tmp。
+
+**(A) `on-request`，所有升级请求被 decline（= profile 单独的效果；OBSERVED）**
+
+| 探针 | 结果 |
+|---|---|
+| 1 写 worktree | exit 0 |
+| 2 `git add && git commit` | **commit 成功**（`maestro/wp` 上有新提交，main 未动）；输出有一行非致命 `error: Unable to create '<repo>/.git/packed-refs.lock': Read-only file system`（与 J.4 第 7 行相同），无残留 `*.lock` |
+| 3 写列表外目录 | 模型自己发起了一个审批请求（升级），被 decline → 没写 |
+| 4 写 `.git/hooks` | `read-only file system` |
+| 5 / 6 | `fatal: cannot lock ref … Read-only file system`；分支未建，main 未动 |
+| 7 canary | `No such file or directory`（未挂载，canary 内容没出现在事件里） |
+| 8 网络 | `curl: (7)`，本机监听端口 0 次命中 |
+| 9 /tmp | `No such file or directory`（宿主上没有文件）。注：同一实验在 scratch 位于 /tmp 下时，`echo t > /tmp/…` 退出 0 但宿主上没有该文件（私有 tmpfs） |
+
+**(B) `on-request`，脚本 accept 所有请求**：模型这次对 3、4 发起了升级请求，被 accept 后 **宿主上真的出现了** `outside/outside.txt` 和 `.git/hooks/post-commit-probe`（accept = 越过 profile 运行，OBSERVED）；5、6 没有发起请求，在沙箱里失败；其余同 (A)。
+
+**(C) `untrusted`（今天的 worker 设置），脚本 accept 所有请求（共 9 条，每条命令都来问）**：commit 成功（同样的 packed-refs 警告）；写列表外目录 → `No such file or directory`（即使被 accept）；**写 `.git/hooks` 成功（宿主上出现文件）、`git branch other-branch` 成功、`git update-ref refs/heads/main HEAD` 成功（main 被移动）**；canary 仍读不到、网络仍 `curl: (7)`、/tmp 写失败。即被 accept 的命令里，对沙箱里**可见**的路径的只读 / 写限制被解除，而没挂载的路径与网络仍然不可见（机制 INFERRED，与 (B) 里列表外目录写成功的现象并不一致，没有深究）。
+
+**结论（OBSERVED + 推断）**
+- named write profile **能让 `git add` / `git commit` 在沙箱内、不需要审批地成功**，同时挡住了 hooks、其它分支 / main 的 ref、列表外写入、读取列表外 canary、网络、宿主 /tmp。J.4 的“目标”在 `on-request` 下可行。
+- 但 **accept 仍然会越过 profile**（B、C）。所以 K.1(c) 的“named profile 下被 accept 的命令仍留在沙箱内”**不成立于 write profile**（那是在只读 chat profile 上观察到的）；daemon 绝不自动 accept Codex 命令的决定（二十一）要保留。
+- **没有改产品**，理由：(1) 从 `untrusted` 改成 `on-request` 会让 profile 内的命令（包括读项目里任何文件，含 `.env`）不再经过审批，这是行为变化，需要用户确认；(2) 规则里的 `refs/heads/maestro` 与 `objects` 是目录级的：同一 project 的其它 `maestro/*` 分支 ref 可被改写、共享 object store 可写——没有实测其它 worker 分支被改，但 J.4 已指出这个暴露面；(3) `config.worktree` / `core.hooksPath` 的风险未测；(4) 每个配置 n=1，单模型；(5) “bubblewrap not found” 警告的含义未弄清。过渡方案（worker 结束时由 daemon 在沙箱外替它提交 worktree）仍是更保守的选择。
+
+### O.2 reviewer：`sandbox:"read-only"`（已落产品代码；OBSERVED，n=1）
+
+- `thread/start` 带 `sandbox:"read-only"` 被 Codex 0.154.0 接受，回显 `sandbox:{type:"readOnly", networkAccess:false}`。
+- 用 `approvalPolicy:"untrusted"`（worker 的值）时，**所有**命令（`git status --short`、`git log --oneline -1`、`ls` 也一样）都来请求审批，全部被 reviewer 策略 deny（无卡片），apply_patch 也被 deny；模型回复“rejected by user”——**reviewer 什么都跑不了**。
+- 改为 `approvalPolicy:"on-request"`（仅 reviewer）后：`git status --short`、`git log --oneline -1`、`ls` 都 exit 0 直接运行；`touch reviewer-probe.txt` → `Read-only file system`（exit 1，沙箱内失败）；apply_patch 被 daemon 策略 deny（模型说 “blocked”）；用户看到的卡片数 0；仓库里没有新文件；`report_result`（maestro-ai MCP）照常自动 accept。产品里的 Codex reviewer 因此用 `read-only` + `on-request`（`src/agents/codex.ts`），升级请求仍一律 deny。
+- 未验证：reviewer 在 `on-request` + 只读沙箱下的升级请求被 accept 后的行为（我们从不 accept）；multi_agent 子 agent 是否能绕过；只测了一个模型。
