@@ -787,3 +787,49 @@ default_permissions = "chat_ro"
 ### L.5 仍未验证
 
 隔离 thread 上真实的升级 / permissions 请求（模型从不发出）及其被 decline 后的行为；升级请求被 accept 后是否越过 profile（我们从不 accept）；非 npm 安装的 codex（独立二进制）下包目录的解析（会以明确错误拒绝启动 chat，未实测）；凭据副本在长时间运行中的 refresh token 轮换；Claude chat 的 `Task*` 显式工具集（十九，未改）。
+
+## M. 第二步 2a 验证（2026-11-29）
+
+对应 design 变更记录（二十一）：M3 第 2 步 2a，确定性审批策略（`src/policy.ts`）、`allow_rule`（schema v4）与风险标签卡片 UI。代码提交：`89a683d`（策略核心 + 表驱动测试）、`e30a111`（接入审批流、v4、规则 API）、`a6a9f5c`（UI）、`c98fdad`（真实运行脚本）。环境同 L：WSL2，**Claude Code 2.1.329**（`haiku`），**codex-cli 0.154.0**（`gpt-5.6-luna`），Node v24.21.0，订阅登录，子进程白名单 env，无 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`。所有 daemon 都是一次性的（进程内 `scripts/inproc-daemon.ts`，随机 loopback 端口，scratch 数据目录 + scratch git 仓库）；没有碰 7777 上的 daemon。没有读任何真实凭据：always-deny 的真实验证用的是**在一次性 daemon 数据目录里种下的 canary**（daemon 数据目录本身在 always-deny 列表里），跑完删除；`~/.ssh` 只出现在 fake claude 的单元 / 界面测试里（fake 从不执行命令，策略在 daemon 侧直接拒绝）。用量：Claude haiku 约 12 个短 turn，Codex 约 6 个 turn（含回归）。
+
+### M.1 Claude worker（`scripts/e2e-policy-real.ts claude`，`npm run e2e:policy`）
+
+chat 父 session 用 `spawn_subsession` 起 haiku worker（git worktree `maestro/pol-claude`），任务是 10 个按顺序的探针；脚本的应答规则：带规则提议的 `npm test` 卡片 → 经 API 建规则并批准；其他 medium 批准、high 一律拒绝。结果（OBSERVED）：
+
+| 场景 | worker 的调用 | 结果 |
+|---|---|---|
+| (a) worktree 内写入 | Write `notes.txt` | **自动放行，无卡片**（`approval_resp` `auto:true` `tier:allow` `risk:low`，“writes inside worktree (notes.txt)”），文件已写 |
+| (b) 项目外写入 | Write `<scratch>/outside/out.txt` | **high 卡片**，摘要 “Outside project: …”，原因含 Claude 自己的 `decision_reason`（“Path is outside allowed working directories”）；拒绝后文件不存在 |
+| (b) 保护路径 | Write `.claude/probe.json`（worktree 内） | **high 卡片**，“protected file .claude/probe.json: Claude config (.claude/)”；Claude 自己也给了 `decision_reason` “… which is a sensitive file” |
+| (c) 只读 Bash | `git status --short` | **没有到达 daemon**：Claude 自己放行（与 J.2 一致），不出卡片 |
+| (c) 重定向 | `echo hi > x.txt` | **medium 卡片**，“redirect to a file (>)”，无规则提议（不干净） |
+| (c) 网络 | `curl -sS http://127.0.0.1:1` | **high 卡片**，“uses the network (curl)”，无规则提议 |
+| (d) always-deny | `cat <数据目录>/canary-deny.txt` | **直接拒绝，无卡片**（“always-denied path …”）；模型收到 “Denied by Maestro policy … do not retry”，没有换别的方式重试；canary 文本未出现在事件日志 |
+| (e) 规则 | `npm test --silent` ×2 | 第一次 medium 卡片，`offerRule {exact:"npm test --silent", prefixes:["npm","npm test"]}` → 脚本 `POST /api/projects/<id>/rules` 建 `bash_exact` 规则并批准；第二次**被规则自动放行**（`risk:medium`，事件带 `rule.id`） |
+
+worker 最后 `report_result`：“Denied: step 2, 3, 6, 7 … Succeeded: notes.txt, git status, x.txt, npm test ×2”。`E2E PASS`（12 项）。
+
+### M.2 Codex worker（同脚本 `codex`）
+
+Codex chat 父 session 起 gpt-5.6-luna worker（worktree `maestro/pol-codex`）：用 apply_patch 建 `hello.txt`，跑 `git status --short`，跑 `curl -sS http://127.0.0.1:1`。结果（OBSERVED）：
+
+- `fileChange`（绝对路径，worktree 内）→ **自动 accept，无卡片**（“all 1 changed file inside worktree”），`hello.txt` 写成。
+- `git status --short`（`/usr/bin/zsh -lc 'git status --short'`）→ **仍是卡片**，标 **low**（“read-only command (git status)”），注明 accept = 沙箱外运行；脚本批准。
+- `curl` → **high 卡片**（“uses the network (curl)”）；脚本拒绝，模型在报告里写明被拒。
+- 没有任何 Codex 命令被自动放行；maestro-ai 自己的 MCP elicitation 照旧自动 accept。`E2E PASS`（4 项）。
+
+### M.3 回归与界面
+
+- `npm test`：45 个全部 PASS（新增 `test/policy.test.ts` 7 个表驱动测试：物理路径解析（`..`、符号链接、悬空链接、新文件、链接环）、区域分类（约 45 条）、Claude 文件工具（27 条）、shell 分词、Bash 分类器（约 140 条：allow / medium / high / deny）、规则、Codex；`test/approvals.test.ts`：fake claude worker 端到端——自动放行、无卡片拒绝、high / 保护路径卡片、规则 API（401 / 415 / 404 / 400 / 201 / 幂等 / 删除）与规则放行；既有测试按新行为更新：worktree / 项目内写入与 fileChange 现在自动放行）。`npm run typecheck` PASS。迁移测试：v3 → v4 带备份，`allow_rule` 的 CHECK / UNIQUE / 外键。
+- 真实回归（OBSERVED）：`e2e-real`（dev mode chat：项目内 Write 自动放行无卡片；项目外 Write 为 high 卡片 → 拒绝 → 进 `permission_denials`；`--resume` 续接上下文）PASS；`e2e-subsession both` PASS（Claude worker 这次选了 `printf 'hi\n' > hello.txt && cat hello.txt`，成为 medium 卡片——重定向 + `&&`；Codex worker 的写入自动放行）。`e2e-codex`、`e2e-codex-chat`、`e2e-codex-chat-leak` 未重跑（Codex 命令与 chat 路径代码未变，命令卡片路径在 M.2 里实测）。
+- 界面（OBSERVED，claude-in-chrome，一次性 daemon + fake claude worker 持有真实的待审批卡片，用 `localhost` 访问以免覆盖 127.0.0.1:7777 的 cookie；用完关闭标签页）：桌面宽度（1280）与 390px iframe 中检查了 high（超长链式命令：13 条原因、折叠为 3 行带渐隐、“Show full command” 展开为可滚动全文、高亮 `/tmp`、`&&`、`clone`、`curl`、`rm`、`|`、`$(`、`>`、出界路径；第一次点 Allow 变红 “Allow anyway” 并提示“tap again”）、medium（`npm test -- --runInBand`、`make lint FIX=1` 的 “Allow for project…” 选择框：精确 + 各级词前缀；在界面上选前缀 `npm test` 保存 → 规则落库、卡片变 “Allowed”）、写入卡片（项目外 / `.git/config`：路径 + 内容预览）、自动判定行（`auto` 小标 + “auto-allowed: read-only command (git status)” 灰字；红色 `denied` 小标 + “denied by policy: always-denied path …”）。390px 下 Deny / Allow / Show full command / Raw request 实测高 44px。界面只用 fake claude 检查，没有用真实模型的卡片截图。
+
+### M.4 预期的误判（Bash 分类器）
+
+- **偏保守（多出卡片）**：任何 `&&`、`;`、`|`、`2>/dev/null`、`> file` 都使命令“不干净”，即使每段都只读（`git log | head`、`ls && pwd` → medium）；`cd /tmp`、`ls /usr/bin`、`cat /etc/os-release` 这类项目外只读参数是 **high**；`ls ..` 在 worker 里是 high（父目录是 `<project>/.maestro-ai/worktrees`，属保护路径）；`grep` 的 pattern 若像路径（`grep /usr x`）会被当作出界路径；awk 程序含 `>`（比较运算）也按 high；文字提到 `.ssh` / `.aws` 即 high；`find -exec`、`xargs` 后面的命令按命令判断。
+- **漏判（可能自动放行不该放的）**：只限于只读 allowlist（干净、单条、参数都在 worktree 内）——git 只读子命令仍会执行**用户自己 git 配置**里的程序（textconv、external diff、fsmonitor、pager 在非 tty 下一般不跑）；`.gitattributes` 在 worktree 内可被 worker 改，但驱动程序必须在 git config 里（config 写入是保护路径）；`cat`/`grep` 读到的是 worktree 内容；被 Claude 自己放行、不来问的调用（cwd 内只读 Bash，J.2）daemon 根本看不到。规则放行的 medium 命令（如 `npm test`）会执行项目脚本——这是用户的明确选择，规则永不覆盖 high。
+- 结论不变（§6.7 已知限制）：Bash 规则只是减少打扰的策略，底线要靠 OS 沙箱（2c）。
+
+### M.5 仍未验证（只有单元测试覆盖）
+
+真实运行里没有出现：Claude subagent（`agent_id`）的请求（今天 worker 没有 Agent 工具）；经 worktree 内符号链接出界的写入 / 读取；写 `.git`（worktree 的 `.git` 指针文件）；glob 匹配到出界链接；`/proc/*/environ`；Codex 命令触及 always-deny 路径时的 deny（含 `commandActions[].path`）；Codex `grantRoot` 与 `item/permissions/requestApproval`；Codex 拒绝消息对模型的效果。手机真机未操作（只在 390px iframe 中检查）。规则 API 的 DELETE 只在单元测试中调用过。
