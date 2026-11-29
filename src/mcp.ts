@@ -25,13 +25,14 @@ const idArg = { session_id: { type: "string", description: "Sub-session id (from
 export const TOOLS: Record<string, ToolDef> = {
   spawn_subsession: {
     name: "spawn_subsession",
-    description: "Start a worker sub-session (read/write tools, approvals go to the user) on a task. Returns its id at once; it runs in the background. In a git project it gets its own worktree + branch by default.",
+    description: "Start a sub-session on a task (default worker_role worker: read/write tools in its own worktree, risky requests go to the user; reviewer: read-only; tester: reads and runs test commands, no source edits). Returns its id at once; it runs in the background. In a git project it gets its own worktree + branch by default.",
     inputSchema: { type: "object", required: ["task"], additionalProperties: false, properties: {
       task: { type: "string", description: "Complete instructions; this is the worker's first message" },
       agent: { type: "string", enum: ["claude", "codex"], description: "Default: same as yours" },
       model: { type: "string", description: "Default: yours (same agent) or the agent default" },
       name: { type: "string", description: "Short unique name (letters, digits, . _ -); also the worktree/branch name" },
       worktree: { type: "boolean", description: "Git projects: own worktree (default true)" },
+      worker_role: { type: "string", enum: ["worker", "reviewer", "tester"], description: "Default worker. reviewer: read-only code review (give it only the task and the branch/diff to review, not the author's reasoning); tester: runs tests, never edits source" },
       wake_when_done: { type: "boolean", description: "Get a short message when it finishes a turn (default false: poll list_children/read_session)" },
     } },
   },
@@ -148,7 +149,7 @@ export class McpTools {
 
   private row(s: SessionRow, depth?: number) {
     const r = reportOf(s);
-    return { id: s.id, name: s.name, agent: s.agent, status: s.status, ...(this.needsInput(s.id) ? { needs_input: true } : {}),
+    return { id: s.id, name: s.name, agent: s.agent, ...(s.worker_role && s.worker_role !== "worker" ? { worker_role: s.worker_role } : {}), status: s.status, ...(this.needsInput(s.id) ? { needs_input: true } : {}),
       ...(depth && depth > 1 ? { depth } : {}), ...(r ? { report: `${r.status}: ${oneLine(r.summary, 100)}` } : {}) };
   }
 
@@ -160,7 +161,7 @@ export class McpTools {
         if (typeof args.task !== "string" || !args.task.trim()) throw new ToolError("task required");
         try {
           return fitResult(this.manager.spawnSubsession(caller.id, { task: args.task, agent: args.agent, model: args.model, name: args.name,
-            worktree: args.worktree, wakeWhenDone: !!args.wake_when_done }));
+            worktree: args.worktree, wakeWhenDone: !!args.wake_when_done, workerRole: args.worker_role }));
         } catch (e: any) { throw new ToolError(e.message); }
       }
       case "list_children": {
@@ -176,7 +177,7 @@ export class McpTools {
         const t = this.target(caller, args.session_id);
         if (!args.full) {
           const r = reportOf(t);
-          return fitResult({ id: t.id, name: t.name, agent: t.agent, model: t.model, status: t.status, needs_input: this.needsInput(t.id),
+          return fitResult({ id: t.id, name: t.name, agent: t.agent, model: t.model, worker_role: t.worker_role ?? "worker", status: t.status, needs_input: this.needsInput(t.id),
             cwd: t.cwd, branch: t.branch, report: r ? { status: r.status, summary: clip(r.summary, 700), files_changed: (r.files_changed ?? []).slice(0, 20) } : null,
             last_reply: clip(lastReply(this.store, t) ?? "", r ? 500 : 1100) });
         }

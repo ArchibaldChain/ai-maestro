@@ -1,4 +1,4 @@
-import type { AgentKind, EventKind, PermissionProfile, Role } from "../db.ts";
+import type { AgentKind, EventKind, PermissionProfile, Role, WorkerRole } from "../db.ts";
 
 /**
  * AgentAdapter contract (design §13.2). SessionManager only sees this interface and the
@@ -28,6 +28,8 @@ export interface SessionSpec {
   cwd: string;
   role: Role;
   profile: PermissionProfile;
+  /** Worker sub-sessions: preset capability pack (design §6.8); undefined/worker = the plain worker. */
+  workerRole?: WorkerRole | null;
   model?: string | null;
   /** Native session/thread id to resume (Claude session_id / Codex thread_id); null = fresh start. */
   nativeId?: string | null;
@@ -120,7 +122,7 @@ export interface AgentAdapter {
   readonly capabilities: Capabilities;
   /** Throws a user-facing Error if this agent cannot run the requested role/profile. */
   validate(spec: Pick<SessionSpec, "role" | "profile">): void;
-  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo;
+  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd" | "workerRole">): ToolsetInfo;
   /** Fresh session. Resolves once the handle can accept send(). */
   start(spec: SessionSpec, sink: Sink): Promise<AgentSession>;
   /** Resume an existing native session (wake from dormant). */

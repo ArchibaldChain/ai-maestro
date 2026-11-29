@@ -30,6 +30,8 @@ export interface AllowRule {
 
 export interface PolicyContext {
   role: string;
+  /** Worker sub-sessions (design §6.8): reviewer = read-only, tester = no source writes. Default worker. */
+  workerRole?: string;
   profile: string;
   agent: string;
   /** Session cwd: the worker's worktree (or the project dir for dev mode / non-git projects). The auto-allow scope. */
@@ -811,8 +813,28 @@ export function routeToParent(ctx: PolicyContext, d: Decision): Decision {
   return { ...d, tier: "ask_parent", reasons: [...d.reasons, "medium risk: your parent session may decide"] };
 }
 
+/**
+ * worker_role limits (design §6.8), applied to the base decision: only ever turns a decision into deny, never the other way.
+ * reviewer = read-only: no file writes; Claude Bash only when the read-only allowlist auto-allows it (everything else is
+ * denied, no card); Codex (read-only sandbox) commands / file changes / extra permissions are denied.
+ * tester: no file writes through the file tools (they are not in its tool set either); Bash keeps the normal cards.
+ */
+export function restrictForRole(ctx: PolicyContext, req: PolicyRequest, d: Decision): Decision {
+  const wr = ctx.workerRole;
+  if (ctx.role !== "worker" || (wr !== "reviewer" && wr !== "tester") || d.tier === "deny") return d;
+  const deny = (why: string): Decision => ({ ...d, tier: "deny", risk: "high", reasons: [`${wr} role: ${why}`, ...d.reasons.filter((r) => !r.startsWith("medium risk:"))], offerRule: undefined });
+  if (ctx.agent === "codex") {
+    if (req.tool === "file_change") return deny("no file changes (read-only role)");
+    if (wr === "reviewer" && (req.tool === "command" || req.tool === "permissions")) return deny("its sandbox is read-only; commands that ask to leave it are denied");
+    return d;
+  }
+  if (FILE_WRITE.has(req.tool)) return deny("no file writes");
+  if (wr === "reviewer" && req.tool === "Bash" && d.tier !== "allow") return deny("Bash is limited to the read-only allowlist");
+  return d;
+}
+
 export function decide(ctx: PolicyContext, req: PolicyRequest): Decision {
-  return routeToParent(ctx, decideBase(ctx, req));
+  return routeToParent(ctx, restrictForRole(ctx, req, decideBase(ctx, req)));
 }
 
 function decideBase(ctx: PolicyContext, req: PolicyRequest): Decision {

@@ -180,6 +180,14 @@ CREATE INDEX IF NOT EXISTS session_project_name ON session(project_id, name);`);
 CREATE INDEX allow_rule_project ON allow_rule(project);`);
     },
   },
+  {
+    // M3 worker_role (design §6.8): the role of a worker sub-session (worker | reviewer | tester). session.role keeps its
+    // chat|worker|maestro CHECK (a different thing: the kind of session), so this is a separate nullable column, validated
+    // by the daemon. Plain ADD COLUMN: the event table and its triggers are not touched; NULL = plain worker.
+    version: 5,
+    name: "session.worker_role (M3 worker identities)",
+    up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN worker_role TEXT;`); },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

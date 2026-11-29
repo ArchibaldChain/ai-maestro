@@ -20,6 +20,8 @@ export const isIsolatedSpec = (spec: Pick<SessionSpec, "role" | "profile">) =>
   spec.role === "chat" || spec.role === "maestro" || spec.profile === "chat";
 
 const WORKER_SANDBOX = "workspace-write";
+/** worker_role reviewer (design §6.8): the thread sandbox is read-only (UNVERIFIED against a real Codex until m0-results.md N); escalations are denied by the daemon policy. */
+const REVIEWER_SANDBOX = "read-only";
 /** "untrusted": everything except known-safe reads asks; each ask becomes a UI approval card. */
 const WORKER_APPROVAL = "untrusted";
 
@@ -50,7 +52,7 @@ export function chatFilesystemRules(codexPackageDir: string): Record<string, str
  * Thread settings for a profile. `chat` = named permission profile `chat_min` + S5c feature flags; it must only run on
  * the isolated-home app-server. Its thread cwd is the empty per-session dir (`runCwd`), never the project.
  */
-export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers"> & { runCwd?: string; codexPackageDir?: string }) {
+export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers" | "workerRole"> & { runCwd?: string; codexPackageDir?: string }) {
   const config: Record<string, unknown> = {};
   if (spec.mcpServers?.length) {
     // OBSERVED (0.154.0): per-thread streamable-HTTP server with static http_headers; sent over the app-server's stdin only.
@@ -66,7 +68,7 @@ export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | 
     config.features = { apps: false, plugins: false }; // S5c; mcp_servers holds only our own server (startup assertion)
     return { ...base, approvalPolicy: CHAT_APPROVAL, config };
   }
-  return { ...base, approvalPolicy: WORKER_APPROVAL, sandbox: WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
+  return { ...base, approvalPolicy: WORKER_APPROVAL, sandbox: spec.workerRole === "reviewer" ? REVIEWER_SANDBOX : WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
 }
 
 export function normalizeCodexQuota(raw: any): Quota | null {
@@ -491,7 +493,7 @@ export class CodexAdapter implements AgentAdapter {
     if (spec.profile === "dev") throw new Error("Codex chat sessions have no dev mode (no Edit/Write/Bash tool set can be hard-blocked selectively); use a Codex worker or Claude");
   }
 
-  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
+  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd" | "workerRole">): ToolsetInfo {
     if (isIsolatedSpec(spec)) {
       return { profile: spec.profile, configured_tools: ["shell (exec_command; sees only Codex's minimal system files)", "built-in Codex tools"],
         mcp_servers: [MCP_SERVER_NAME],
@@ -499,11 +501,13 @@ export class CodexAdapter implements AgentAdapter {
         approval_policy: `${CHAT_APPROVAL} (every approval request auto-declined)`,
         notes: "isolated CODEX_HOME: user MCP servers, apps, plugins, skills and memories are not loaded; startup assertion terminates the thread if any MCP server other than maestro-ai appears" };
     }
-    const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
+    const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd, workerRole: spec.workerRole });
     return { profile: spec.profile, configured_tools: ["shell (exec_command)", "apply_patch", "built-in Codex tools"],
       mcp_servers: [MCP_SERVER_NAME, "(user-configured Codex MCP servers load; they run outside the sandbox)"],
       sandbox: (s as any).sandbox ?? "permission profile 'chat'", approval_policy: `${s.approvalPolicy} + daemon policy: file changes inside the worktree are auto-accepted; every command asks you (with a risk label), because an accepted command runs outside the sandbox`,
-      notes: "workspace-write sandbox; credential dirs are always declined" };
+      notes: spec.workerRole === "reviewer" ? "reviewer: read-only sandbox; every command / file change / extra-permission request is denied by the daemon (no card). Not enforceable for Codex: subagents (multi_agent) and the MCP servers Codex loads from the user's config"
+        : spec.workerRole === "tester" ? "tester: workspace-write sandbox; file changes (apply_patch) are denied by the daemon, commands ask you as usual. Not enforceable: a command can still write files once you accept it"
+        : "workspace-write sandbox; credential dirs are always declined" };
   }
 
   private async open(spec: SessionSpec, resumeId: string | null, sink: Sink) {

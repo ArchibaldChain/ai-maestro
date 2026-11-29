@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import readline from "node:readline";
+import type { WorkerRole } from "./db.ts";
 
 /**
  * Built-in tool sets per permission profile (design §6, §6.1, §6.3).
@@ -8,11 +9,29 @@ import readline from "node:readline";
  * dev / worker: Read/Edit/Write/Bash; anything not auto-allowed by the CLI goes through
  *       --permission-prompt-tool stdio and must be approved in the UI (M2: user approval only).
  */
+/** Task list tools: only exist when listed (K.2/K.3). They never reach can_use_tool. */
+const TASK_TOOLS = ["TaskCreate", "TaskUpdate", "TaskList", "TaskGet"];
+/**
+ * Claude tool set per worker_role (design §6.8). `Agent` (init lists it as `Task`) lets a worker use CLI subagents; those
+ * get the intersection of this set. reviewer / tester have no Write/Edit/Agent; Bash exists but the daemon policy limits
+ * it (reviewer: read-only allowlist only, anything else is denied; tester: normal Bash cards, no source-file tools).
+ */
+export const WORKER_ROLE_TOOLS: Record<WorkerRole, string[]> = {
+  worker: ["Read", "Edit", "Write", "Bash", "Glob", "Grep", ...TASK_TOOLS, "Agent"],
+  reviewer: ["Read", "Glob", "Grep", "Bash", ...TASK_TOOLS],
+  tester: ["Read", "Glob", "Grep", "Bash", ...TASK_TOOLS],
+};
+
 export const PROFILE_TOOLS = {
   chat: [] as string[],
   dev: ["Read", "Edit", "Write", "Bash"],
-  worker: ["Read", "Edit", "Write", "Bash"],
+  worker: WORKER_ROLE_TOOLS.worker,
 } as const;
+
+/** --tools value list for a profile (+ worker_role for worker profiles). */
+export function claudeTools(profile: Profile, workerRole?: WorkerRole | null): string[] {
+  return profile === "worker" ? WORKER_ROLE_TOOLS[workerRole ?? "worker"] : [...PROFILE_TOOLS[profile]];
+}
 
 export type Profile = keyof typeof PROFILE_TOOLS;
 
@@ -64,6 +83,8 @@ export interface RunnerOptions {
   claudeBin: string;
   cwd: string;
   profile: Profile;
+  /** Worker profiles only (default worker): selects the --tools set. */
+  workerRole?: WorkerRole | null;
   model?: string | null;
   resumeId?: string | null;
   baseEnv?: NodeJS.ProcessEnv;
@@ -80,7 +101,7 @@ export interface RunnerOptions {
 /** Env var the Claude MCP config references for the per-session bearer token (the file itself holds no secret). */
 export const MCP_TOKEN_ENV = "MAESTRO_MCP_TOKEN";
 
-export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath" | "allowedTools">): string[] {
+export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "workerRole" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath" | "allowedTools">): string[] {
   const args = [
     "-p",
     "--input-format", "stream-json",
@@ -98,7 +119,7 @@ export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "model" | "re
   if (o.allowedTools?.length) args.push("--allowedTools", o.allowedTools.join(","));
   // --tools is variadic: keep it last and pass one comma-joined value. The prompt goes over
   // stdin (stream-json), so nothing positional follows that could be swallowed.
-  args.push("--tools", PROFILE_TOOLS[o.profile].join(","));
+  args.push("--tools", claudeTools(o.profile, o.workerRole).join(","));
   assertSafeArgs(args);
   return args;
 }

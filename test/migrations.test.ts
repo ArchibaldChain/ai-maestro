@@ -44,9 +44,9 @@ test("migrations: M1 DB (v0/v1) -> latest keeps data, adds node_id, fixes role C
     const st = new Store(file, { log: (s) => logs.push(s) });
     const db = st.db;
     assert.equal(userVersion(db), LATEST_VERSION);
-    assert.equal(LATEST_VERSION, 4);
+    assert.equal(LATEST_VERSION, 5);
     assert.equal(st.migration.from, 0);
-    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2", "v3", "v4"]);
+    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2", "v3", "v4", "v5"]);
 
     // backup taken before migrating, and it is the untouched pre-migration DB
     assert.ok(st.migration.backup && fs.existsSync(st.migration.backup));
@@ -68,6 +68,8 @@ test("migrations: M1 DB (v0/v1) -> latest keeps data, adds node_id, fixes role C
     // v3: report / branch columns exist and default to NULL on old rows (existing worker rows keep working)
     assert.equal(s2.report, null); assert.equal(s2.branch, null);
     assert.equal((db.prepare("SELECT COUNT(*) c FROM event").get() as any).c, 3);
+    // v5: worker_role column: NULL on old worker rows (= plain worker), no CHECK on session.role touched
+    assert.equal(s2.worker_role, null);
     // v4: allow_rule table, per project, kind CHECK, unique pattern, FK to project
     assert.deepEqual(st.listRules("p1"), []);
     const r1 = st.addRule({ project: "p1", kind: "bash_exact", pattern: "npm test", createdBy: "user", note: "tests" });

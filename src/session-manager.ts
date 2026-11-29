@@ -9,7 +9,7 @@ import { toolsForRole } from "./mcp.ts";
 import { createWorktree, gitToplevel, SUBSESSION_NAME } from "./worktree.ts";
 import { decide, effectiveTier, type Decision, type PolicyContext } from "./policy.ts";
 import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, ApprovalRequest, Quota, SessionSpec } from "./agents/types.ts";
-import type { AgentKind, EventRow, PermissionProfile, Role, SessionRow, SessionStatus, Store } from "./db.ts";
+import { WORKER_ROLES, type AgentKind, type EventRow, type PermissionProfile, type Role, type SessionRow, type SessionStatus, type Store, type WorkerRole } from "./db.ts";
 
 export interface PendingApproval {
   sessionId: string;
@@ -54,7 +54,7 @@ interface Live {
   stopReason: StopReason | null;
 }
 
-export interface SpawnArgs { task: string; agent?: string; model?: string; name?: string; worktree?: boolean; wakeWhenDone?: boolean }
+export interface SpawnArgs { task: string; agent?: string; model?: string; name?: string; worktree?: boolean; wakeWhenDone?: boolean; workerRole?: string }
 export interface Report { status: "done" | "failed" | "blocked"; summary: string; files_changed: string[] }
 
 /** G7: wake_when_done notice <= ~500 chars; summary part <= 400. */
@@ -179,7 +179,8 @@ export class SessionManager extends EventEmitter {
    * (and from tests/scripts that call the manager directly).
    */
   createSession(p: { cwd: string; name?: string; model?: string; devMode?: boolean; agent?: string; role?: string;
-    parentSessionId?: string; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null; createdBy?: string }): SessionRow {
+    parentSessionId?: string; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null; createdBy?: string;
+    workerRole?: WorkerRole | null }): SessionRow {
     const agent = (p.agent || "claude") as AgentKind;
     const adapter = this.adapterFor(agent);
     const role = (p.role || "chat") as Role;
@@ -192,7 +193,7 @@ export class SessionManager extends EventEmitter {
     const model = p.model || this.o.defaultModels?.[agent] || (agent === "claude" ? this.o.defaultModel : undefined);
     const s = this.o.store.createSession({ cwd, name: p.name || path.basename(cwd), model, devMode, agent, role,
       parentSessionId: p.parentSessionId ?? null, projectId: p.projectId, wakeWhenDone: p.wakeWhenDone, worktree: p.worktree ?? null,
-      branch: p.branch ?? null, createdBy: p.createdBy });
+      branch: p.branch ?? null, createdBy: p.createdBy, workerRole: role === "worker" ? p.workerRole ?? "worker" : null });
     this.publish({ kind: "session", session: s });
     return s;
   }
@@ -216,6 +217,8 @@ export class SessionManager extends EventEmitter {
     if (live.length >= this.maxChildren) {
       throw new Error(`too many live sub-sessions (${live.length}/${this.maxChildren}, MAESTRO_MAX_CHILDREN); stop_session finished ones first`);
     }
+    const workerRole = (a.workerRole ?? "worker") as WorkerRole;
+    if (!WORKER_ROLES.includes(workerRole)) throw new Error(`invalid worker_role '${a.workerRole}' (use ${WORKER_ROLES.join(", ")})`);
     const agent = (a.agent || caller.agent) as AgentKind;
     if (!this.adapters.has(agent)) throw new Error(`unknown agent '${a.agent}' (use claude or codex)`);
     const model = a.model?.trim() || (agent === caller.agent ? caller.model ?? undefined : undefined);
@@ -234,12 +237,12 @@ export class SessionManager extends EventEmitter {
     const wt = useWt ? createWorktree(project.path, name) : null; // throws a clean error on collisions
     const s = this.createSession({ cwd: wt?.cwd ?? project.path, name, model, agent, role: "worker", parentSessionId: caller.id,
       projectId: project.id, wakeWhenDone: !!a.wakeWhenDone, worktree: wt?.path ?? null, branch: wt?.branch ?? null,
-      createdBy: `session:${caller.id}` });
-    this.record(caller.id, { kind: "status", payload: { spawned: { id: s.id, name, agent, model: s.model, worktree: wt?.path ?? null, branch: wt?.branch ?? null,
+      createdBy: `session:${caller.id}`, workerRole });
+    this.record(caller.id, { kind: "status", payload: { spawned: { id: s.id, name, agent, model: s.model, worker_role: workerRole, worktree: wt?.path ?? null, branch: wt?.branch ?? null,
       wake_when_done: !!a.wakeWhenDone } } });
     this.sendMessage(s.id, a.task, "tool:spawn_subsession");
     const st = this.o.store.getSession(s.id)!;
-    return { session_id: s.id, name, agent, model: st.model, status: st.status === "queued" ? "queued" : "started", cwd: st.cwd,
+    return { session_id: s.id, name, agent, model: st.model, worker_role: workerRole, status: st.status === "queued" ? "queued" : "started", cwd: st.cwd,
       worktree: wt?.path ?? null, branch: wt?.branch ?? null,
       ...(a.worktree === true && !isGit ? { note: "project is not a git repository: running in the project dir" } : {}),
       ...(wt ? { note: `worktree from HEAD ${wt.base.slice(0, 10)}; uncommitted changes of the main tree are not in it` } : {}) };
@@ -312,11 +315,12 @@ export class SessionManager extends EventEmitter {
   toolInfo(s: SessionRow) {
     const profile = profileOf(s);
     const ad = this.adapters.get(s.agent);
-    const t = ad?.toolset({ role: s.role, profile, cwd: s.cwd });
+    const t = ad?.toolset({ role: s.role, profile, cwd: s.cwd, workerRole: s.worker_role });
     return {
       mcp_tools: this.o.mcpUrl ? toolsForRole(s.role, this.parentApprove).map((n) => `${MCP_SERVER_NAME}.${n}`) : [],
       agent: s.agent,
       role: s.role,
+      worker_role: s.role === "worker" ? s.worker_role ?? "worker" : null,
       profile,
       dev_mode: !!s.dev_mode,
       configured_tools: t?.configured_tools ?? [],
@@ -349,7 +353,7 @@ export class SessionManager extends EventEmitter {
     const profile = profileOf(s);
     const tools = toolsForRole(s.role, this.parentApprove);
     const mcpServers = this.o.mcpUrl && token && tools.length ? [{ name: MCP_SERVER_NAME, url: this.o.mcpUrl, token, tools }] : [];
-    return { sessionId: s.id, cwd: s.cwd, role: s.role, profile, model: s.model, nativeId: s.native_id, mcpServers,
+    return { sessionId: s.id, cwd: s.cwd, role: s.role, profile, workerRole: s.role === "worker" ? s.worker_role ?? "worker" : null, model: s.model, nativeId: s.native_id, mcpServers,
       instructions: instructionsFor(s, profile, mcpServers.length > 0, s.parent_session_id ? this.o.store.getSession(s.parent_session_id)?.name ?? null : null,
         this.parentApprove ? this.parentApproveTimeoutMs / 1000 : 0) };
   }
@@ -481,7 +485,7 @@ export class SessionManager extends EventEmitter {
   /** Policy context of a session (design §6.6): role, agent, cwd/worktree, project dir, the project's allow rules. */
   policyContext(s: SessionRow): PolicyContext {
     const project = this.o.store.getProject(s.project_id);
-    return { role: s.role, profile: profileOf(s), agent: s.agent, cwd: s.cwd, projectDir: project?.path ?? s.cwd,
+    return { role: s.role, workerRole: s.role === "worker" ? s.worker_role ?? "worker" : undefined, profile: profileOf(s), agent: s.agent, cwd: s.cwd, projectDir: project?.path ?? s.cwd,
       home: this.policyHome, dataDir: this.policyDataDir, rules: project ? this.o.store.listRules(project.id) : [],
       parentApprove: this.parentApprove && !!this.canRouteTo(s) };
   }
@@ -733,10 +737,13 @@ export class SessionManager extends EventEmitter {
 }
 
 /** Short per-role instructions (G5: <= 2K chars; asserted in tests). */
-export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | "cwd" | "branch">, profile: PermissionProfile, mcp: boolean, parentName: string | null, parentApproveSec = 0): string {
+export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | "cwd" | "branch"> & { worker_role?: WorkerRole | null }, profile: PermissionProfile, mcp: boolean, parentName: string | null, parentApproveSec = 0): string {
   const head = `You are running inside Maestro session "${s.name}" (agent ${s.agent}, role ${s.role}, profile ${profile}).`;
   if (s.role === "worker") {
-    return [head, `You are a worker sub-session${parentName ? ` started by session "${parentName}"` : ""}. Work only in ${s.cwd}${s.branch ? ` (git worktree on branch ${s.branch}; commit there if useful)` : ""}.`,
+    const roleLine = s.worker_role === "reviewer" ? "Your worker role is reviewer: read-only. Review only the task and the branch/diff you were given; you have no information about the author's reasoning and must not ask for it. You cannot edit files; Bash is limited to read-only commands (git diff/log/show, ls, cat, grep) and anything else is denied. Report findings with severity and file:line."
+      : s.worker_role === "tester" ? "Your worker role is tester: run the tests/commands the task names and report results. Never edit source files; if something fails, report it instead of fixing it."
+      : "";
+    return [head, roleLine, `You are a worker sub-session${parentName ? ` started by session "${parentName}"` : ""}. Work only in ${s.cwd}${s.branch ? ` (git worktree on branch ${s.branch}; commit there if useful)` : ""}.`,
       "Never run git push and never touch files outside this directory. Writes and commands may need the user's approval; wait for it. A request denied by Maestro policy is final: do not retry it another way.",
       mcp ? `When the task is finished, failed or blocked, call the report_result tool of the ${MCP_SERVER_NAME} MCP server once with status and a short summary: that is how your result reaches your parent.` : ""].filter(Boolean).join(" ");
   }

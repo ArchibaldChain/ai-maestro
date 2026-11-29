@@ -213,7 +213,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | agent | `claude` \| `codex`? | 默认同父 |
 | model, effort | string? | |
 | profile | `worker` \| `chat` | 默认 `worker`；`dev` 只能由用户在 UI 开 |
-| worker_role | `worker` \| `reviewer` \| `tester`? | 以后（§6.8，**未实现**）；默认 `worker` |
+| worker_role | `worker` \| `reviewer` \| `tester`? | 已实现（二十三，§6.8）；默认 `worker`；存 `session.worker_role`（schema v5） |
 
 返回（短）：`{session_id, name, status:"started"}`。不返回任何输出。
 
@@ -291,7 +291,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | Profile | 能做什么（**目标**，DECIDED 十八/十九，**未实现**） | 今天（已实现） | 用途 |
 |---|---|---|---|
 | `chat`（默认，含 Maestro 角色） | **无任何文件工具、无 subagent**：只有清单/plan 工具（不碰文件）+ maestro-ai MCP 工具。无 Read/Glob/Grep/Write/Edit/Bash/Agent、无 WebFetch/WebSearch。看代码 = 委托只读子 session（§5.5） | Claude `--tools ""`（只有 MCP 工具）；Codex allow 列表 profile `chat_min`（不含项目，已实现，二十，§6.2） | project 对话；Maestro 角色沿用此 profile（§6.0） |
-| `worker` | 读写自己的 worktree、Bash 走 allowlist + 询问、CLI subagent、清单/plan 工具；按 `worker_role` 收窄（§6.8） | Claude `Read,Edit,Write,Bash`（无 Glob/Grep/Agent/Task*）；Codex `workspace-write` + `untrusted`；审批经 daemon 策略分级（§6.6，二十一） | sub-session 干活 |
+| `worker` | 读写自己的 worktree、Bash 走 allowlist + 询问、CLI subagent、清单/plan 工具；按 `worker_role` 收窄（§6.8） | Claude `Read,Edit,Write,Bash,Glob,Grep,TaskCreate,TaskUpdate,TaskList,TaskGet,Agent`（二十三起；reviewer / tester 见 §6.8）；Codex `workspace-write` + `untrusted`；审批经 daemon 策略分级（§6.6，二十一） | sub-session 干活 |
 | `dev` | 同 worker 但给 chat/project session；由用户在 UI 逐 session 开关（§6.3），默认关 | 同 worker（仅 Claude） | 用户自己要直接干活时 |
 
 memory 与会话笔记已 DEFERRED（§7.1）。
@@ -507,7 +507,15 @@ memory 与会话笔记已 DEFERRED（§7.1）。
 
 ### 6.8 Worker 身份（`worker_role`，简化版）
 
-标注同 §6.7。状态：**DECIDED 方向（十八，取代十四的身份表），NOT BUILT**；排在后期，**晚于** §6.6 分级审批（具体里程碑待定）。
+标注同 §6.7。状态：**已实现（二十三）**，下面“已实现”一节是现状；其余为原设计。
+
+**已实现（二十三；`test/worker-role.test.ts`）**
+- `spawn_subsession({..., worker_role: worker|reviewer|tester})`，默认 `worker`，非法值报错。存 `session.worker_role`（**schema v5，新增可空列**；`session.role` 的 CHECK 是 chat|worker|maestro，另一个概念，没有复用也没有重建表；NULL = 旧 worker = `worker`）。创建时固定。`spawned` 事件、`list_children`（仅非默认时）、`read_session`、`toolset.worker_role`、session 行都带它。
+- **Claude `--tools`**（`WORKER_ROLE_TOOLS`）：`worker` = `Read,Edit,Write,Bash,Glob,Grep,TaskCreate,TaskUpdate,TaskList,TaskGet,Agent`（注意：init 事件把 `Agent` 列为 `Task`，m0-results N）；`reviewer` / `tester` = `Read,Glob,Grep,Bash,TaskCreate,TaskUpdate,TaskList,TaskGet`（无 Write/Edit/Agent）。dev 与 chat 的工具集不变。
+- **策略**（`restrictForRole`，只会把判定变成 deny）：reviewer 的 Claude Bash 只有只读 allowlist 自动放行，其余一律直接 deny（无卡片，原因 “reviewer role: Bash is limited to the read-only allowlist”），也不会被路由给父；reviewer / tester 的文件写工具一律 deny（本来也不在工具集里）；tester 的 Bash 与 worker 相同（只读 allowlist 自动放行，其余走卡片 / 项目规则 / 可选父批准）。
+- **Codex**：reviewer 的线程 `sandbox: "read-only"`（**对真实 Codex 是否接受该值 UNVERIFIED，除非 m0-results N 另有记录**），且其命令 / fileChange / 额外权限请求一律被 daemon deny（无卡片）；tester 保持 `workspace-write`，fileChange 一律 deny，命令照旧全是卡片。
+- **不可强制**：tester 的 Bash 能写任何文件（只有卡片与规则把关）；Claude 自己放行、不来问的只读调用（§6.7 已知限制）；Codex reviewer / tester 的 subagent（multi_agent）与 Codex 自己加载的 MCP；reviewer“只拿任务 + diff”只是 system prompt 约定（父把任务与要评审的分支 / diff 写进 `task`；reviewer 在新 worktree 里可用 `git diff <branch>` 等只读 git 命令看分支），daemon 不组装评审输入；评审独立性（不同 vendor、不复用）仍是父的约定。
+- UI：侧栏树行与子 session 卡片带角色标签（reviewer / tester 着色），session 头部与右侧 Role 显示 `worker · reviewer` 等。
 
 **定义**：只在 `spawn_subsession` 上加一个参数 `worker_role`，选一个**预设能力包**；不传 = `worker`（即今天的 worker）。不新增类型、不新增 `persona` 之类的概念，DB 侧最多随 session 记下这个值（不复用、不扩展 `session.role` 的 CHECK；`session.role` 仍是 session 种类 chat / worker / maestro）。身份在创建时固定，和 agent / model 一样不在运行中改。
 

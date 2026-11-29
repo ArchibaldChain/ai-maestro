@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ClaudeRunner, MCP_TOKEN_ENV, PROFILE_TOOLS, type RunnerEvent } from "../claude-runner.ts";
+import { ClaudeRunner, claudeTools, MCP_TOKEN_ENV, type RunnerEvent } from "../claude-runner.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
 } from "./types.ts";
@@ -149,9 +149,11 @@ export class ClaudeAdapter implements AgentAdapter {
 
   validate(_spec: Pick<SessionSpec, "role" | "profile">) { /* all roles supported */ }
 
-  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
-    return { profile: spec.profile, configured_tools: [...PROFILE_TOOLS[spec.profile]], mcp_servers: ["maestro-ai (strict: no other MCP server)"],
-      ...(spec.profile === "chat" ? {} : { approval_policy: "stdio, decided by the daemon policy: writes inside the session dir and read-only commands are auto-allowed; protected files, paths outside, network, installs and other risky commands ask you; credential dirs are denied" }) };
+  toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd" | "workerRole">): ToolsetInfo {
+    return { profile: spec.profile, configured_tools: claudeTools(spec.profile, spec.workerRole), mcp_servers: ["maestro-ai (strict: no other MCP server)"],
+      ...(spec.profile === "chat" ? {} : { approval_policy: "stdio, decided by the daemon policy: writes inside the session dir and read-only commands are auto-allowed; protected files, paths outside, network, installs and other risky commands ask you; credential dirs are denied" }),
+      ...(spec.profile === "worker" && spec.workerRole === "reviewer" ? { notes: "reviewer: read-only. No Write/Edit/Agent; Bash only for the read-only allowlist (git status/diff/log/show, ls, cat, grep, ...), every other command is denied by the daemon without a card" } : {}),
+      ...(spec.profile === "worker" && spec.workerRole === "tester" ? { notes: "tester: reads + runs commands; no Write/Edit/Agent. Bash asks as usual (allow-list/project rules cover test commands); the daemon cannot stop a command from writing files" } : {}) };
   }
 
   private open(spec: SessionSpec, resumeId: string | null, sink: Sink): AgentSession {
@@ -171,7 +173,7 @@ export class ClaudeAdapter implements AgentAdapter {
       extraEnv[MCP_TOKEN_ENV] = m.token;
       for (const t of m.tools) allowedTools.push(`mcp__${m.name}__${t}`);
     }
-    const runner = new ClaudeRunner({ claudeBin: this.o.claudeBin, cwd: spec.cwd, profile: spec.profile, model: spec.model,
+    const runner = new ClaudeRunner({ claudeBin: this.o.claudeBin, cwd: spec.cwd, profile: spec.profile, workerRole: spec.workerRole, model: spec.model,
       resumeId, baseEnv: this.o.baseEnv, appendSystemPrompt: spec.instructions || null, mcpConfigPath, allowedTools, extraEnv });
     const s = new ClaudeSession(runner, sink);
     runner.start();
