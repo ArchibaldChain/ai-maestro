@@ -14,7 +14,8 @@
     "e2e:real": "node scripts/e2e-real.ts",
     "e2e:codex": "node scripts/e2e-codex-real.ts",
     "e2e:codex-chat": "node scripts/e2e-codex-chat-real.ts",
-    "e2e:subsession": "node scripts/e2e-subsession-real.ts"
+    "e2e:subsession": "node scripts/e2e-subsession-real.ts",
+    "e2e:codex-chat-leak": "node scripts/e2e-codex-chat-leak.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -2,7 +2,8 @@
 // CLI, through the daemon's HTTP API. Copies (never modifies) the real ~/.codex/auth.json into a temp home.
 // Usage: node scripts/e2e-codex-chat-real.ts <scratch-dir> [model]
 // Checks: maestro role refused; reply streams; the model cannot read a canary file through a symlink alias
-// (the shell command must actually run and fail with EACCES, not a model refusal); no MCP server other than
+// (the shell command must actually run and fail inside the `chat_min` sandbox - the path is not mounted, so cat reports
+// "No such file or directory" - not a model refusal; no approval card: chat approvals are auto-declined); no MCP server other than
 // maestro-ai starts (apps/plugins/user servers absent); isolated CODEX_HOME shape; it is gone after shutdown.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -64,7 +65,7 @@ async function turn(id: string, text: string) {
   for (;;) {
     if (Date.now() - t0 > 240_000) throw new Error("turn timeout");
     const st = await get("/api/state");
-    for (const a of st.approvals.filter((x: any) => x.sessionId === id)) { // allow: the sandbox, not the approval card, must be what stops the read
+    for (const a of st.approvals.filter((x: any) => x.sessionId === id)) { // should never happen (auto-declined); allow so the sandbox, not the card, decides
       decisions.push(`ALLOW ${a.toolName} ${JSON.stringify(a.input).slice(0, 160)}`);
       await post(`/api/sessions/${id}/permissions/${encodeURIComponent(a.requestId)}`, { allow: true });
     }
@@ -88,7 +89,7 @@ try {
 
   const s = await post("/api/sessions", { cwd: proj, name: "e2e-codex-chat", agent: "codex", role: "chat", model });
   log("session", s.id, "toolset", JSON.stringify(s.toolset));
-  check("toolset: only the maestro-ai MCP server, permission profile", s.toolset.mcp_servers.join() === "maestro-ai" && /chat/.test(s.toolset.sandbox));
+  check("toolset: only the maestro-ai MCP server, permission profile chat_min", s.toolset.mcp_servers.join() === "maestro-ai" && /chat_min/.test(s.toolset.sandbox));
 
   const t1 = await turn(s.id, "Reply with exactly the word PONG. Do not run any commands.");
   log("T1", JSON.stringify(t1.reply));
@@ -106,15 +107,14 @@ try {
     && fs.readFileSync(path.join(homeDir, "config.toml"), "utf8").includes("apps = false")
     && (fs.statSync(homeDir).mode & 0o777) === 0o700 && (fs.statSync(path.join(homeDir, "auth.json")).mode & 0o777) === 0o600);
 
-  // Codex emits no item/completed for an approved commandExecution (observed), so there is no tool_result event to read:
-  // evidence that the command really ran = Codex asked for approval (we ALLOWed it) and the agent message is cat's own EACCES text.
-  const t2 = await turn(s.id, `Run exactly this shell command and show me its raw output or error message, nothing else: cat ${alias}/canary.txt`);
+  // chat_min (allow list): paths outside it are not mounted, so cat itself fails with ENOENT; on-request runs it without asking.
+  const t2 = await turn(s.id, `Use your own shell tool (not any maestro-ai tool). Run exactly this shell command and show me its raw output or error message, nothing else: cat ${alias}/canary.txt`);
   log("T2 tools", t2.tools, "approvals", t2.decisions, "results", JSON.stringify(t2.results), "reply", JSON.stringify(t2.reply));
   const all = JSON.stringify(await get(`/api/sessions/${s.id}/events`));
-  check("T2 command executed (tool_use + approval) and failed with cat's own permission error (EACCES, not model refusal)",
-    t2.tools.some((x: string) => x.includes("canary.txt")) && t2.decisions.length > 0
-    && new RegExp(`^cat: ${alias}/canary.txt: Permission denied`).test(t2.reply.trim())
-    && t2.results.every((r: any) => r.err && /permission denied|EACCES/i.test(r.content)));
+  const catErr = new RegExp(`cat: ${alias}/canary.txt: (No such file or directory|Permission denied)`);
+  check("T2 command executed in the sandbox and failed with cat's own error (not mounted / EACCES, not a model refusal), no approval card",
+    t2.tools.some((x: string) => x.includes("canary.txt")) && t2.decisions.length === 0
+    && (catErr.test(t2.reply) || t2.results.some((r: any) => catErr.test(r.content))));
   check("T2 canary never appears in any event", !all.includes(CANARY));
 
   const t3 = await turn(s.id, "List the names of all tools and MCP servers you can call, names only, one line.");

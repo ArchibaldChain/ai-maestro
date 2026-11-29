@@ -599,7 +599,7 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
   }
   if (!mcp) return `${head} Work only in ${s.cwd}.`;
   return [head, `Project: ${s.cwd}.`, profile !== "chat" ? "Dev mode: you also have file and shell tools."
-      : s.agent === "codex" ? "Your shell runs in an empty scratch directory and the project directory is denied to it." : "You have no file or shell tools.",
+      : s.agent === "codex" ? "Your shell runs in a sandbox that sees only minimal system files: not the project, not the home directory, no network; nothing it writes is kept; approval requests are declined." : "You have no file or shell tools.",
     `To read or change code, run commands or do other project work, delegate with the ${MCP_SERVER_NAME} tool spawn_subsession (one clear, self-contained task each; in a git project it runs in its own worktree and branch).`,
     "Set wake_when_done:true to get a short message when it finishes; otherwise check with list_children / read_session. Use send_to_session for follow-ups and stop_session to stop one.",
     "Each sub-session costs quota: do not spawn for things you can answer yourself."].join(" ");

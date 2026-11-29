@@ -10,6 +10,7 @@ import { Store } from "../src/db.ts";
 import { SessionManager, type LiveMessage } from "../src/session-manager.ts";
 import { createAdapterRegistry } from "../src/agents/registry.ts";
 import { assertSafeCodexParams, codexThreadSettings, normalizeCodexQuota } from "../src/agents/codex.ts";
+import { resolveCodexPackageDir } from "../src/agents/codex-home.ts";
 import { createHandler } from "../src/server.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -27,9 +28,10 @@ function setup(o: { idleMs?: number; maxRunning?: number; mcpUrl?: string } = {}
   const baseEnv = { ...process.env, CODEX_HOME: realHome, FAKE_CODEX_LOG: codexLog, FAKE_CODEX_STATE: path.join(dir, "codex-state.json"),
     FAKE_CLAUDE_LOG: claudeLog, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak",
     MAESTRO_CHILD_ENV_PASSTHROUGH: "FAKE_CODEX_LOG,FAKE_CODEX_STATE,FAKE_CLAUDE_LOG,FAKE_CODEX_STARTUP_MCP,FAKE_CODEX_MODEL_LIST_FAIL,FAKE_CODEX_MODEL_PAGE,FAKE_CODEX_USED,FAKE_UTIL" };
+  const codexPkg = path.join(dir, "codex-pkg"); // stands in for the @openai/codex npm package dir
   const store = new Store(path.join(dir, "t.db"));
   const mk = () => new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE, idleMs: o.idleMs, maxRunning: o.maxRunning, mcpUrl: o.mcpUrl,
-    adapters: createAdapterRegistry({ dataDir: dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, baseEnv, codexRestartDelayMs: 50 }) });
+    adapters: createAdapterRegistry({ dataDir: dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, baseEnv, codexRestartDelayMs: 50, codexPackageDir: codexPkg }) });
   const manager = mk();
   const msgs: LiveMessage[] = [];
   const waiters: [(m: LiveMessage) => boolean, (m: LiveMessage) => void][] = [];
@@ -47,7 +49,7 @@ function setup(o: { idleMs?: number; maxRunning?: number; mcpUrl?: string } = {}
   const status = (id: string, st: string, ms?: number) => store.getSession(id)?.status === st ? Promise.resolve() : next((m) => m.kind === "session" && m.session.id === id && m.session.status === st, ms);
   const codexCalls = () => fs.existsSync(codexLog) ? fs.readFileSync(codexLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const claudeSpawns = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.argv) : [];
-  return { dir, proj, realHome, baseEnv, store, manager, mk, attach, msgs, next, reply, approval, status, codexCalls, claudeSpawns };
+  return { dir, proj, realHome, codexPkg, baseEnv, store, manager, mk, attach, msgs, next, reply, approval, status, codexCalls, claudeSpawns };
 }
 
 test("codex profile settings and safety guards", () => {
@@ -55,10 +57,15 @@ test("codex profile settings and safety guards", () => {
   assert.equal(w.sandbox, "workspace-write");
   assert.equal(w.approvalPolicy, "untrusted");
   assert.equal(w.developerInstructions, "hi");
-  const c = codexThreadSettings({ profile: "chat", cwd: "/p" }) as any;
+  const c = codexThreadSettings({ profile: "chat", cwd: "/p", runCwd: "/d/sessions/x/cwd", codexPackageDir: "/n/@openai/codex" }) as any;
   assert.equal(c.sandbox, undefined); // S5: never together with the named permission profile
-  assert.equal(c.config.default_permissions, "chat");
-  assert.deepEqual(c.config.permissions.chat.filesystem, { ":root": "read", "/p": "deny" });
+  assert.equal(c.config.default_permissions, "chat_min");
+  // allow list, no :root, no project path (K.1(a) leak), cwd = the empty per-session dir
+  assert.deepEqual(c.config.permissions, { chat_min: { filesystem: { ":minimal": "read", "/n/@openai/codex": "read" } } });
+  assert.equal(c.cwd, "/d/sessions/x/cwd");
+  assert.equal(c.approvalPolicy, "on-request");
+  assert.ok(!JSON.stringify(c).includes('"/p"') && !JSON.stringify(c).includes(":root"));
+  assert.throws(() => codexThreadSettings({ profile: "chat", cwd: "/p" }), /package dir/);
   assert.throws(() => assertSafeCodexParams({ sandbox: "danger-full-access" }), /forbidden/);
   assert.throws(() => assertSafeCodexParams({ approvalPolicy: "never" }), /never/);
   const q = normalizeCodexQuota({ rateLimits: { primary: { usedPercent: 24, windowDurationMins: 10080, resetsAt: 1 }, secondary: null, rateLimitReachedType: null } })!;
@@ -264,7 +271,7 @@ const spawnsOf = (calls: any[]) => calls.filter((c) => c.spawn);
 const homes = (dir: string) => { try { return fs.readdirSync(path.join(dir, "tmp")); } catch { return []; } };
 const lastErr = (t: ReturnType<typeof setup>, id: string) => t.store.eventsAfter(0, id).filter((e) => e.kind === "error").map((e) => e.text ?? e.payload).join("\n");
 
-test("codex chat: isolated app-server (own CODEX_HOME, no API key), deny profile + features, worker stays on shared server, home deleted on stop", async () => {
+test("codex chat: isolated app-server (own CODEX_HOME, no API key), chat_min allow-list profile + features, worker stays on shared server, home deleted on stop", async () => {
   const t = setup();
   try {
     const w = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker" });
@@ -296,9 +303,11 @@ test("codex chat: isolated app-server (own CODEX_HOME, no API key), deny profile
     const cs = starts[1].params;
     assert.equal(cs.sandbox, undefined);
     assert.equal(cs.model, "gpt-mini");
-    assert.equal(cs.config.default_permissions, "chat");
-    assert.equal(cs.cwd, path.join(t.dir, "sessions", c.id, "cwd")); // the denied project dir is never the thread cwd (real codex fails to start)
-    assert.deepEqual(cs.config.permissions.chat.filesystem, { ":root": "read", [t.proj]: "deny", [fs.realpathSync(t.proj)]: "deny" });
+    assert.equal(cs.config.default_permissions, "chat_min");
+    assert.equal(cs.approvalPolicy, "on-request");
+    assert.equal(cs.cwd, path.join(t.dir, "sessions", c.id, "cwd")); // empty per-session dir, never the project
+    assert.deepEqual(cs.config.permissions, { chat_min: { filesystem: { ":minimal": "read", [t.codexPkg]: "read" } } });
+    assert.ok(!JSON.stringify(cs.config).includes(t.proj)); // no sandbox rule mentions the project (only the instructions name it)
     assert.deepEqual(cs.config.features, { apps: false, plugins: false });
     assert.equal(cs.config.mcp_servers, undefined); // no mcpUrl configured in this setup: nothing injected
     assert.equal(starts[0].params.sandbox, "workspace-write"); // worker path unchanged
@@ -312,6 +321,57 @@ test("codex chat: isolated app-server (own CODEX_HOME, no API key), deny profile
     assert.deepEqual(homes(t.dir), []);
     assert.ok(fs.existsSync(t.realHome));
   } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex chat: every approval / permissions / foreign elicitation request is auto-declined and recorded, no UI card", async () => {
+  const t = setup();
+  try {
+    const c = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    for (const [msg, want] of [["CMD x", "cmd: declined"], ["PATCH x", "patch: declined"], ["PERMS x", "perms: none"], ["MCP:notion x", "mcp notion: decline"],
+      ["MCP:maestro-ai x", "mcp maestro-ai: accept"]] as const) {
+      const r = t.reply(c.id, want);
+      t.manager.sendMessage(c.id, msg);
+      await r;
+      await t.status(c.id, "idle");
+    }
+    assert.ok(!t.msgs.some((m: any) => m.kind === "approvals" && m.approvals.some((a: any) => a.sessionId === c.id)), "no approval card for chat");
+    const resp = t.store.eventsAfter(0, c.id).filter((e) => e.kind === "approval_resp").map((e) => JSON.parse(e.payload));
+    assert.deepEqual(resp.filter((p) => p.behavior === "deny").map((p) => [p.method, p.tool_name, p.auto]), [
+      ["item/commandExecution/requestApproval", "command", true], ["item/fileChange/requestApproval", "file_change", true],
+      ["item/permissions/requestApproval", "permissions", true], ["mcpServer/elicitation/request", "mcp__notion", true]]);
+    assert.equal(resp.filter((p) => p.behavior === "allow").length, 1); // own MCP server elicitation still auto-accepted
+    // the worker path is unchanged: its approvals still go to the UI
+    const w = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker" });
+    const ap = t.approval(w.id);
+    t.manager.sendMessage(w.id, "PERMS y");
+    assert.equal((await ap).approvals[0].toolName, "permissions");
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex package dir: resolved from the binary's realpath, clear error otherwise; chat start fails with it", async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-pkg-"));
+  const pkg = path.join(d, "lib", "node_modules", "@openai", "codex");
+  fs.mkdirSync(path.join(pkg, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(pkg, "package.json"), '{"name":"@openai/codex","version":"0.0.0"}');
+  fs.writeFileSync(path.join(pkg, "bin", "codex.js"), "#!/bin/sh\n", { mode: 0o755 });
+  fs.mkdirSync(path.join(d, "bin"));
+  fs.symlinkSync(path.join(pkg, "bin", "codex.js"), path.join(d, "bin", "codex"));
+  assert.equal(resolveCodexPackageDir("codex", { PATH: `/nonexistent:${path.join(d, "bin")}` }), fs.realpathSync(pkg));
+  assert.equal(resolveCodexPackageDir(path.join(d, "bin", "codex"), {}), fs.realpathSync(pkg));
+  assert.throws(() => resolveCodexPackageDir("codex", { PATH: "/nonexistent" }), /not found on PATH/);
+  assert.throws(() => resolveCodexPackageDir(FAKE_CODEX, {}), /no ancestor package.json named @openai\/codex/);
+  // an adapter without an explicit dir resolves from codexBin: the fake is not in an npm package -> session start fails clearly
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-cx-"));
+  const store = new Store(path.join(dir, "t.db"));
+  const m = new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE,
+    adapters: createAdapterRegistry({ dataDir: dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX }) });
+  try {
+    const c = m.createSession({ cwd: d, agent: "codex", role: "chat" });
+    m.sendMessage(c.id, "hi");
+    for (let i = 0; i < 50 && store.getSession(c.id)!.status !== "error"; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(store.getSession(c.id)!.status, "error");
+    assert.match(JSON.stringify(store.eventsAfter(0, c.id).filter((e) => e.kind === "error").map((e) => e.payload)), /@openai\/codex package dir/);
+  } finally { await m.shutdown(); store.close(); }
 });
 
 test("codex chat: unexpected MCP server terminates the thread and marks the session error; own server is fine", async () => {
@@ -389,7 +449,7 @@ test("codex: maestro-ai MCP injected per thread (streamable HTTP + per-session b
     const wt = (t.manager as any).tokenOf.get(w.id);
     await new Promise((r) => setTimeout(r, 200));
     const starts = t.codexCalls().filter((x) => x.method === "thread/start");
-    const chatStart = starts.find((x) => x.params.config?.default_permissions === "chat");
+    const chatStart = starts.find((x) => x.params.config?.default_permissions === "chat_min");
     const workerStart = starts.find((x) => x.params.sandbox === "workspace-write");
     assert.deepEqual(chatStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${ct}` } } });
     assert.deepEqual(workerStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${wt}` } } });

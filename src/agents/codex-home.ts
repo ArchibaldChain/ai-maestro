@@ -52,3 +52,31 @@ export function cleanupStaleCodexHomes(root: string): string[] {
   }
   return removed;
 }
+
+/**
+ * The @openai/codex npm package dir (realpath). The chat permission profile must list it as readable, otherwise
+ * bwrap cannot exec Codex's own sandbox helper and every command fails (m0-results K.1(b), L). Resolved from the
+ * `codex` binary: PATH lookup (or the given path) -> realpath -> nearest ancestor whose package.json is
+ * "@openai/codex". Never a hard-coded path; throws a clear error when it cannot be resolved.
+ */
+export function resolveCodexPackageDir(codexBin: string, env: NodeJS.ProcessEnv = process.env): string {
+  let bin: string | null = null;
+  if (codexBin.includes("/")) bin = path.resolve(codexBin);
+  else {
+    for (const d of (env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+      const f = path.join(d, codexBin);
+      try { fs.accessSync(f, fs.constants.X_OK); if (fs.statSync(f).isFile()) { bin = f; break; } } catch {}
+    }
+  }
+  if (!bin) throw new Error(`cannot resolve the @openai/codex package dir: '${codexBin}' not found on PATH (Codex chat sessions need it readable in their sandbox profile)`);
+  let real: string;
+  try { real = fs.realpathSync(bin); } catch (e: any) { throw new Error(`cannot resolve the @openai/codex package dir: realpath of ${bin} failed (${e.code ?? e.message})`); }
+  for (let d = path.dirname(real); ; d = path.dirname(d)) {
+    try {
+      if (JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8"))?.name === "@openai/codex") return d;
+    } catch {}
+    if (path.dirname(d) === d) break;
+  }
+  throw new Error(`cannot resolve the @openai/codex package dir from ${real} (no ancestor package.json named @openai/codex); `
+    + "Codex chat sessions need an npm-installed codex (its package dir must be readable in the chat sandbox profile)");
+}

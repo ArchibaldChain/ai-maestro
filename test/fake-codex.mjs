@@ -7,6 +7,7 @@
 //   SRVSTART:<server> -> mcpServer/startupStatus/updated for <server> during the turn
 //   env FAKE_CODEX_STARTUP_MCP=a,b -> startupStatus events for these servers right after thread/start
 //   SLOW -> 300 ms before completing               RECALL -> reply with the thread's first message
+//   PERMS -> item/permissions/requestApproval (escalation request)
 // Thread history persists in $FAKE_CODEX_STATE so thread/resume works across restarts.
 import fs from "node:fs";
 import readline from "node:readline";
@@ -117,6 +118,11 @@ async function runTurn(threadId, turnId, text) {
     const ok = r?.decision === "accept";
     notify("item/completed", { threadId, turnId, item: { ...item, status: ok ? "completed" : "declined" } });
     answer = `patch: ${ok ? "accepted" : "declined"}`;
+  }
+  if (text.includes("PERMS")) {
+    const r = await serverRequest("item/permissions/requestApproval", { threadId, turnId, itemId: "perm-1", cwd: st.threads[threadId].cwd,
+      reason: "need home read", permissions: { fileSystem: { read: ["/home"] } } });
+    answer = `perms: ${r?.permissions && Object.keys(r.permissions).length ? "granted" : "none"}`;
   }
   const mcp = /MCP:(\S+)/.exec(text);
   if (mcp) {

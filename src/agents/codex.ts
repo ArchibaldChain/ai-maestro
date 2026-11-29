@@ -2,16 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { MCP_SERVER_NAME } from "../config.ts";
 import { CodexAppServer, type ThreadHandler } from "./codex-appserver.ts";
-import { cleanupStaleCodexHomes, realCodexHome } from "./codex-home.ts";
+import { cleanupStaleCodexHomes, realCodexHome, resolveCodexPackageDir } from "./codex-home.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
 } from "./types.ts";
 
 /**
- * S5/S5b/S5c: the `chat` deny profile hard-blocks every built-in read path; MCP servers Codex loads
- * run outside the sandbox, so chat/maestro-role threads run on a separate app-server with an isolated
- * CODEX_HOME (auth.json copy + apps/plugins off, nothing else) and only our own MCP server may start.
- * The hard tool block holds only in that isolated mode; workers stay on the shared normal-home server.
+ * S5/S5b/S5c + K.1/L: the chat allow-list profile `chat_min` hard-blocks every built-in read path outside Codex's
+ * minimal system set; MCP servers Codex loads run outside the sandbox, so chat/maestro-role threads run on a separate
+ * app-server with an isolated CODEX_HOME (auth.json copy + apps/plugins off, nothing else) and only our own MCP server
+ * may start. The hard tool block holds only in that isolated mode; workers stay on the shared normal-home server.
  */
 export const CODEX_HARD_TOOL_BLOCK_VERIFIED = true;
 
@@ -31,8 +31,26 @@ export function assertSafeCodexParams(params: unknown) {
   if (p?.approvalPolicy === "never") throw new Error("approvalPolicy 'never' is not allowed for Maestro sessions");
 }
 
-/** Thread settings for a profile. `chat` is the S5 deny profile + S5c feature flags; it must only run on the isolated-home app-server. */
-export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers"> & { runCwd?: string }) {
+/** Name of the chat permission profile (design §6.2, change log 十九/二十). */
+export const CHAT_PERMISSION_PROFILE = "chat_min";
+/** Chat threads: commands that stay inside the profile run without asking; every escalation request is auto-declined. */
+const CHAT_APPROVAL = "on-request";
+
+/**
+ * Filesystem rules of the chat profile: an allow list, NOT `:root` read + deny (that left the whole filesystem incl.
+ * ~/.codex/auth.json readable, m0-results K.1(a)). Only Codex's minimal system set plus its own npm package dir (the
+ * sandbox helper is exec'd from there, K.1(b)); no project path, no home, no data dir. The thread cwd (an empty
+ * per-session dir) is deliberately not listed either: m0-results L.
+ */
+export function chatFilesystemRules(codexPackageDir: string): Record<string, string> {
+  return { ":minimal": "read", [codexPackageDir]: "read" };
+}
+
+/**
+ * Thread settings for a profile. `chat` = named permission profile `chat_min` + S5c feature flags; it must only run on
+ * the isolated-home app-server. Its thread cwd is the empty per-session dir (`runCwd`), never the project.
+ */
+export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | "model" | "instructions" | "mcpServers"> & { runCwd?: string; codexPackageDir?: string }) {
   const config: Record<string, unknown> = {};
   if (spec.mcpServers?.length) {
     // OBSERVED (0.154.0): per-thread streamable-HTTP server with static http_headers; sent over the app-server's stdin only.
@@ -40,16 +58,13 @@ export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | 
   }
   const base: Record<string, unknown> = { cwd: spec.cwd, model: spec.model || null, developerInstructions: spec.instructions || null };
   if (spec.profile === "chat") {
-    // S5: named permission profile; do NOT also pass sandbox (conflicts).
-    // Real-codex finding (S5c e2e): denying the thread's own cwd makes session creation fail ("failed to load AGENTS.md
-    // ... Permission denied"), so the thread runs in an empty per-session dir (runCwd) and the project dir is denied.
-    const fsRules: Record<string, string> = { ":root": "read" };
-    for (const d of new Set([spec.cwd, (() => { try { return fs.realpathSync(spec.cwd); } catch { return spec.cwd; } })()])) fsRules[d] = "deny";
-    config.default_permissions = "chat";
-    config.permissions = { chat: { filesystem: fsRules } };
+    if (!spec.codexPackageDir) throw new Error("codex chat profile needs the @openai/codex package dir");
+    // named permission profile; do NOT also pass sandbox (conflicts)
+    config.default_permissions = CHAT_PERMISSION_PROFILE;
+    config.permissions = { [CHAT_PERMISSION_PROFILE]: { filesystem: chatFilesystemRules(spec.codexPackageDir) } };
     base.cwd = spec.runCwd ?? spec.cwd;
     config.features = { apps: false, plugins: false }; // S5c; mcp_servers holds only our own server (startup assertion)
-    return { ...base, approvalPolicy: WORKER_APPROVAL, config };
+    return { ...base, approvalPolicy: CHAT_APPROVAL, config };
   }
   return { ...base, approvalPolicy: WORKER_APPROVAL, sandbox: WORKER_SANDBOX, ...(Object.keys(config).length ? { config } : {}) };
 }
@@ -292,6 +307,17 @@ class CodexSession implements AgentSession, ThreadHandler {
       }
       return;
     }
+    if (this.isolated) {
+      // Chat threads have nothing to approve (design §6.2): every approval / permissions / escalation request is
+      // declined at once and never reaches the UI as a card; the event log records it.
+      this.server.respond(id, approvalResponse({ rpcId: id, method, params: p, generation: this.server.generation }, false));
+      this.ev("approval_resp", { request_id: `auto-${this.server.generation}-${id}`, behavior: "deny", auto: true, method,
+        tool_name: method === "mcpServer/elicitation/request" ? `mcp__${p.serverName}` : method.includes("fileChange") || method === "applyPatchApproval" ? "file_change"
+          : method.includes("permissions") ? "permissions" : "command",
+        input: trunc(p.command ?? p.permissions ?? p.message ?? p.itemId ?? null, 300), reason: p.reason ?? null,
+        message: "auto-declined: chat sessions have no approvable actions" }, `auto-declined ${method}`);
+      return;
+    }
     const requestId = `${this.server.generation}-${id}`;
     this.pending.set(requestId, { rpcId: id, method, params: p, generation: this.server.generation });
     let toolName = "command", input: any = {}, description: string | undefined = p.reason ?? undefined;
@@ -381,6 +407,8 @@ export interface CodexAdapterOptions {
   dataDir: string;
   baseEnv?: NodeJS.ProcessEnv;
   restartDelayMs?: number;
+  /** @openai/codex package dir for the chat profile; default: resolved from codexBin (resolveCodexPackageDir). Tests set it. */
+  codexPackageDir?: string;
 }
 
 /** Temp CODEX_HOMEs of isolated app-servers live here (per data dir, so a second daemon never touches them). */
@@ -401,12 +429,15 @@ export class CodexAdapter implements AgentAdapter {
   /** Separate app-server for chat/maestro roles; its CODEX_HOME is an isolated temp copy (S5c). */
   readonly isolatedServer: CodexAppServer;
   private readonly dataDir: string;
+  private readonly o: CodexAdapterOptions;
+  private packageDir: string | null = null;
   private sessions = new Set<CodexSession>();
   private lastActive: CodexSession | null = null;
   latestQuota: { quota: Quota; raw: unknown } | null = null;
 
   constructor(o: CodexAdapterOptions) {
     this.dataDir = o.dataDir;
+    this.o = o;
     cleanupStaleCodexHomes(isolatedHomeRoot(o.dataDir)); // crashed daemon left temp homes (credential copies) behind
     this.server = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs });
     this.isolatedServer = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs,
@@ -444,6 +475,12 @@ export class CodexAdapter implements AgentAdapter {
     return out;
   }
 
+  /** Resolved lazily (first chat thread) and cached; a failure fails that session start with the resolver's error. */
+  codexPackageDir(): string {
+    this.packageDir ??= this.o.codexPackageDir ?? resolveCodexPackageDir(this.o.codexBin, this.o.baseEnv ?? process.env);
+    return this.packageDir;
+  }
+
   noteActive(s: CodexSession) { this.lastActive = s; }
   forget(s: CodexSession) { this.sessions.delete(s); if (this.lastActive === s) this.lastActive = null; }
 
@@ -453,12 +490,14 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd">): ToolsetInfo {
-    const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
     if (isIsolatedSpec(spec)) {
-      return { profile: spec.profile, configured_tools: ["shell (exec_command, project dir denied by permission profile)", "built-in Codex tools"],
-        mcp_servers: [MCP_SERVER_NAME], sandbox: "permission profile 'chat' (project dir denied, rest read-only; thread runs in an empty per-session dir)", approval_policy: String(s.approvalPolicy),
+      return { profile: spec.profile, configured_tools: ["shell (exec_command; sees only Codex's minimal system files)", "built-in Codex tools"],
+        mcp_servers: [MCP_SERVER_NAME],
+        sandbox: `permission profile '${CHAT_PERMISSION_PROFILE}' (allow list: :minimal + the codex package dir, read only; no project, no home, no network; host files are never writable; thread cwd = an empty per-session dir that the sandbox does not mount, so commands start in a private empty home)`,
+        approval_policy: `${CHAT_APPROVAL} (every approval request auto-declined)`,
         notes: "isolated CODEX_HOME: user MCP servers, apps, plugins, skills and memories are not loaded; startup assertion terminates the thread if any MCP server other than maestro-ai appears" };
     }
+    const s = codexThreadSettings({ profile: spec.profile, cwd: spec.cwd });
     return { profile: spec.profile, configured_tools: ["shell (exec_command)", "apply_patch", "built-in Codex tools"],
       mcp_servers: [MCP_SERVER_NAME, "(user-configured Codex MCP servers load; they run outside the sandbox)"],
       sandbox: (s as any).sandbox ?? "permission profile 'chat'", approval_policy: String(s.approvalPolicy),
@@ -470,7 +509,7 @@ export class CodexAdapter implements AgentAdapter {
     const isolated = isIsolatedSpec(spec);
     let runCwd: string | undefined;
     if (isolated) { runCwd = path.join(this.dataDir, "sessions", spec.sessionId, "cwd"); fs.mkdirSync(runCwd, { recursive: true, mode: 0o700 }); }
-    const settings = codexThreadSettings({ ...spec, runCwd });
+    const settings = codexThreadSettings({ ...spec, runCwd, codexPackageDir: isolated ? this.codexPackageDir() : undefined });
     const s = new CodexSession(this, isolated ? this.isolatedServer : this.server, settings, sink, isolated);
     await s.open(resumeId);
     this.sessions.add(s);
