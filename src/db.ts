@@ -93,7 +93,7 @@ export class Store {
 
   createSession(s: { cwd: string; name: string; model?: string | null; devMode: boolean; parentSessionId?: string | null;
     agent?: AgentKind; role?: Role; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null;
-    createdBy?: string; workerRole?: WorkerRole | null }): SessionRow {
+    createdBy?: string; workerRole?: WorkerRole | null; continuedFrom?: string | null }): SessionRow {
     const id = crypto.randomUUID();
     const projectId = s.projectId ?? this.ensureProject(s.cwd);
     const t = now();
@@ -101,11 +101,11 @@ export class Store {
     const devMode = role === "chat" && s.devMode;
     const profile: PermissionProfile = role === "worker" ? "worker" : devMode ? "dev" : "chat"; // maestro = chat profile (no file tools)
     this.db.prepare(`INSERT INTO session (id, project_id, name, agent, model, native_id, parent_session_id, role,
-      permission_profile, dev_mode, cwd, worktree, branch, status, wake_when_done, created_by, created_at, updated_at, node_id, worker_role)
-      VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,'idle',?,?,?,?,'local',?)`)
+      permission_profile, dev_mode, cwd, worktree, branch, status, wake_when_done, created_by, created_at, updated_at, node_id, worker_role, continued_from)
+      VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,'idle',?,?,?,?,'local',?,?)`)
       .run(id, projectId, s.name, s.agent ?? "claude", s.model ?? null, s.parentSessionId ?? null, role,
         profile, devMode ? 1 : 0, path.resolve(s.cwd), s.worktree ?? null, s.branch ?? null, s.wakeWhenDone ? 1 : 0,
-        s.createdBy ?? "user", t, t, role === "worker" ? s.workerRole ?? null : null);
+        s.createdBy ?? "user", t, t, role === "worker" ? s.workerRole ?? null : null, s.continuedFrom ?? null);
     return this.getSession(id)!;
   }
 
@@ -191,6 +191,21 @@ export class Store {
       cur = this.getSession(cur)?.parent_session_id ?? null;
     }
     return false;
+  }
+
+  /**
+   * Sessions whose history `id` may search besides its own and its descendants: the sources along its `continued_from` chain
+   * (nearest first, bounded, cycle-safe) and their descendants (design §7.3).
+   */
+  historyScope(id: string): string[] {
+    const out: string[] = [], seen = new Set<string>([id]);
+    let cur = this.getSession(id)?.continued_from ?? null;
+    for (let i = 0; cur && !seen.has(cur) && i < 16; i++) {
+      seen.add(cur); out.push(cur);
+      for (const d of this.descendants(cur)) if (!seen.has(d.id)) { seen.add(d.id); out.push(d.id); }
+      cur = this.getSession(cur)?.continued_from ?? null;
+    }
+    return out;
   }
 
   /** Number of ancestors (top-level session = 0). */

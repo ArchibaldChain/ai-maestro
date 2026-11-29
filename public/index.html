@@ -153,6 +153,26 @@
     <div class="fsb-foot"><span id="fsb-path" class="fsb-path"></span><button type="button" id="fsb-pick" class="btn primary">Select this folder</button></div>
   </div>
 </div>
+<div id="ho" class="fsb" hidden role="dialog" aria-label="Continue in new session" aria-modal="true">
+  <div class="fsb-card ho-card">
+    <div class="fsb-bar">
+      <span class="fsb-title">Continue in new session</span>
+      <button type="button" id="ho-close" class="ibtn" aria-label="Close"><i data-icon="x"></i></button>
+    </div>
+    <div class="ho-body">
+      <p class="note">This handoff brief is built by the daemon from the session record, the live git state, recent messages, the last checklist and pending questions. Edit it freely; it becomes the first message of the new session.</p>
+      <div class="ho-opts">
+        <label class="fld">Agent<select id="ho-agent"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
+        <label class="fld">Model<select id="ho-model"><option value="">Default</option></select></label>
+        <label class="fld">Project<select id="ho-project"></select></label>
+      </div>
+      <textarea id="ho-text" class="ho-text" spellcheck="false" aria-label="Handoff brief"></textarea>
+      <p id="ho-meta" class="note"></p>
+      <p id="ho-err" class="err"></p>
+    </div>
+    <div class="fsb-foot"><button type="button" id="ho-cancel" class="btn">Cancel</button><button type="button" id="ho-go" class="btn primary">Start new session</button></div>
+  </div>
+</div>
 <script src="/errfmt.js"></script>
 <script src="/logic.js"></script>
 <script src="/app.js"></script>

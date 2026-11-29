@@ -556,6 +556,14 @@ body.modal { overflow: hidden; }
   .toast { bottom: calc(120px + env(safe-area-inset-bottom)); }
 }
 
+/* handoff dialog */
+.ho-card { height: min(720px, 100%); }
+.ho-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 8px; display: flex; flex-direction: column; gap: 8px; }
+.ho-opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.ho-opts select { width: 100%; min-height: var(--tap); }
+textarea.ho-text { flex: 1; min-height: 260px; width: 100%; padding: 10px 12px; resize: vertical; border: 1px solid var(--line2); border-radius: 10px; background: var(--bg); color: var(--fg); font: 12.5px/1.5 var(--mono); }
+.ho .fsb-foot, #ho .fsb-foot { gap: 8px; justify-content: flex-end; }
+
 /* ask_user / agent question card */
 .approval.askq { border-color: var(--accent); }
 .aq-item { margin-top: 10px; }

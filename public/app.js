@@ -679,6 +679,7 @@ function createConversation(root, opts) {
     if (p.approval_routed) return { l: `${p.approval_routed.tool_name} request sent to parent session ${p.approval_routed.parent} (answers within ${p.approval_routed.timeout_s}s, else it asks you)` };
     if (p.approval_escalated) return { l: `Parent session ${p.approval_escalated.parent} did not answer (${p.approval_escalated.reason}): ${p.approval_escalated.tool_name} now needs you` };
     if (p.approval_route_failed) return { q: `Could not send the request to the parent session: ${p.approval_route_failed.error}` };
+    if (p.continued_from) return { l: `Continued from session ${p.continued_from.name} (${p.continued_from.agent}${p.continued_from.model ? " / " + p.continued_from.model : ""}); its history is searchable with search_history` };
     if (p.report) return { l: `Reported ${p.report.status}: ${short(p.report.summary, 200)}` };
     return {};
   }
@@ -690,7 +691,7 @@ function createConversation(root, opts) {
       case "user_msg": {
         closeGroup();
         // who sent it: the user, the parent session (task / send_to_session) or a sub-session notice (wake)
-        const ORIGIN = { "tool:spawn_subsession": "Task from parent session", "tool:send_to_session": "Message from parent session", wake: "Sub-session notice", "approval-request": "Approval request from sub-session" };
+        const ORIGIN = { "tool:spawn_subsession": "Task from parent session", "tool:send_to_session": "Message from parent session", "tool:start_session": "Started by Maestro", wake: "Sub-session notice", handoff: "Handoff brief", "approval-request": "Approval request from sub-session" };
         const origin = ORIGIN[e.trigger];
         const w = el("div", "msg-user" + (origin ? " from-session" : ""));
         if (origin) w.append(el("div", "msg-origin", origin));
@@ -852,6 +853,7 @@ $("panel-close").onclick = () => setPanel(false);
 window.addEventListener("resize", syncBackdrop);
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  if (!$("ho").hidden) return closeHandoff();
   if (!$("fsb").hidden) return closeFsb();
   closeMenu(); closePops(); $("quota-pop").hidden = true; setDrawer(false);
 });
@@ -900,6 +902,7 @@ function sessionActions(s) {
     { label: live ? "Stop process (sub-sessions keep running)" : "Stop process", run: () => stopSession(s.id) },
     live && { label: `Stop with ${live} sub-session${live === 1 ? "" : "s"}`, danger: true, run: () => stopSession(s.id, true) },
     parent && { label: `Open parent: ${parent.name}`, run: () => { location.hash = "s=" + parent.id; } },
+    { label: "Continue in new session…", run: () => openHandoff(s.id) },
     s.id === state.current && { label: "Session info", run: () => setPanel(true) },
     { label: "Copy session id", run: () => copyText(s.id).then((ok) => toast(ok ? "Session id copied" : "Copy failed")) },
   ];
@@ -1214,6 +1217,47 @@ $("new-form").onsubmit = async (ev) => {
   finally { btn.disabled = false; }
 };
 
+// ---- handoff: "Continue in new session" (design §7.3) ----
+const ho = { from: null, mine: 0 };
+async function hoModels() {
+  const agent = $("ho-agent").value, sel = $("ho-model"), mine = ++ho.mine;
+  let list = { models: [] };
+  try { list = await api("GET", "/api/models?agent=" + agent); } catch { list = { models: [] }; }
+  if (mine !== ho.mine) return;
+  sel.textContent = "";
+  sel.append(new Option("Default", ""));
+  for (const m of list.models) sel.append(new Option(m.label + (m.isDefault ? " (default)" : ""), m.id));
+}
+async function openHandoff(id) {
+  const s = state.sessions.get(id); if (!s) return;
+  ho.from = id; $("ho-err").textContent = ""; $("ho-text").value = "Building brief…"; $("ho-text").disabled = true; $("ho-go").disabled = true; $("ho-meta").textContent = "";
+  $("ho").hidden = false; document.body.classList.add("modal");
+  $("ho-agent").value = s.agent === "codex" ? "claude" : "codex"; // the usual reason: continue on the other agent (change freely)
+  const ps = await api("GET", "/api/projects").catch(() => []);
+  const sel = $("ho-project"); sel.textContent = "";
+  for (const p of ps) sel.append(new Option(`${p.name} — ${p.path}`, p.id));
+  sel.value = s.project_id; if (sel.value !== s.project_id && ps.length) sel.selectedIndex = 0;
+  hoModels();
+  try {
+    const b = await api("GET", `/api/sessions/${id}/handoff`);
+    if (ho.from !== id) return;
+    $("ho-text").value = b.text; $("ho-text").disabled = false; $("ho-go").disabled = false;
+    $("ho-meta").textContent = `${b.text.length} / ${b.budget} characters${b.truncated ? " · older messages were left out to fit" : ""}${b.git ? "" : " · no live git state"}${b.has_plan ? " · includes the last checklist" : ""}. Permissions are not carried over: the new session is a normal chat session.`;
+  } catch (e) { $("ho-err").textContent = e.message; }
+}
+function closeHandoff() { $("ho").hidden = true; ho.from = null; document.body.classList.remove("modal"); }
+$("ho-close").onclick = closeHandoff; $("ho-cancel").onclick = closeHandoff;
+$("ho").addEventListener("click", (e) => { if (e.target === $("ho")) closeHandoff(); });
+$("ho-agent").onchange = hoModels;
+$("ho-go").onclick = async () => {
+  const id = ho.from; if (!id) return;
+  $("ho-go").disabled = true; $("ho-err").textContent = "";
+  try {
+    const n = await api("POST", `/api/sessions/${id}/continue`, { brief: $("ho-text").value, agent: $("ho-agent").value, model: $("ho-model").value || undefined, project: $("ho-project").value });
+    state.sessions.set(n.id, n); closeHandoff(); location.hash = "s=" + n.id;
+  } catch (e) { $("ho-err").textContent = e.message; $("ho-go").disabled = false; }
+};
+
 // ---- directory browser ----
 const fsb = { cur: null };
 function fsbLoad(p) {
@@ -1306,6 +1350,7 @@ function renderHead() {
   if (t.sandbox) { kv(env, "Sandbox", t.sandbox); kv(env, "Approvals", t.approval_policy || "?"); }
   kv(env, "Status", statusLabel(s));
   const par = s.parent_session_id && state.sessions.get(s.parent_session_id);
+  if (s.continued_from) { const src = state.sessions.get(s.continued_from); kv(env, "Continued from", src ? src.name : s.continued_from); }
   if (s.parent_session_id) kv(env, "Parent", par ? par.name : s.parent_session_id);
   if (s.branch) kv(env, "Branch", s.branch, true);
   if (s.worktree) kv(env, "Worktree", s.worktree, true);

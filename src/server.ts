@@ -7,6 +7,7 @@ import { createMcpHandler } from "./mcp.ts";
 import { tokenEquals } from "./net.ts";
 import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
 import { ModelCatalog } from "./models.ts";
+import { buildBrief } from "./handoff.ts";
 import { canonicalRulePattern } from "./policy.ts";
 import type { Store } from "./db.ts";
 import type { LiveMessage, SessionManager } from "./session-manager.ts";
@@ -243,6 +244,23 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           try { manager.respondApproval(id, decodeURIComponent(pm[1]), b.allow, b.message); }
           catch (e: any) { throw new HttpError(409, e.message); }
           return send(res, 200, { ok: true });
+        }
+        if (req.method === "GET" && sub === "/handoff") {
+          const s = store.getSession(id)!;
+          const b = buildBrief(store, id, { pending: manager.listApprovals().filter((a) => a.sessionId === id) });
+          return send(res, 200, { ...b, source: { id: s.id, name: s.name, agent: s.agent, model: s.model, project_id: s.project_id, project_name: store.getProject(s.project_id)?.name ?? null } });
+        }
+        if (req.method === "POST" && sub === "/continue") {
+          const b = await readJson(req);
+          if (typeof b.brief !== "string") throw new HttpError(400, "brief (string) required");
+          const agent = b.agent ?? store.getSession(id)!.agent;
+          const model = typeof b.model === "string" ? b.model.trim() : undefined;
+          const bad = await models.validate(agent, model);
+          if (bad) throw new HttpError(400, bad);
+          let s;
+          try { s = manager.continueSession(id, { agent, model, projectKey: typeof b.project === "string" ? b.project : undefined, name: b.name, brief: b.brief }); }
+          catch (e: any) { throw new HttpError(400, e.message); }
+          return send(res, 201, sessionView(s.id));
         }
         const qm = /^\/answers\/([^/]+)$/.exec(sub);
         if (req.method === "POST" && qm) {

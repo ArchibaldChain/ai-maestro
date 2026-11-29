@@ -25,6 +25,11 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, env: gitEnv(), encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
+/** Read-only git query for the handoff brief (short timeout; callers only pass diff --stat / log). */
+export function gitQuery(cwd: string, args: string[]): string {
+  return execFileSync("git", ["--no-pager", ...args], { cwd, env: gitEnv(), encoding: "utf8", timeout: 5_000, maxBuffer: 1 << 20, stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
 export class WorktreeError extends Error {}
 
 /** Repo toplevel containing `dir`, or null when it is not inside a git work tree. */

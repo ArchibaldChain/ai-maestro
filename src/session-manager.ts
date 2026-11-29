@@ -189,7 +189,7 @@ export class SessionManager extends EventEmitter {
    */
   createSession(p: { cwd: string; name?: string; model?: string; devMode?: boolean; agent?: string; role?: string;
     parentSessionId?: string; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null; createdBy?: string;
-    workerRole?: WorkerRole | null; allowMaestro?: boolean }): SessionRow {
+    workerRole?: WorkerRole | null; allowMaestro?: boolean; continuedFrom?: string | null }): SessionRow {
     const agent = (p.agent || "claude") as AgentKind;
     const adapter = this.adapterFor(agent);
     const role = (p.role || "chat") as Role;
@@ -202,7 +202,7 @@ export class SessionManager extends EventEmitter {
     const model = p.model || this.o.defaultModels?.[agent] || (agent === "claude" ? this.o.defaultModel : undefined);
     const s = this.o.store.createSession({ cwd, name: p.name || path.basename(cwd), model, devMode, agent, role,
       parentSessionId: p.parentSessionId ?? null, projectId: p.projectId, wakeWhenDone: p.wakeWhenDone, worktree: p.worktree ?? null,
-      branch: p.branch ?? null, createdBy: p.createdBy, workerRole: role === "worker" ? p.workerRole ?? "worker" : null });
+      branch: p.branch ?? null, createdBy: p.createdBy, workerRole: role === "worker" ? p.workerRole ?? "worker" : null, continuedFrom: p.continuedFrom ?? null });
     this.publish({ kind: "session", session: s });
     return s;
   }
@@ -246,6 +246,24 @@ export class SessionManager extends EventEmitter {
     this.record(caller.id, { kind: "status", payload: { spawned: { id: s.id, name, agent, model: s.model, project: project.name } } });
     if (a.message?.trim()) this.sendMessage(s.id, a.message, "tool:start_session");
     return { session_id: s.id, name, project: project.name, agent, model: s.model, status: a.message?.trim() ? "started" : "created (idle: send_to_session to give it a first message)" };
+  }
+
+  /**
+   * "Continue in new session" (design §7.3): a new chat session (any agent / model / known project) with `continued_from` set;
+   * `brief` (the user's previewed / edited handoff text) becomes its first message. Nothing native is carried over.
+   */
+  continueSession(fromId: string, a: { agent?: string; model?: string; projectKey?: string; name?: string; brief: string }) {
+    const src = this.o.store.getSession(fromId);
+    if (!src) throw new Error("no such session");
+    if (!a.brief?.trim()) throw new Error("the brief is empty");
+    if (a.brief.length > 20_000) throw new Error("brief too long (max 20000 chars)");
+    const project = a.projectKey ? this.o.store.projectByKey(a.projectKey) : this.o.store.getProject(src.project_id);
+    if (!project || project.name === MAESTRO_PROJECT) throw new Error(`unknown project '${a.projectKey}'`);
+    const s = this.createSession({ cwd: project.path, name: a.name?.trim() || undefined, model: a.model?.trim() || undefined, agent: a.agent || src.agent, role: "chat",
+      projectId: project.id, continuedFrom: src.id, createdBy: "user" });
+    this.record(s.id, { kind: "status", payload: { continued_from: { id: src.id, name: src.name, agent: src.agent, model: src.model } } });
+    this.sendMessage(s.id, a.brief, "handoff");
+    return s;
   }
 
   /** Live children = not dormant / error / archived (finished ones can be stopped to free the slot). */

@@ -67,7 +67,7 @@ export const TOOLS: Record<string, ToolDef> = {
   },
   search_history: {
     name: "search_history",
-    description: "Full-text search over your own and your descendants' history. Returns short snippets with seq.",
+    description: "Full-text search over your own and your descendants' history, plus the history of the session you were continued from (see the handoff brief). Returns short snippets with seq.",
     inputSchema: { type: "object", required: ["query"], additionalProperties: false, properties: {
       query: { type: "string" }, session_id: { type: "string", description: "Limit to yourself or one descendant" },
       limit: { type: "integer", minimum: 1, maximum: 20, description: "Default 5" } } },
@@ -255,8 +255,10 @@ export class McpTools {
       }
       case "search_history": {
         if (typeof args.query !== "string" || !args.query.trim()) throw new ToolError("query required");
-        const ids = args.session_id ? [args.session_id === caller.id ? caller.id : this.target(caller, args.session_id).id]
-          : [caller.id, ...this.store.descendants(caller.id).map((s) => s.id)];
+        // own + descendants + (handoff) the sessions this one was continued from, and their descendants (design §7.3)
+        const scope = this.store.historyScope(caller.id);
+        const ids = args.session_id ? [args.session_id === caller.id ? caller.id : scope.includes(args.session_id) ? args.session_id : this.target(caller, args.session_id).id]
+          : [caller.id, ...this.store.descendants(caller.id).map((s) => s.id), ...scope];
         const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 20);
         const hits = this.store.search(args.query, { sessionIds: ids, limit });
         const per = Math.max(60, Math.floor((MAX_RESULT - 80) / Math.max(1, hits.length)) - 90);
