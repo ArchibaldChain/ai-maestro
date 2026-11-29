@@ -1,6 +1,7 @@
 # Maestro（maestro-ai）设计文档（v0.1，仅设计）
 
 > 状态：设计稿。本文不含实现代码。标记“待验证”的内容未在本机实验中确认。
+> 变更记录：2026-11-29（十六）：会话笔记（session notes）与 handoff brief 的设计决定（**全部未实现**，属 M5；DECIDED / UNDECIDED 见各条）。(1) **更名（DECIDED）**：“task record”改名为“会话笔记 / session notes”，涉及数据模型、工具名（`update_task_record` / `task_record_get` → `update_session_notes` / `session_notes_get`）、DB 表（`session_notes`）、UI 文案。原因：我们没有 Task 实体（刻意不做 kanban，§1），这份记录与 session 1:1，就是该 session 的工作笔记；“memory”留给长期、跨 session、经用户确认的知识，所以“session memory”这个名字被否决；§7.1 原先放在 memory 下的“session/role 层”改述为 session notes，不属于 memory 体系。(2) **归属（DECIDED）**：会话笔记属于长寿的 chat session（以及将来的 Maestro 角色）；**worker 不写笔记**，只用已实现的 `report_result`（存 `session.report`）。“task”（跨 session 的一件工作）是隐含的：由 parent/child 树 + `session.continued_from` 的 handoff 链表示；以后若真需要跨 session 共享状态（如 developer/reviewer/tester），再加 `task_id` 列并以根 session id 回填；现在 DECIDED：不建 Task 实体。(3) **笔记 schema（提案，未定稿）**：见 §3.1 `session_notes`。(4) **UNDECIDED**：笔记的真相源（DB + 单向可读副本，还是文件为真相），见 §3.1 与 §12。(5) **磁盘布局（DECIDED）**：替换原 §3.2 的 memory / tasks 路径，改为 `~/.maestro-ai/memory/{global,project/<key>}`，笔记放 `project/<key>/notes/`，见 §3.2。(6) **handoff brief（§7.3）**：由 daemon 按模板生成，不由模型写；明确数据来源、新 session 的接收方式、git 块实时取自 worktree；**预算问题**：笔记 + 最近消息 + git + 头部 + memory index 可能超过 4K 上限，裁剪顺序 DECIDED（先裁最近消息），上限取值 UNDECIDED（保持 4K 或提到约 6K）；笔记过期时 daemon 从 event log 生成草稿并标注；handoff 手动触发，生成后先给用户预览/编辑（DECIDED 方向）。(7) §1、§2、§3、§4、§5、§6、§7、§11 M5、§12 同步更新。本条只改文档，不涉及代码。
 > 变更记录：2026-11-29（十五）：记录 subagent 的用途、权限继承与策略（DECIDED，除标明 UNVERIFIED 处）。(1) subagent 是 CLI 内部的助手，有自己的上下文窗口：session 交给它一个聚焦任务（搜索、并行探索），只拿回摘要，用来省主上下文并做并行；它不在我们 DB 里、没有 session 身份，我们只读展示其活动；需要独立审批、独立模型、或在树上可见/可管理的工作，用 sub-session，不用 subagent。(2) 继承：Codex subagent 继承 session 的 deny profile 与审批策略（OBSERVED，S5c）；Claude **UNVERIFIED**——subagent 的工具调用（尤其 Bash）是否走我们的 stdio 审批、能否绕过 session 的 `--tools` 限制未验证；一次真实 dev mode session（haiku）的 UI 出现过 "Subagent activity"，所以 Claude subagent 至少在 dev mode 会出现，chat（`--tools ""`）下是否出现未检查。(3) 策略：chat 不需要 subagent（无工具）；developer / researcher 保持开启，但须先由实验确认继承审批与限制；受限身份（reviewer、tester）subagent 关闭直到继承被验证（Codex：feature flag；Claude：不提供 Agent 工具）；实验完成前，不得假定 Claude subagent 继承限制。(4) §6.7 步骤 0 的实验 4（Claude subagent Bash/审批继承）改为**最先做**的实验，并扩展为含各 `--tools` 集合下 Agent 是否可用、subagent 能否使用 session 被拒的工具。§6.4、§6.7、§6.8 同步更新。本条只改文档。
 > 变更记录：2026-11-29（十四）：解决 §5.5 与 §12 想法的冲突（DECIDED）：**chat session 永远不给代码读取工具**，§5.5 不变；要理解代码就派生只读 worker 并取其报告（代价：简单问题也多一个 session / 延迟 / 额度，已接受）；§12 的只读 `git_diff` / 路径受限读取工具改为仅可用于 worker 身份。新增 §6.8「Worker 身份（worker role）」（DECIDED 方向，**未实现**，排在后期 M4+，晚于分级审批与能力模型）：按 `spawn_subsession` 可选参数 `worker_role` 选命名能力包（developer / reviewer / tester / researcher），建立在 §6.7 能力模型之上，与 `session.role`（session 种类）分开存放；鼓励跨 vendor 评审。术语决定：worker 永远指 sub-session（我们的 DB 行、树上可见、自有 MCP 身份与工具 profile），CLI 内部 subagent（Claude Agent 工具、Codex multi_agent）不是 worker（§6.4 补充）。§6.4、§11、§12 同步更新。本条只改文档。
 > 变更记录：2026-11-29（十三）：新增 §6.7「运行身份、沙箱现状与限制/沙箱计划」，记录现状事实（daemon 与子进程以普通 OS 用户运行、Claude 无 OS 沙箱、内置工具与 MCP 工具的归属）、能力（capability）胶水层方向（已决定，未实现）、限制与沙箱的分步计划（顺序已决定，具体规则待步骤 0 实验后定）；§11 M3 第 2 步加指针；§12 新增一组未决想法（均不承诺）。本条只改文档，不涉及代码。
@@ -39,7 +40,7 @@
 
 | 不做 | 原因 |
 |---|---|
-| Task board / kanban | session + task record 已够用 |
+| Task board / kanban | session + 会话笔记（session notes）已够用；没有 Task 实体（§3.1） |
 | Threads / inbox 式消息系统 | 只保留 awaiting-input 列表 |
 | Plugin 体系 | 只有两个 agent，硬编码 runner 即可 |
 | Voice、iOS/原生 App | 浏览器足够 |
@@ -65,7 +66,7 @@
 │        ├── CodexRunner:  codex app-server (stdio JSON-RPC, 一个进程多 thread) │
 │        │                                                                    │
 │  MCP server "maestro-ai"（M3：streamable HTTP POST /mcp，每 session token）：      │
-│     spawn_subsession / search_history / memory_* / task_record_* /         │
+│     spawn_subsession / search_history / memory_* / session_notes_* /         │
 │     list_children / read_session / send_to_session / stop_session          │
 │     (仅 Maestro 角色) list_sessions / start_session           │
 │        │                                                                    │
@@ -132,9 +133,26 @@
 | payload | 原始 JSON |
 | text | 抽取出的可搜索文本（FTS5 索引） |
 
-**task_record**（每 session 一份，短）：goal、decisions、progress、files_changed、open_questions、updated_at。上限约 2K 字符。
+**session_notes**（会话笔记；**提案，未实现，M5**）：每个 chat session（以及将来的 Maestro 角色）一份，是该 session 自己的工作笔记，与 session 1:1。改名自 task record：我们没有 Task 实体（刻意不做 kanban，§1），而 “memory” 留给长期、跨 session、经用户确认的知识（§7.1），所以不叫 session memory。**Worker 不写笔记**，只通过 `report_result` 汇报（已实现，存 `session.report`）。
 
-**memory_index**：layer（`global`/`project`/`session`）、scope_id、file、title、one_line_summary、status（`proposed`/`confirmed`）。
+“task”（跨 session 的一件工作）是隐含的：由 parent/child 树加 `session.continued_from` 的 handoff 链表示。DECIDED：现在不建 Task 实体；若以后真需要跨 session 共享状态（如 developer / reviewer / tester），再加 `task_id` 列并以根 session id 回填。
+
+提案 schema：
+
+| 字段 | 说明 |
+|---|---|
+| session_id | 主键 |
+| goal, decisions, progress, open_questions | text，由模型 / 用户写 |
+| files_changed | 由 daemon 从 `git diff --stat` 填，不由模型写 |
+| updated_at | |
+| updated_by | `model` \| `user` \| `daemon` |
+
+- 总长上限约 2K 字符；超限的写入返回错误，要求模型压缩，**不静默截断**。
+- 写入方：模型经 `update_session_notes`（按字段 patch）；用户在 UI 直接改；daemon 兜底——从 event log 生成草稿并标注 “auto-generated, may be incomplete”。
+- 暂不建 revision 表（event log 可重建）。
+- **UNDECIDED：笔记的真相源**。方案 A：DB 为真相，另有单向的人可读副本（改副本不会同步回 DB）。方案 B：文件为真相（用户可在 IDE 中编辑；并发写需按字段合并，冲突时用户编辑胜出）。memory 文件本身已是“文件为真相”，所以两者目前不一致；作者倾向于两者都用“文件为真相”。**这一点没有决定**。
+
+**memory_index**：layer（`global`/`project`；会话笔记不在此表，见 `session_notes`）、scope_id、file、title、one_line_summary、status（`proposed`/`confirmed`）。
 
 ### 3.2 磁盘布局（不进任何 git 仓库）
 
@@ -142,12 +160,18 @@
 ~/.maestro-ai/
   maestro-ai.db            # registry + event + FTS
   config.toml                # 端口、token、默认模型、阈值
-  global/memory/*.md
-  projects/<name>/memory/*.md
-  projects/<name>/tasks/<session_id>.md   # task record 人可读副本
+  memory/
+    global/*.md                         # 全局 memory，多文件 + 索引
+    project/<key>/*.md                  # 项目 memory，多文件 + 索引
+    project/<key>/notes/<session-name>-<shortid>.md   # 会话笔记（副本或真相，取决于 §3.1 的 UNDECIDED 项）
   sessions/<session_id>/raw.jsonl          # CLI 原始输出流，备份用
   run/mcp-<session_id>.json                # 每个 Claude session 的 --mcp-config（只含 ${MAESTRO_MCP_TOKEN} 占位，不含 token）
 ```
+
+memory / 笔记布局（DECIDED，**未实现**，M5；替换原先的 `global/memory/`、`projects/<name>/memory/`、`projects/<name>/tasks/` 路径）：
+- 保留：memory 与笔记分层；memory 多文件 + `memory_index`（标题 + 一行摘要，status `proposed` / `confirmed`）；session 只能 `memory_propose`，用户确认；用户可直接编辑；任何东西都不放进 project 仓库。
+- `<key>` = project slug + 绝对路径的短 hash，这样两个同名目录不会冲突。
+- 否决：每层一个 `memory.md`（不利于逐条 propose / confirm 与局部读取）；把笔记混进 memory 目录（杂乱）。
 
 worktree 不在数据目录内，位于 project 内 `<project>/.maestro-ai/worktrees/<session-name>`，并把 `.maestro-ai/worktrees/` 写入 `.git/info/exclude` 忽略（不写 `.gitignore`，不被跟踪）。
 
@@ -178,7 +202,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 
 规则：
 - awaiting_input 只进 UI/通知，不写进任何模型的上下文。
-- Maestro 角色 查询 dormant session 时，读 task record 和 event log，不唤醒。
+- Maestro 角色 查询 dormant session 时，读会话笔记（chat session；worker 读 `session.report`）和 event log，不唤醒。
 - 唤醒的 token 成本只取决于服务端 prompt cache 是否已过期（属推断，待实测），与本地是否进入 dormant 无关；dormant 只释放本机资源。UI 唤醒前显示上下文 token 数，上下文很长时提示“建议新 session + handoff”。
 - 一个 session 同时只允许一个 turn。新消息在 running 时排队（Codex 可选 `turn/steer`）。
 - 并发满（运行中进程数默认上限 6，可配置）时，create / wake 的 session 进入 `queued` 排队，不拒绝。
@@ -198,7 +222,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | title | string | UI 显示 |
 | name | string? | 短名，用于 `ask session <name>` |
 | prompt | string | 首条消息 |
-| context | `fresh` \| `fork` | fresh = 只带 prompt + memory 指针；fork = 带父 session 的 task record + 最近 N 条（不复制原生上下文） |
+| context | `fresh` \| `fork` | fresh = 只带 prompt + memory 指针；fork = 带父 session 的会话笔记 + 最近 N 条（不复制原生上下文） |
 | cwd | string? | 必须在本 project 目录内，否则拒绝 |
 | use_worktree | bool | 在 `<project>/.maestro-ai/worktrees/<session-name>` 下建 git worktree；`<session-name>` 取 name 参数（缺省用 session id）；该目录写入 `.git/info/exclude` |
 | wake_when_done | bool | 默认 false |
@@ -231,9 +255,9 @@ continue-from(X) → 新 session（新 agent/model 可选）
 
 ### 5.3 其他工具（全部返回摘要）
 
-- `task_record_get / task_record_update`（patch 式，按字段）
+- `session_notes_get / update_session_notes`（patch 式，按字段；仅 chat session / 将来的 Maestro 角色，worker 不写，M5）
 - `memory_list / memory_read / memory_propose`（propose 写入 `proposed` 状态，用户在 UI 确认）
-- Maestro 角色 专用：`list_sessions`（每行：id、project、agent、status、一行 goal、awaiting 标志）、`start_session`、`send_to_session`（若目标 dormant，默认拒绝并提示代价，需 `wake:true`）、`read_session`（task record + 最后一条 assistant 消息前 1K 字符）。
+- Maestro 角色 专用：`list_sessions`（每行：id、project、agent、status、一行 goal、awaiting 标志）、`start_session`、`send_to_session`（若目标 dormant，默认拒绝并提示代价，需 `wake:true`）、`read_session`（会话笔记或 report + 最后一条 assistant 消息前 1K 字符）。
 
 ### 5.4 父对后代的管理工具（M3 落地）
 
@@ -241,8 +265,8 @@ continue-from(X) → 新 session（新 agent/model 可选）
 
 | 工具 | 行为 |
 |---|---|
-| `list_children` | 列出自己的子 session（直接子级；可选递归）：id、name、agent、status、一行进度（取自 task record / 最新状态）。 |
-| `read_session(session_id, full?)` | 默认只返回该 session 的最终结论/摘要（task record + 最后一条 assistant 消息，截断）。完整 transcript 仅在显式 `full:true` 时返回，且分页、仍受 G4 限制。 |
+| `list_children` | 列出自己的子 session（直接子级；可选递归）：id、name、agent、status、一行进度（取自 worker 的 report / 会话笔记 / 最新状态）。 |
+| `read_session(session_id, full?)` | 默认只返回该 session 的最终结论/摘要（会话笔记或 worker 的 report + 最后一条 assistant 消息，截断）。完整 transcript 仅在显式 `full:true` 时返回，且分页、仍受 G4 限制。 |
 | `send_to_session(session_id, message)` | 向子 session 追加一条用户消息（trigger 记为 `tool:send_to_session`）。daemon 对每个 session 排队，一次只跑一个 turn；目标 dormant 时按 §4 规则唤醒并提示代价。 |
 | `stop_session(session_id)` | 中断子 session 当前 turn 并停止其进程（status → idle/dormant，不删数据）。 |
 
@@ -259,7 +283,8 @@ continue-from(X) → 新 session（新 agent/model 可选）
 |---|---|---|---|
 | `memory_read` | 所有 session | 读 memory（返回摘要） | M5 |
 | `memory_propose` | 所有 session | 提议写入 memory；写入需用户确认 | M5 |
-| `update_task_record` | 所有 session | patch 式更新 task record | M5 |
+| `update_session_notes` | chat session（将来含 Maestro 角色）；worker 不写 | patch 式更新会话笔记；超 ~2K 字符报错而非截断 | M5 |
+| `session_notes_get` | chat session（将来含 Maestro 角色） | 读会话笔记 | M5 |
 | `ask_user` | 所有 session | 向用户提问；session 标记 awaiting-input 并推送到 UI | M4 |
 | `report_result` | worker | 结构化结果 `{status, final_text, session_id, usage, files_changed}` | M3 |
 | `list_sessions` | Maestro 角色 | 列出 session | M4 |
@@ -267,7 +292,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | `start_session(project, agent, model)` | Maestro 角色 | 在指定 project 开 session | M4 |
 | `get_quota` | Maestro 角色 | 查额度 | M4 |
 
-- M3：spawn 组（§5.1、§5.4）+ `report_result`；M4：Maestro 角色 工具 + `ask_user`；M5：memory / task-record 工具。
+- M3：spawn 组（§5.1、§5.4）+ `report_result`；M4：Maestro 角色 工具 + `ask_user`；M5：memory / session-notes 工具。
 - M3 第 1 步实际分配：chat（含 dev mode）= `spawn_subsession`、`list_children`、`read_session`、`send_to_session`、`stop_session`、`search_history`；worker = 只有 `report_result({status: done|failed|blocked, summary, files_changed?})`（写入 `session.report` + 一条 status 事件）。本表未给 worker 派生权，所以 **worker 不能 spawn**（工具不在其 tools/list 中，调用也被拒）；`MAESTRO_MAX_DEPTH` 仍按祖先数检查，为以后放开预留。maestro 角色：无工具（M4）。
 - **明确不提供**：给 chat session 的代码读取 / 搜索工具；通用 exec 工具。
 - 每个工具的定义都占上下文，各角色的工具集保持最小。
@@ -282,7 +307,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | `worker` | 读写本 project、Bash 走 allowlist、默认 sandbox | sub-session 干活 |
 | `dev` | 同 worker 但给 chat/project session；由用户在 UI 逐 session 开关（§6.3），默认关 | 用户自己要直接干活时 |
 
-memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要任何文件工具。
+memory 和会话笔记通过 MCP 工具访问，所以 chat profile 不需要任何文件工具。
 
 ### 6.0 三种角色
 
@@ -446,11 +471,12 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 
 | 层 | 路径 | 内容 |
 |---|---|---|
-| global | `~/.maestro-ai/global/memory/` | 用户偏好、通用约定 |
-| project | `~/.maestro-ai/projects/<name>/memory/` | 架构要点、命令、坑 |
-| session/role | task record | 本 session 的目标与进展 |
+| global | `~/.maestro-ai/memory/global/` | 用户偏好、通用约定 |
+| project | `~/.maestro-ai/memory/project/<key>/` | 架构要点、命令、坑 |
 
 写入：session 只能 `memory_propose`；用户在 UI 确认后变成 confirmed。用户也可直接编辑。
+
+会话笔记（session notes，§3.1）**不属于 memory 体系**：memory 只指长期、跨 session、经用户确认的知识；笔记是单个 session 的工作笔记（目标与进展），1:1 属于 chat session。路径见 §3.2。
 
 ### 7.2 注入
 
@@ -459,22 +485,37 @@ memory 和 task record 通过 MCP 工具访问，所以 chat profile 不需要�
 - Codex：app-server `thread/start.developerInstructions`（已验证，S10）；exec 模式用 `-c 'developer_instructions="..."'`（已验证）。不用 AGENTS.md（会写进项目）。
 - 不在项目仓库里放 CLAUDE.md/AGENTS.md 之类文件。项目里本来就有的会被 CLI 自己读到，不做处理。
 
-### 7.3 Handoff brief 模板（≤4K 字符）
+### 7.3 Handoff brief 模板（上限见下，**UNDECIDED**；**未实现**，M5）
 
 ```
 # Handoff from session <id> (<agent>/<model>)
 Project: <name>  cwd: <path>  worktree/branch: <...>
-## Goal
-## Decisions
-## Progress
-## Files changed (git diff --stat 自上次 handoff 起)
-## Recent git log (最近 5 条)
+## Goal                      （会话笔记）
+## Decisions                 （会话笔记）
+## Progress                  （会话笔记）
+## Files changed (git diff --stat，实时取自 worktree)
+## Recent git log (最近 5 条，实时取自 worktree)
 ## Last N messages (N=6，每条截断 400 字符)
-## Pending question / awaiting input
-## Memory: 见 memory index；全文用 search_history(session=<id>)
+## Pending question / awaiting input   （待审批 + 最后的问题；会话笔记的 open_questions 并入此块）
+## Memory: 仅 memory index 的标题；全文用 memory_read
 ```
 
 权限从同一 profile 重新映射到新 agent，不继承原生权限状态。
+
+**生成方式（DECIDED）**：由 daemon 按模板拼装，**不由模型写**（额度耗尽时也能工作）。来源：
+- session 行 → 头部；
+- event 表 + 待审批请求 → 最近消息、待回答的问题；
+- 会话笔记 → goal / decisions / progress，open_questions 并入 pending-question 块；
+- worktree 里**实时**执行 `git diff --stat` 与 `git log`（不存储；笔记里的 `files_changed` **不用**，以 git 为准）。worktree 已不存在时这两块为空，brief 中加一行降级说明；
+- memory 文件 / `memory_index` → 只放标题。
+
+**接收（DECIDED）**：新 session 把 brief 作为第一条消息，memory index（约 1.5K 字符）照常放进 system prompt（§7.2）；新 session 不自己去读旧 session 的文件（chat session 没有文件工具；`~/.maestro-ai` 路径对 worker 是 always-deny）。
+
+**预算问题**：笔记（~2K）+ 6 条 × 400 字符消息（~2.4K）+ git + 头部 + memory index 合计可能超过原先的 4K 上限（约 5K+）。
+- 裁剪顺序（**DECIDED**）：先裁最近消息（先减条数，再减每条长度）；笔记与 git 保留。
+- 上限取值（**UNDECIDED**）：保持 4K，或提到约 6K。
+
+**笔记过期时（DECIDED）**：daemon 从 event log 生成草稿（不依赖旧 session 是否还能跑），标注 “auto-generated”。handoff 由用户手动触发；生成后先显示给用户预览 / 编辑，再启动新 session（推荐，DECIDED 方向）。
 
 ### 7.4 额度切换
 
@@ -581,7 +622,7 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 
 **M3 状态（2026-11-28，第 1 步完成）**：见变更记录（十二）。代码：`src/mcp.ts`（协议 + 工具）、`src/worktree.ts`、`src/session-manager.ts`（spawn / token / wake / stopTree）、`src/migrations.ts` v3、`public/app.js` 侧栏树与 tree-bar。测试：`test/mcp.test.ts`（fake claude 经真实 HTTP 调 MCP：spawn + worktree + 子审批 + report + wake、身份与后代检查、上限、级联停止、G4/G5/G7）、`test/codex.test.ts`（thread 级 `mcp_servers` 注入）。真实 e2e：`scripts/e2e-subsession-real.ts`，Claude haiku 与 Codex gpt-5.6-luna 均 PASS（m0-results.md I）；`e2e-codex-real.ts`（改为进程内 daemon，worker 经 manager 创建）与 `e2e-codex-chat-real.ts` 回归 PASS。第 2 步：分级审批 / allow_rule（§6.5、§6.6）；其前置的限制/沙箱计划与步骤 0 的四个小实验见 §6.7（计划已定，**未实现、实验未做**）。未验证：见 m0-results.md I.3。
 | **M4** | Maestro 角色 session + 专用工具 + awaiting 提示（Web UI 内置顶/标红，tab 标题计数） | 从手机让 Maestro 角色 在指定 project 开 session 并取回结果；Maestro 角色 上下文中不出现 awaiting 事件 |
-| **M5** | memory 层 + task record + handoff + 额度监控/切换 | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 Codex session，新 session 能凭 brief 继续任务 |
+| **M5** | memory 层 + 会话笔记（session notes，§3.1；**未实现**）+ handoff（daemon 模板，§7.3）+ 额度监控/切换 | Claude 额度达到 80% / 95% 时 UI 提示（仅提示），用户一键生成 Codex session，新 session 能凭 brief 继续任务 |
 
 **后期（未排期）**：§6.8 的 worker 身份（developer / reviewer / tester / researcher）排在 M4 之后（DECIDED 方向，NOT BUILT），前置为 §6.6 分级审批与 §6.7 能力模型。
 
@@ -623,6 +664,8 @@ Model 为下拉：切换 agent 时重新拉取 `/api/models`，默认项带标�
 - 开启 web search / fetch：用 CLI 内置，还是 daemon 自己的 `web_fetch`（带域名 allowlist）；归“仅用户”级（§6.6）；Codex 自带的 web 工具须另行检查/关闭。
 - A2A 协议：本机父子 session 用 MCP 已够，不需要；以后可能作为外部 agent / 多节点（§13.1、§13.2）的一种 AgentAdapter；协议成熟度**未核实**。
 - worker session 的 opt-in 浏览器 / computer-use：按 session 开启，仅用户批准，最好用独立的、未登录的浏览器 profile；在我们的 headless stream-json 启动方式下**未验证**。
+- **UNDECIDED（会话笔记，§3.1）**：笔记的真相源——DB + 单向可读副本，还是文件为真相（可在 IDE 编辑，并发写按字段合并，用户编辑胜出）。memory 已是文件为真相，二者目前不一致；作者倾向两者都用文件为真相。**未决定**。
+- **UNDECIDED（handoff brief，§7.3）**：brief 上限保持 4K 还是提到约 6K（裁剪顺序已定）。
 - **未决策**：`spawn_subsession` 本身是否需要用户批准（现状：立即启动，只有 worker 的写入/命令才询问）。
 
 技术待验证：
