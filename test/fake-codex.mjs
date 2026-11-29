@@ -8,6 +8,7 @@
 //   env FAKE_CODEX_STARTUP_MCP=a,b -> startupStatus events for these servers right after thread/start
 //   SLOW -> 300 ms before completing               RECALL -> reply with the thread's first message
 //   PERMS -> item/permissions/requestApproval (escalation request)
+//   ASK -> item/tool/requestUserInput with two questions (the first has options); replies "asked: <answers json>"
 // Thread history persists in $FAKE_CODEX_STATE so thread/resume works across restarts.
 import fs from "node:fs";
 import readline from "node:readline";
@@ -123,6 +124,13 @@ async function runTurn(threadId, turnId, text) {
     const r = await serverRequest("item/permissions/requestApproval", { threadId, turnId, itemId: "perm-1", cwd: st.threads[threadId].cwd,
       reason: "need home read", permissions: { fileSystem: { read: ["/home"] } } });
     answer = `perms: ${r?.permissions && Object.keys(r.permissions).length ? "granted" : "none"}`;
+  }
+  if (text.includes("ASK")) {
+    const r = await serverRequest("item/tool/requestUserInput", { threadId, turnId, itemId: "ask-1", isBlocking: true, questions: [
+      { id: "color", header: "Color", question: "Which color?", isOther: true, isSecret: false, options: [{ label: "red", description: "" }, { label: "blue", description: "" }] },
+      { id: "why", header: "Why", question: "Why that one?", isOther: true, isSecret: false, options: null }] });
+    notify("serverRequest/resolved", { threadId, requestId: nextReq - 1 });
+    answer = `asked: ${JSON.stringify(r?.answers)}`;
   }
   const mcp = /MCP:(\S+)/.exec(text);
   if (mcp) {

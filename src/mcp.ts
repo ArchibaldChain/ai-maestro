@@ -71,6 +71,14 @@ export const TOOLS: Record<string, ToolDef> = {
       query: { type: "string" }, session_id: { type: "string", description: "Limit to yourself or one descendant" },
       limit: { type: "integer", minimum: 1, maximum: 20, description: "Default 5" } } },
   },
+  ask_user: {
+    name: "ask_user",
+    description: "Ask the user a question and wait for the answer (the tool call returns it). Use it when you cannot go on without a decision or information only the user has; do not ask what you can find out or decide yourself. Optional choices are suggestions: the user may type something else.",
+    inputSchema: { type: "object", required: ["question"], additionalProperties: false, properties: {
+      question: { type: "string", description: "One clear question (max 2000 characters)" },
+      choices: { type: "array", maxItems: 8, items: { type: "string" }, description: "Optional short answer options (max 8, each up to 200 characters)" },
+    } },
+  },
   report_result: {
     name: "report_result",
     description: "Report your final result to the session that spawned you. Call once when the task is done, failed or blocked.",
@@ -82,16 +90,16 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 };
 
-export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "search_history"];
+export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "search_history", "ask_user"];
 /** Chat tools when parent approval is enabled (MAESTRO_PARENT_APPROVE): the same plus approve_request. */
 export const CHAT_TOOLS_PARENT_APPROVE = [...CHAT_TOOLS, "approve_request"];
 /** Design §5.5 gives workers only report_result; it is silent on workers spawning, so they cannot (no nested spawn in M3 step 1). */
-export const WORKER_TOOLS = ["report_result"];
+export const WORKER_TOOLS = ["report_result", "ask_user"];
 
 export function toolsForRole(role: Role, parentApprove = false): string[] {
   if (role === "chat") return parentApprove ? CHAT_TOOLS_PARENT_APPROVE : CHAT_TOOLS;
   if (role === "worker") return WORKER_TOOLS;
-  return []; // maestro: M4
+  return []; // maestro: M4b
 }
 
 export class ToolError extends Error {}
@@ -153,7 +161,7 @@ export class McpTools {
       ...(depth && depth > 1 ? { depth } : {}), ...(r ? { report: `${r.status}: ${oneLine(r.summary, 100)}` } : {}) };
   }
 
-  async call(caller: SessionRow, name: string, args: any): Promise<string> {
+  async call(caller: SessionRow, name: string, args: any, signal?: AbortSignal): Promise<string> {
     if (!toolsForRole(caller.role, this.manager.parentApprove).includes(name)) throw new ToolError(`tool '${name}' is not available to ${caller.role} sessions`);
     args = args && typeof args === "object" ? args : {};
     switch (name) {
@@ -224,6 +232,19 @@ export class McpTools {
         const per = Math.max(60, Math.floor((MAX_RESULT - 80) / Math.max(1, hits.length)) - 90);
         return fitResult({ hits: hits.map((h: any) => ({ seq: h.seq, ts: h.ts, session: h.session_name, kind: h.kind, snippet: clip(h.snippet, Math.min(per, 500)) })) });
       }
+      case "ask_user": {
+        const q = typeof args.question === "string" ? args.question.trim() : "";
+        if (!q) throw new ToolError("question required");
+        if (q.length > 2000) throw new ToolError("question too long (max 2000 characters)");
+        if (args.choices != null && (!Array.isArray(args.choices) || args.choices.some((c: unknown) => typeof c !== "string" || !c.trim() || c.length > 200) || args.choices.length > 8)) {
+          throw new ToolError("choices must be at most 8 non-empty strings of up to 200 characters");
+        }
+        const choices: string[] = args.choices?.map((c: string) => c.trim()) ?? [];
+        let answers: string[];
+        try { answers = await this.manager.askUser(caller.id, [{ id: "0", text: q, ...(choices.length ? { choices } : {}) }], signal); }
+        catch (e: any) { throw new ToolError(e.message); }
+        return fitResult({ answer: clip(answers[0], 1700) });
+      }
       case "report_result": {
         if (!["done", "failed", "blocked"].includes(args.status)) throw new ToolError("status must be done, failed or blocked");
         if (typeof args.summary !== "string" || !args.summary.trim()) throw new ToolError("summary required");
@@ -263,7 +284,7 @@ export function createMcpHandler(d: McpDeps) {
     res.end(body !== undefined ? JSON.stringify(body) : undefined);
   };
 
-  const handleOne = async (caller: SessionRow, m: Rpc): Promise<unknown | null> => {
+  const handleOne = async (caller: SessionRow, m: Rpc, signal?: AbortSignal): Promise<unknown | null> => {
     const isNotification = m.id === undefined || m.id === null;
     const ok = (result: unknown) => ({ jsonrpc: "2.0", id: m.id, result });
     const err = (code: number, message: string) => ({ jsonrpc: "2.0", id: m.id ?? null, error: { code, message } });
@@ -282,7 +303,7 @@ export function createMcpHandler(d: McpDeps) {
         // re-read: role/status may have changed since the token was minted
         const fresh = d.store.getSession(caller.id) ?? caller;
         try {
-          const text = await tools.call(fresh, name, m.params?.arguments);
+          const text = await tools.call(fresh, name, m.params?.arguments, signal);
           return ok({ content: [{ type: "text", text }] });
         } catch (e: any) {
           if (!(e instanceof ToolError)) console.error(`[mcp] ${name}:`, e);
@@ -300,6 +321,9 @@ export function createMcpHandler(d: McpDeps) {
     const caller = h?.startsWith("Bearer ") ? d.manager.mcpCaller(h.slice(7).trim()) : null;
     if (!caller) return send(res, 401, { error: "unknown or expired session token" });
     if (req.method !== "POST") return send(res, 405, { error: "only POST (no SSE stream)" }, { allow: "POST" });
+    // a tool call may wait for a person (ask_user): if the client goes away meanwhile, the call is cancelled
+    const ac = new AbortController();
+    res.on("close", () => { if (!res.writableEnded) ac.abort(); });
     let size = 0;
     const chunks: Buffer[] = [];
     for await (const c of req) { size += (c as Buffer).length; if (size > 1_000_000) return send(res, 413, { error: "body too large" }); chunks.push(c as Buffer); }
@@ -307,10 +331,10 @@ export function createMcpHandler(d: McpDeps) {
     try { msg = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
     catch { return send(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
     if (Array.isArray(msg)) {
-      const out = (await Promise.all(msg.map((x) => handleOne(caller, x)))).filter((x) => x !== null);
+      const out = (await Promise.all(msg.map((x) => handleOne(caller, x, ac.signal)))).filter((x) => x !== null);
       return out.length ? send(res, 200, out) : send(res, 202);
     }
-    const r = await handleOne(caller, msg);
+    const r = await handleOne(caller, msg, ac.signal);
     return r === null ? send(res, 202) : send(res, 200, r);
   };
 }

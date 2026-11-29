@@ -37,6 +37,9 @@ export function assertSafeCodexParams(params: unknown) {
 
 /** Name of the chat permission profile (design §6.2, change log 十九/二十). */
 export const CHAT_PERMISSION_PROFILE = "chat_min";
+/** MCP tool call timeout for our own server: ask_user blocks until the user answers. */
+export const MCP_TOOL_TIMEOUT_SEC = 24 * 3600;
+
 /** Chat threads: commands that stay inside the profile run without asking; every escalation request is auto-declined. */
 const CHAT_APPROVAL = "on-request";
 
@@ -58,7 +61,8 @@ export function codexThreadSettings(spec: Pick<SessionSpec, "profile" | "cwd" | 
   const config: Record<string, unknown> = {};
   if (spec.mcpServers?.length) {
     // OBSERVED (0.154.0): per-thread streamable-HTTP server with static http_headers; sent over the app-server's stdin only.
-    config.mcp_servers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { url: m.url, http_headers: { Authorization: `Bearer ${m.token}` } }]));
+    // tool_timeout_sec: ask_user waits for a person (Codex's default tool timeout is 60 s); UNVERIFIED against a real codex (unit test only).
+    config.mcp_servers = Object.fromEntries(spec.mcpServers.map((m) => [m.name, { url: m.url, http_headers: { Authorization: `Bearer ${m.token}` }, tool_timeout_sec: MCP_TOOL_TIMEOUT_SEC }]));
   }
   const base: Record<string, unknown> = { cwd: spec.cwd, model: spec.model || null, developerInstructions: spec.instructions || null };
   if (spec.profile === "chat") {
@@ -176,6 +180,17 @@ class CodexSession implements AgentSession, ThreadHandler {
         if (!this.turnActive) return;
         this.finishTurn(true, { status: "failed", error: `turn/start: ${e.message}` });
       });
+  }
+
+  respondQuestion(requestId: string, answers: string[]) {
+    const p = this.pending.get(requestId);
+    if (!p || p.method !== "item/tool/requestUserInput") throw new Error(`no pending question ${requestId}`);
+    if (p.generation !== this.server.generation) { this.pending.delete(requestId); throw new Error("codex app-server restarted; request expired"); }
+    this.pending.delete(requestId);
+    const qs: any[] = Array.isArray(p.params?.questions) ? p.params.questions : [];
+    const out: Record<string, { answers: string[] }> = {};
+    qs.forEach((q, n) => { out[String(q?.id ?? n)] = { answers: answers[n] ? [answers[n]] : [] }; });
+    this.server.respond(p.rpcId, { answers: out });
   }
 
   respondApproval(requestId: string, d: ApprovalDecision) {
@@ -303,8 +318,13 @@ class CodexSession implements AgentSession, ThreadHandler {
       "mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval"];
     if (!known.includes(method)) {
       if (method === "item/tool/requestUserInput") {
-        this.server.respond(id, { answers: {} }); // ask_user arrives in M4
-        this.ev("error", { unsupported_request: method, note: "answered with empty answers (M4: ask_user)" });
+        // Codex's own request_user_input (experimental): same flow as the ask_user MCP tool (question card, answer from the UI).
+        const items = (Array.isArray(p.questions) ? p.questions : []).map((q: any, n: number) => ({ id: String(q?.id ?? n), text: String(q?.question ?? q?.header ?? ""),
+          ...(Array.isArray(q?.options) && q.options.length ? { choices: q.options.map((o: any) => String(o?.label ?? "")).filter(Boolean) } : {}) })).filter((q: any) => q.text);
+        if (!items.length) { this.server.respond(id, { answers: {} }); return; }
+        const requestId = `q${this.server.generation}-${id}`;
+        this.pending.set(requestId, { rpcId: id, method, params: p, generation: this.server.generation });
+        this.sink({ type: "question_req", requestId, items });
       } else {
         this.server.respondError(id, -32601, `maestro-ai: unsupported request ${method}`);
         this.ev("error", { unsupported_request: method });

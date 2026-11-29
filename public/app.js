@@ -272,6 +272,7 @@ function describeTool(name, input) {
     default: {
       const m = /^mcp__(.+?)__(.+)$/.exec(n);
       if (m && m[2] === "spawn_subsession") return { kind: "agent", label: "Spawn sub-session", desc: (i.name ? i.name + ": " : "") + firstLine(i.task), tool: m[2] };
+      if (m && m[2] === "ask_user") return { kind: "mcp", label: "Ask user", desc: firstLine(i.question), tool: m[2] };
       if (m && m[2] === "report_result") return { kind: "mcp", label: "Report result", desc: `${i.status || ""}: ${firstLine(i.summary)}`, tool: m[2] };
       if (m) return { kind: "mcp", label: m[2], desc: short(input), tool: m[2] };
       return { kind: "other", label: n, desc: short(input), tool: n };
@@ -561,6 +562,58 @@ function createConversation(root, opts) {
     return card;
   }
 
+  /** ask_user / Codex request_user_input: a question to the user. Choices fill the answer box; with one question a choice sends at once. */
+  function questionCard(sessionId, p, live) {
+    const items = (p.question && p.question.items) || [];
+    const card = el("div", "approval askq"); card.dataset.req = p.request_id; card.dataset.q = "1";
+    const h = el("div", "ap-head"); h.append(icon("info", "ap-ic"), el("span", "ap-title", items.length > 1 ? "The session has questions for you" : "The session has a question for you"));
+    card.append(h);
+    const fields = [];
+    for (const it of items) {
+      const box = el("div", "aq-item");
+      const q = el("div", "aq-q md"); q.innerHTML = renderMarkdown(it.text); box.append(q);
+      const ta = el("textarea", "aq-ans"); ta.rows = 1; ta.placeholder = "Your answer"; ta.setAttribute("aria-label", "Answer: " + short(it.text, 60));
+      fields.push(ta);
+      if (it.choices && it.choices.length) {
+        const row = el("div", "aq-choices");
+        for (const ch of it.choices) {
+          const b = el("button", "btn aq-choice", ch); b.type = "button";
+          b.onclick = () => { ta.value = ch; autosizeTa(ta); if (items.length === 1) send(); else ta.focus(); };
+          row.append(b);
+        }
+        box.append(row);
+      }
+      box.append(ta);
+      card.append(box);
+    }
+    function autosizeTa(t) { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 200) + "px"; }
+    for (const ta of fields) ta.addEventListener("input", () => autosizeTa(ta));
+    const row = el("div", "ap-actions"); const sendBtn = el("button", "btn primary", items.length > 1 ? "Send answers" : "Send"); sendBtn.type = "button";
+    row.append(sendBtn);
+    async function send() {
+      const answers = fields.map((f) => f.value.trim());
+      if (answers.some((a) => !a)) { opts.onError(new Error(items.length > 1 ? "Answer every question first" : "Write an answer or pick a choice")); return; }
+      sendBtn.disabled = true; for (const b of card.querySelectorAll(".aq-choice")) b.disabled = true;
+      try { await opts.answerQuestion(sessionId, p.request_id, answers); }
+      catch (e) { opts.onError(e); sendBtn.disabled = false; for (const b of card.querySelectorAll(".aq-choice")) b.disabled = false; }
+    }
+    sendBtn.onclick = send;
+    for (const ta of fields) ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isTouch()) { e.preventDefault(); send(); } });
+    if (live || opts.isPending(sessionId, p.request_id)) card.append(row); else resolveQuestion(card, null);
+    c.cards.set(p.request_id, card);
+    return card;
+  }
+  /** answers = the given answers, or null when the question closed without one (session stopped, asker went away). */
+  function resolveQuestion(card, answers, why) {
+    card.classList.add("done");
+    for (const x of card.querySelectorAll(".ap-actions, .aq-choices")) x.remove();
+    for (const ta of card.querySelectorAll(".aq-ans")) {
+      if (answers) { const a = el("div", "aq-given", answers[[...card.querySelectorAll(".aq-ans")].indexOf(ta)] || ""); ta.replaceWith(a); } else ta.remove();
+    }
+    const head = card.querySelector(".ap-head");
+    if (!head.querySelector(".ap-state")) head.append(el("span", "ap-state " + (answers ? "allow" : "expired"), answers ? "Answered" : why === "cancelled" ? "Cancelled" : "Closed"));
+  }
+
   /** Medium-risk request routed to the parent session (step 2b): who may answer, until when; later "escalated to you". */
   function paintRoute(node, rt) {
     if (!rt) { node.textContent = ""; node.hidden = true; return; }
@@ -666,10 +719,11 @@ function createConversation(root, opts) {
         if (box) { box.append(pre); break; }
         const g = group(); attach(g); g.body.append(pre); if (p.is_error) g.errors++; refresh(g); break;
       }
-      case "approval_req": closeGroup(); put(approvalCard(e.session_id, p, live)); break;
+      case "approval_req": closeGroup(); put(p.question ? questionCard(e.session_id, p, live) : approvalCard(e.session_id, p, live)); break;
       case "approval_resp": {
         if (p.auto) { autoNote(p); break; }
         const card = c.cards.get(p.request_id);
+        if (p.question) { if (card) resolveQuestion(card, p.behavior === "answered" ? p.answers || [] : null, p.behavior); break; }
         const by = p.decided_by && p.decided_by.type === "parent" ? p.decided_by : null;
         if (card) resolveCard(card, p.behavior === "allow" ? "allow" : "deny", by);
         else loud(`${p.behavior === "allow" ? "Allowed" : "Denied"}${by ? " by parent " + by.name : ""}: ${p.tool_name}`);
@@ -717,6 +771,7 @@ function createConversation(root, opts) {
   function syncApprovals(sessionId) {
     for (const [id, card] of c.cards) {
       if (card.classList.contains("done")) continue;
+      if (card.dataset.q) { if (!opts.isPending(sessionId, id)) resolveQuestion(card, null); continue; }
       if (!opts.isPending(sessionId, id)) resolveCard(card, null);
       else { const rn = card.querySelector(".ap-route"); if (rn) paintRoute(rn, opts.routingOf(sessionId, id)); }
     }
@@ -1200,6 +1255,7 @@ const conv = createConversation($("log-inner"), {
   routingOf: (sid, rid) => { const a = state.approvals.find((x) => x.sessionId === sid && x.requestId === rid); return a ? a.routing || null : null; },
   cwd: () => (state.sessions.get(state.current) || {}).cwd,
   answer: (sid, rid, allow) => api("POST", `/api/sessions/${sid}/permissions/${encodeURIComponent(rid)}`, { allow }),
+  answerQuestion: (sid, rid, answers) => api("POST", `/api/sessions/${sid}/answers/${encodeURIComponent(rid)}`, { answers }),
   addRule: (sid, rule) => {
     const s = state.sessions.get(sid);
     if (!s) return Promise.reject(new Error("unknown session"));

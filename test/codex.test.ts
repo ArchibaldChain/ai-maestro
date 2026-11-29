@@ -459,8 +459,8 @@ test("codex: maestro-ai MCP injected per thread (streamable HTTP + per-session b
     const starts = t.codexCalls().filter((x) => x.method === "thread/start");
     const chatStart = starts.find((x) => x.params.config?.default_permissions === "chat_min");
     const workerStart = starts.find((x) => x.params.sandbox === "workspace-write");
-    assert.deepEqual(chatStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${ct}` } } });
-    assert.deepEqual(workerStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${wt}` } } });
+    assert.deepEqual(chatStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${ct}` }, tool_timeout_sec: 86400 } });
+    assert.deepEqual(workerStart.params.config.mcp_servers, { "maestro-ai": { url: "http://127.0.0.1:1/mcp", http_headers: { Authorization: `Bearer ${wt}` }, tool_timeout_sec: 86400 } });
     assert.ok(ct && wt && ct !== wt);
     assert.ok(!lastErr(t, c.id).includes("Isolation violated"));
     assert.match(chatStart.params.developerInstructions, /spawn_subsession/);

@@ -8,7 +8,7 @@ import { createAdapterRegistry } from "./agents/registry.ts";
 import { toolsForRole } from "./mcp.ts";
 import { createWorktree, gitToplevel, SUBSESSION_NAME } from "./worktree.ts";
 import { decide, effectiveTier, type Decision, type PolicyContext } from "./policy.ts";
-import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, ApprovalRequest, Quota, SessionSpec } from "./agents/types.ts";
+import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, ApprovalRequest, QuestionItem, Quota, SessionSpec } from "./agents/types.ts";
 import { WORKER_ROLES, type AgentKind, type EventRow, type PermissionProfile, type Role, type SessionRow, type SessionStatus, type Store, type WorkerRole } from "./db.ts";
 
 export interface PendingApproval {
@@ -22,6 +22,8 @@ export interface PendingApproval {
   ts: string;
   /** Policy decision that sent this request to the user (risk label, reasons, rule offer). */
   policy?: Decision;
+  /** M4a: set for a question to the user (ask_user MCP tool / Codex request_user_input) instead of a tool approval. */
+  question?: { items: QuestionItem[] };
   /** Step 2b: set while/after the request was routed to the chat parent (it may answer via approve_request until `deadline`). */
   routing?: { parentId: string; parentName: string; deadline: string; state: "waiting" | "escalated"; reason?: string };
 }
@@ -53,6 +55,9 @@ interface Live {
   lastActive: number;
   stopReason: StopReason | null;
 }
+
+/** Longest accepted answer to an ask_user question (characters). */
+export const MAX_ANSWER = 8000;
 
 export interface SpawnArgs { task: string; agent?: string; model?: string; name?: string; worktree?: boolean; wakeWhenDone?: boolean; workerRole?: string }
 export interface Report { status: "done" | "failed" | "blocked"; summary: string; files_changed: string[] }
@@ -125,6 +130,8 @@ export class SessionManager extends EventEmitter {
   readonly parentApprove: boolean;
   readonly parentApproveTimeoutMs: number;
   private approvalTimers = new Map<string, NodeJS.Timeout>();
+  /** Open questions (key sessionId/requestId): how the answer reaches the asker, and how it is told when it will never come. */
+  private questions = new Map<string, { answer: (answers: string[]) => void; cancel: (reason: string) => void }>();
   private readonly o: ManagerOptions;
   private shuttingDown = false;
   private pendingStarts = new Set<Promise<AgentSession>>();
@@ -533,6 +540,8 @@ export class SessionManager extends EventEmitter {
   private dropApproval(key: string): PendingApproval | undefined {
     const a = this.approvals.get(key);
     this.approvals.delete(key);
+    const q = this.questions.get(key);
+    if (q) { this.questions.delete(key); q.cancel("the session ended before the user answered"); }
     const t = this.approvalTimers.get(key);
     if (t) { clearTimeout(t); this.approvalTimers.delete(key); }
     return a;
@@ -589,6 +598,68 @@ export class SessionManager extends EventEmitter {
     if (a.policy?.tier !== "ask_parent" || a.policy.risk !== "medium") throw new Error("only medium-risk requests can be answered by a parent");
     this.finishApproval(sessionId, key, a, allow, allow ? undefined : message || `Denied by parent session ${parent.name}`,
       { trigger: "parent", by: { type: "parent", id: parent.id, name: parent.name }, note: message });
+  }
+
+  /**
+   * ask_user (M4a, design §5.5): the session asks the user. The returned promise resolves with one answer per item once the
+   * user answers (POST .../answers/<id>); it rejects when the session ends or `signal` aborts (the MCP caller went away).
+   * The session shows as awaiting_input and the question rolls up in "Needs input" like an approval; nothing is injected
+   * into any model context but the tool result.
+   */
+  askUser(sessionId: string, items: QuestionItem[], signal?: AbortSignal): Promise<string[]> {
+    const live = this.live.get(sessionId);
+    if (!live?.handle?.alive) return Promise.reject(new Error("session process is not running"));
+    if (signal?.aborted) return Promise.reject(new Error("the tool call was cancelled"));
+    return new Promise((resolve, reject) => {
+      const requestId = `q-${crypto.randomBytes(5).toString("hex")}`;
+      this.openQuestion(sessionId, live, requestId, items, { answer: resolve, cancel: (r) => reject(new Error(r)) });
+      signal?.addEventListener("abort", () => this.cancelQuestion(`${sessionId}/${requestId}`, "the tool call was cancelled"), { once: true });
+    });
+  }
+
+  private openQuestion(id: string, live: Live, requestId: string, items: QuestionItem[], waiter: { answer: (a: string[]) => void; cancel: (r: string) => void }) {
+    const key = `${id}/${requestId}`;
+    this.questions.set(key, waiter);
+    this.approvals.set(key, { sessionId: id, requestId, toolName: "ask_user", input: { questions: items }, question: { items }, agent: live.adapter.agent, ts: new Date().toISOString() });
+    this.clearIdle(live);
+    this.record(id, { kind: "approval_req", payload: { request_id: requestId, question: { items }, request: { tool_name: "ask_user", input: { questions: items } } },
+      text: `ask_user ${items.map((q) => q.text).join(" / ")}`.slice(0, 2000) });
+    this.publish({ kind: "approvals", approvals: this.listApprovals() });
+    this.setStatus(id, "awaiting_input");
+  }
+
+  /** The asker went away without an answer (MCP request aborted): close the card. A normal session exit goes through dropApproval. */
+  private cancelQuestion(key: string, reason: string) {
+    const a = this.approvals.get(key);
+    if (!a?.question || !this.questions.has(key)) return;
+    this.dropApproval(key); // calls the waiter's cancel
+    this.record(a.sessionId, { kind: "approval_resp", trigger: "system", payload: { request_id: a.requestId, tool_name: "ask_user", question: true, behavior: "cancelled", reason },
+      text: `ask_user cancelled: ${reason}` });
+    this.publish({ kind: "approvals", approvals: this.listApprovals() });
+    const live = this.live.get(a.sessionId);
+    if (live?.handle?.alive) this.setStatus(a.sessionId, this.hasApprovals(a.sessionId) ? "awaiting_input" : live.turnActive ? "running" : "idle");
+  }
+
+  /** POST /api/sessions/<id>/answers/<requestId>: one answer string per question item. */
+  answerQuestion(sessionId: string, requestId: string, answers: unknown) {
+    const key = `${sessionId}/${requestId}`;
+    const a = this.approvals.get(key);
+    const w = this.questions.get(key);
+    if (!a?.question || !w) throw new Error("no such pending question");
+    const n = a.question.items.length;
+    if (!Array.isArray(answers) || answers.length !== n || answers.some((x) => typeof x !== "string")) throw new Error(`answers must be an array of ${n} string${n === 1 ? "" : "s"}`);
+    const clean = (answers as string[]).map((x) => x.trim());
+    if (clean.some((x) => !x)) throw new Error("every question needs an answer");
+    if (clean.some((x) => x.length > MAX_ANSWER)) throw new Error(`answer too long (max ${MAX_ANSWER} characters)`);
+    this.questions.delete(key); // answered: dropApproval must not cancel it
+    try { w.answer(clean); }
+    catch (e: any) { this.questions.set(key, w); throw e; }
+    this.dropApproval(key);
+    this.record(sessionId, { kind: "approval_resp", trigger: "user", payload: { request_id: requestId, tool_name: "ask_user", question: true, behavior: "answered", answers: clean },
+      text: `answered ask_user: ${clean.join(" / ")}`.slice(0, 2000) });
+    this.publish({ kind: "approvals", approvals: this.listApprovals() });
+    const live = this.live.get(sessionId);
+    this.setStatus(sessionId, this.hasApprovals(sessionId) ? "awaiting_input" : live?.turnActive ? "running" : "idle");
   }
 
   respondApproval(sessionId: string, requestId: string, allow: boolean, message?: string) {
@@ -684,6 +755,12 @@ export class SessionManager extends EventEmitter {
         this.setStatus(id, "awaiting_input");
         return;
       }
+      case "question_req": {
+        this.openQuestion(id, live, e.requestId, e.items, {
+          answer: (answers) => { if (!live.handle?.respondQuestion) throw new Error("this agent cannot take answers"); live.handle.respondQuestion(e.requestId, answers); },
+          cancel: () => {} });
+        return;
+      }
       case "approvals_dropped": {
         let n = 0;
         for (const rid of e.requestIds) if (this.dropApproval(`${id}/${rid}`)) n++;
@@ -745,6 +822,7 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
       : "";
     return [head, roleLine, `You are a worker sub-session${parentName ? ` started by session "${parentName}"` : ""}. Work only in ${s.cwd}${s.branch ? ` (git worktree on branch ${s.branch}; commit there if useful)` : ""}.`,
       "Never run git push and never touch files outside this directory. Writes and commands may need the user's approval; wait for it. A request denied by Maestro policy is final: do not retry it another way.",
+      mcp ? `If you cannot go on without information or a decision only the user has, call ask_user (question, optional choices) and wait for the answer; do not use it for things you can find out yourself.` : "",
       mcp ? `When the task is finished, failed or blocked, call the report_result tool of the ${MCP_SERVER_NAME} MCP server once with status and a short summary: that is how your result reaches your parent.` : ""].filter(Boolean).join(" ");
   }
   if (!mcp) return `${head} Work only in ${s.cwd}.`;
@@ -753,5 +831,6 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
     `To read or change code, run commands or do other project work, delegate with the ${MCP_SERVER_NAME} tool spawn_subsession (one clear, self-contained task each; in a git project it runs in its own worktree and branch).`,
     "Set wake_when_done:true to get a short message when it finishes; otherwise check with list_children / read_session. Use send_to_session for follow-ups and stop_session to stop one.",
     "Each sub-session costs quota: do not spawn for things you can answer yourself.",
+    "To ask the user a question and wait for the answer, call ask_user (question, optional choices); use it only for decisions or facts only the user has.",
     parentApproveSec > 0 ? `A sub-session's medium-risk approval request reaches you as a message starting with "[approval request from subsession". Answer it with approve_request (allow true/false, optional message). Allow only what that sub-session's task clearly needs, deny when unsure; unanswered requests go to the user after ${Math.round(parentApproveSec)}s.` : ""].filter(Boolean).join(" ");
 }

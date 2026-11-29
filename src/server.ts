@@ -230,6 +230,13 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           catch (e: any) { throw new HttpError(409, e.message); }
           return send(res, 200, { ok: true });
         }
+        const qm = /^\/answers\/([^/]+)$/.exec(sub);
+        if (req.method === "POST" && qm) {
+          const b = await readJson(req);
+          try { manager.answerQuestion(id, decodeURIComponent(qm[1]), b.answers ?? (typeof b.answer === "string" ? [b.answer] : undefined)); }
+          catch (e: any) { throw new HttpError(409, e.message); }
+          return send(res, 200, { ok: true });
+        }
         if (req.method === "POST" && sub === "/dev-mode") {
           const b = await readJson(req);
           await manager.setDevMode(id, !!b.enabled);

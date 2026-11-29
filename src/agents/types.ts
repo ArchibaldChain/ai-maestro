@@ -75,6 +75,9 @@ export interface ApprovalHints {
   grantRoot?: string | null;
 }
 
+/** One question shown to the user (ask_user MCP tool, or an agent-native question). */
+export interface QuestionItem { id: string; text: string; choices?: string[] }
+
 export interface ApprovalDecision { allow: boolean; message?: string; updatedInput?: unknown }
 
 /** Normalized adapter output. `event` maps 1:1 onto a persisted event row (§3.1 kinds). */
@@ -88,6 +91,8 @@ export type AdapterEvent =
   | { type: "approval_req"; request: ApprovalRequest }
   /** Pending approvals that can no longer be answered (process exit, app-server restart). */
   | { type: "approvals_dropped"; requestIds: string[] }
+  /** The agent itself asks the user something (Codex item/tool/requestUserInput); answered via AgentSession.respondQuestion. */
+  | { type: "question_req"; requestId: string; items: QuestionItem[] }
   | { type: "quota"; quota: Quota; raw: unknown }
   /** One user turn finished. */
   | { type: "turn_done"; usage: UsageDelta; costDeltaUsd: number; contextTokens: number | null; isError: boolean; payload: unknown; error?: unknown }
@@ -104,6 +109,8 @@ export interface AgentSession {
   /** Begin a user turn. */
   send(text: string): void;
   respondApproval(requestId: string, d: ApprovalDecision): void;
+  /** Answer a `question_req` (one answer string per item, in order). Optional: only agents that ask natively. */
+  respondQuestion?(requestId: string, answers: string[]): void;
   /** Stop the process / unload the thread. Emits `exit` once done. */
   stop(): Promise<void>;
 }

@@ -555,3 +555,16 @@ body.modal { overflow: hidden; }
   .status-row { justify-content: center; }
   .toast { bottom: calc(120px + env(safe-area-inset-bottom)); }
 }
+
+/* ask_user / agent question card */
+.approval.askq { border-color: var(--accent); }
+.aq-item { margin-top: 10px; }
+.aq-q { font-size: 14.5px; overflow-wrap: anywhere; }
+.aq-q p { margin: 4px 0; }
+.aq-choices { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 2px; }
+.aq-choice { min-width: 0; text-align: left; overflow-wrap: anywhere; }
+textarea.aq-ans { display: block; width: 100%; margin-top: 8px; padding: 9px 11px; resize: none; border: 1px solid var(--line2); border-radius: 10px;
+  background: var(--bg); color: var(--fg); font: inherit; line-height: 1.4; }
+textarea.aq-ans:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.aq-given { margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: var(--chip); color: var(--fg2); font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval.askq.done .aq-q { color: var(--fg2); }
