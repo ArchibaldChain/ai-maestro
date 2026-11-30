@@ -25,9 +25,10 @@ const idArg = { session_id: { type: "string", description: "Sub-session id (from
 export const TOOLS: Record<string, ToolDef> = {
   spawn_subsession: {
     name: "spawn_subsession",
-    description: "Start a sub-session on a task (default worker_role worker: read/write tools in its own worktree, risky requests go to the user; reviewer: read-only; tester: reads and runs test commands, no source edits). Returns its id at once; it runs in the background. In a git project it gets its own worktree + branch by default.",
-    inputSchema: { type: "object", required: ["task"], additionalProperties: false, properties: {
-      task: { type: "string", description: "Complete instructions; this is the worker's first message" },
+    description: "Start a sub-session on a task (default worker_role worker: read/write tools in its own worktree, risky requests go to the user; reviewer: read-only; tester: reads and runs test commands, no source edits). Returns its id at once; it runs in the background. In a git project it gets its own worktree + branch by default. By default it is a task worker: it does the task, calls report_result and goes dormant. Set interactive:true when the user wants to talk with the sub-session directly (e.g. \"open a Claude and a Codex conversation\"): it stays a normal conversation the user opens in the UI and types to, it need not call report_result, and the user's own messages do not wake you (your send_to_session messages and its report_result still do). With interactive:true the task may be omitted: no first turn is run and the sub-session waits for the user's first message. A Codex interactive sub-session is still a worker-class session (sandboxed, approval cards go to the user).",
+    inputSchema: { type: "object", required: [], additionalProperties: false, properties: {
+      task: { type: "string", description: "Complete instructions; this is the worker's first message. Required unless interactive:true" },
+      interactive: { type: "boolean", description: "Conversational sub-session the user can chat with directly (default false = task worker). task becomes optional." },
       agent: { type: "string", enum: ["claude", "codex"], description: "Default: same as yours" },
       model: { type: "string", description: "Default: yours (same agent) or the agent default" },
       name: { type: "string", description: "Short unique name (letters, digits, . _ -); also the worktree/branch name" },
@@ -195,9 +196,11 @@ export class McpTools {
     args = args && typeof args === "object" ? args : {};
     switch (name) {
       case "spawn_subsession": {
-        if (typeof args.task !== "string" || !args.task.trim()) throw new ToolError("task required");
+        if (args.task != null && typeof args.task !== "string") throw new ToolError("task must be a string");
+        if (args.interactive != null && typeof args.interactive !== "boolean") throw new ToolError("interactive must be a boolean");
+        if ((typeof args.task !== "string" || !args.task.trim()) && args.interactive !== true) throw new ToolError("task required (omit it only with interactive:true)");
         try {
-          return fitResult(this.manager.spawnSubsession(caller.id, { task: args.task, agent: args.agent, model: args.model, name: args.name,
+          return fitResult(this.manager.spawnSubsession(caller.id, { task: args.task, interactive: args.interactive === true, agent: args.agent, model: args.model, name: args.name,
             worktree: args.worktree, wakeWhenDone: !!args.wake_when_done, workerRole: args.worker_role }));
         } catch (e: any) { throw new ToolError(e.message); }
       }

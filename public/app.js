@@ -675,7 +675,8 @@ function createConversation(root, opts) {
     if (p.thread) return { q: `Codex thread ${p.thread}${p.reason ? " · " + p.reason : ""}` };
     if (p.appserver) return { q: `Codex app-server ${p.appserver}${p.thread ? " · thread " + p.thread : ""}` };
     if (p.dev_mode != null) return { l: `Dev mode ${p.dev_mode ? "on" : "off"} · ${p.note}` };
-    if (p.spawned) return { l: `Started sub-session ${p.spawned.name} (${p.spawned.agent}${p.spawned.worker_role && p.spawned.worker_role !== "worker" ? " · " + p.spawned.worker_role : ""}${p.spawned.branch ? " · " + p.spawned.branch : ""}${p.spawned.wake_when_done ? " · wakes this session when done" : ""})` };
+    if (p.spawned) return { l: `Started sub-session ${p.spawned.name} (${p.spawned.agent}${p.spawned.worker_role && p.spawned.worker_role !== "worker" ? " · " + p.spawned.worker_role : ""}${p.spawned.branch ? " · " + p.spawned.branch : ""}${p.spawned.interactive ? " · interactive" : ""}${p.spawned.wake_when_done ? " · wakes this session when done" : ""})` };
+    if (p.interactive_start) return { l: "Interactive sub-session: no first turn, send it a message to start the conversation" };
     if (p.approval_routed) return { l: `${p.approval_routed.tool_name} request sent to parent session ${p.approval_routed.parent} (answers within ${p.approval_routed.timeout_s}s, else it asks you)` };
     if (p.approval_escalated) return { l: `Parent session ${p.approval_escalated.parent} did not answer (${p.approval_escalated.reason}): ${p.approval_escalated.tool_name} now needs you` };
     if (p.approval_route_failed) return { q: `Could not send the request to the parent session: ${p.approval_route_failed.error}` };
@@ -1034,7 +1035,7 @@ function sessionRow(s, waiting, o = {}) {
   const t = el("span", "sb-title", s.name);
   b.append(t);
   if (s.agent === "codex") b.append(el("span", "sb-tag", "codex"));
-  if (o.depth && s.role === "worker") { const wr = workerRole(s); b.append(el("span", "sb-tag" + (wr !== "worker" ? " role-" + wr : ""), s.branch ? wr + " · " + s.branch.replace(/^maestro\//, "") : wr)); }
+  if (o.depth && s.role === "worker") { const wr = workerRole(s); b.append(el("span", "sb-tag" + (wr !== "worker" ? " role-" + wr : ""), (s.interactive ? "chat · " : "") + (s.branch ? wr + " · " + s.branch.replace(/^maestro\//, "") : wr))); }
   if (o.collapsed && o.kids && o.kids.length) {
     const parts = [];
     if (o.rollup > 0) parts.push(`${o.rollup} need input`);
@@ -1053,7 +1054,7 @@ function sessionRow(s, waiting, o = {}) {
   return li;
 }
 function workerRole(s) { return s.worker_role || (s.toolset && s.toolset.worker_role) || "worker"; }
-function roleLabel(s) { return s.role === "worker" ? workerRole(s) : s.role === "maestro" ? "maestro" : s.dev_mode ? "chat · dev" : "chat"; }
+function roleLabel(s) { return s.role === "worker" ? workerRole(s) + (s.interactive ? " · interactive" : "") : s.role === "maestro" ? "maestro" : s.dev_mode ? "chat · dev" : "chat"; }
 function renderSessions() {
   const { waiting, pwaiting } = waitSets();
   const all = [...state.sessions.values()];
@@ -1364,7 +1365,7 @@ function renderHead() {
   kv(env, "Project", s.project_name);
   kv(env, "Agent", AGENT_LABEL[s.agent] || s.agent);
   kv(env, "Model", s.model || "default");
-  kv(env, "Role", (t.role || s.role) === "worker" ? `worker · ${workerRole(s)}` : t.role || s.role);
+  kv(env, "Role", (t.role || s.role) === "worker" ? `worker · ${workerRole(s)}${s.interactive ? " · interactive" : ""}` : t.role || s.role);
   kv(env, "Profile", t.profile);
   if ((t.role || s.role) === "chat") kv(env, "Dev mode", t.dev_mode ? "on" : "off");
   if (t.sandbox) { kv(env, "Sandbox", t.sandbox); kv(env, "Approvals", t.approval_policy || "?"); }

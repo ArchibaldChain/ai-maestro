@@ -46,6 +46,7 @@ export interface SessionRow {
   report: string | null; // JSON: latest report_result of a worker sub-session (schema v3)
   branch: string | null; // git branch of the sub-session worktree (schema v3)
   worker_role: WorkerRole | null; // schema v5; NULL = plain worker (also every worker row from before v5)
+  interactive: number; // schema v6; 1 = conversational sub-session (spawn_subsession interactive:true)
 }
 
 export interface ProjectRow { id: string; name: string; path: string; trusted: number; created_at: string; node_id: string }
@@ -93,7 +94,7 @@ export class Store {
 
   createSession(s: { cwd: string; name: string; model?: string | null; devMode: boolean; parentSessionId?: string | null;
     agent?: AgentKind; role?: Role; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null;
-    createdBy?: string; workerRole?: WorkerRole | null; continuedFrom?: string | null }): SessionRow {
+    createdBy?: string; workerRole?: WorkerRole | null; continuedFrom?: string | null; interactive?: boolean }): SessionRow {
     const id = crypto.randomUUID();
     const projectId = s.projectId ?? this.ensureProject(s.cwd);
     const t = now();
@@ -101,11 +102,11 @@ export class Store {
     const devMode = role === "chat" && s.devMode;
     const profile: PermissionProfile = role === "worker" ? "worker" : devMode ? "dev" : "chat"; // maestro = chat profile (no file tools)
     this.db.prepare(`INSERT INTO session (id, project_id, name, agent, model, native_id, parent_session_id, role,
-      permission_profile, dev_mode, cwd, worktree, branch, status, wake_when_done, created_by, created_at, updated_at, node_id, worker_role, continued_from)
-      VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,'idle',?,?,?,?,'local',?,?)`)
+      permission_profile, dev_mode, cwd, worktree, branch, status, wake_when_done, created_by, created_at, updated_at, node_id, worker_role, continued_from, interactive)
+      VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,'idle',?,?,?,?,'local',?,?,?)`)
       .run(id, projectId, s.name, s.agent ?? "claude", s.model ?? null, s.parentSessionId ?? null, role,
         profile, devMode ? 1 : 0, path.resolve(s.cwd), s.worktree ?? null, s.branch ?? null, s.wakeWhenDone ? 1 : 0,
-        s.createdBy ?? "user", t, t, role === "worker" ? s.workerRole ?? null : null, s.continuedFrom ?? null);
+        s.createdBy ?? "user", t, t, role === "worker" ? s.workerRole ?? null : null, s.continuedFrom ?? null, role === "worker" && s.interactive ? 1 : 0);
     return this.getSession(id)!;
   }
 

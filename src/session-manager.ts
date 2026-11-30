@@ -50,6 +50,9 @@ interface Live {
   /** wake_when_done notice already sent for the current turn (avoid a second one from exit after turn_done). */
   notified: boolean;
   turnActive: boolean;
+  /** Trigger of the message that started the current turn, and whether report_result was called during it (interactive children: see turn_done). */
+  turnTrigger: string;
+  reported: boolean;
   raw: fs.WriteStream | null;
   idleTimer: NodeJS.Timeout | null;
   lastActive: number;
@@ -61,7 +64,7 @@ export const MAX_ANSWER = 8000;
 
 export const MAESTRO_PROJECT = "_maestro";
 
-export interface SpawnArgs { task: string; agent?: string; model?: string; name?: string; worktree?: boolean; wakeWhenDone?: boolean; workerRole?: string }
+export interface SpawnArgs { /** Required unless interactive: an interactive child without a task starts no turn and waits for the first message. */ task?: string; agent?: string; model?: string; name?: string; worktree?: boolean; wakeWhenDone?: boolean; workerRole?: string; interactive?: boolean }
 export interface Report { status: "done" | "failed" | "blocked"; summary: string; files_changed: string[] }
 
 /** G7: wake_when_done notice <= ~500 chars; summary part <= 400. */
@@ -189,7 +192,7 @@ export class SessionManager extends EventEmitter {
    */
   createSession(p: { cwd: string; name?: string; model?: string; devMode?: boolean; agent?: string; role?: string;
     parentSessionId?: string; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null; createdBy?: string;
-    workerRole?: WorkerRole | null; allowMaestro?: boolean; continuedFrom?: string | null }): SessionRow {
+    workerRole?: WorkerRole | null; allowMaestro?: boolean; continuedFrom?: string | null; interactive?: boolean }): SessionRow {
     const agent = (p.agent || "claude") as AgentKind;
     const adapter = this.adapterFor(agent);
     const role = (p.role || "chat") as Role;
@@ -202,7 +205,7 @@ export class SessionManager extends EventEmitter {
     const model = p.model || this.o.defaultModels?.[agent] || (agent === "claude" ? this.o.defaultModel : undefined);
     const s = this.o.store.createSession({ cwd, name: p.name || path.basename(cwd), model, devMode, agent, role,
       parentSessionId: p.parentSessionId ?? null, projectId: p.projectId, wakeWhenDone: p.wakeWhenDone, worktree: p.worktree ?? null,
-      branch: p.branch ?? null, createdBy: p.createdBy, workerRole: role === "worker" ? p.workerRole ?? "worker" : null, continuedFrom: p.continuedFrom ?? null });
+      branch: p.branch ?? null, createdBy: p.createdBy, workerRole: role === "worker" ? p.workerRole ?? "worker" : null, continuedFrom: p.continuedFrom ?? null, interactive: !!p.interactive });
     this.publish({ kind: "session", session: s });
     return s;
   }
@@ -285,6 +288,9 @@ export class SessionManager extends EventEmitter {
     if (live.length >= this.maxChildren) {
       throw new Error(`too many live sub-sessions (${live.length}/${this.maxChildren}, MAESTRO_MAX_CHILDREN); stop_session finished ones first`);
     }
+    const interactive = !!a.interactive;
+    const task = typeof a.task === "string" ? a.task.trim() : "";
+    if (!task && !interactive) throw new Error("task required (only an interactive sub-session may be started without one)");
     const workerRole = (a.workerRole ?? "worker") as WorkerRole;
     if (!WORKER_ROLES.includes(workerRole)) throw new Error(`invalid worker_role '${a.workerRole}' (use ${WORKER_ROLES.join(", ")})`);
     const agent = (a.agent || caller.agent) as AgentKind;
@@ -305,12 +311,14 @@ export class SessionManager extends EventEmitter {
     const wt = useWt ? createWorktree(project.path, name) : null; // throws a clean error on collisions
     const s = this.createSession({ cwd: wt?.cwd ?? project.path, name, model, agent, role: "worker", parentSessionId: caller.id,
       projectId: project.id, wakeWhenDone: !!a.wakeWhenDone, worktree: wt?.path ?? null, branch: wt?.branch ?? null,
-      createdBy: `session:${caller.id}`, workerRole });
+      createdBy: `session:${caller.id}`, workerRole, interactive });
     this.record(caller.id, { kind: "status", payload: { spawned: { id: s.id, name, agent, model: s.model, worker_role: workerRole, worktree: wt?.path ?? null, branch: wt?.branch ?? null,
-      wake_when_done: !!a.wakeWhenDone } } });
-    this.sendMessage(s.id, a.task, "tool:spawn_subsession");
+      wake_when_done: !!a.wakeWhenDone, ...(interactive ? { interactive: true } : {}) } } });
+    if (task) this.sendMessage(s.id, a.task!, "tool:spawn_subsession");
+    else this.record(s.id, { kind: "status", payload: { interactive_start: true, note: "interactive sub-session: no first turn, waiting for a message" } });
     const st = this.o.store.getSession(s.id)!;
-    return { session_id: s.id, name, agent, model: st.model, worker_role: workerRole, status: st.status === "queued" ? "queued" : "started", cwd: st.cwd,
+    return { session_id: s.id, name, agent, model: st.model, worker_role: workerRole, ...(interactive ? { interactive: true } : {}),
+      status: !task ? "idle" : st.status === "queued" ? "queued" : "started", cwd: st.cwd,
       worktree: wt?.path ?? null, branch: wt?.branch ?? null,
       ...(a.worktree === true && !isGit ? { note: "project is not a git repository: running in the project dir" } : {}),
       ...(wt ? { note: `worktree from HEAD ${wt.base.slice(0, 10)}; uncommitted changes of the main tree are not in it` } : {}) };
@@ -322,7 +330,7 @@ export class SessionManager extends EventEmitter {
     this.record(id, { kind: "status", trigger: "tool:report_result", payload: { report: r }, text: `report ${r.status}: ${r.summary}`.slice(0, 2000) });
     this.publish({ kind: "session", session: this.o.store.getSession(id)! });
     const live = this.live.get(id);
-    if (live) live.notified = false; // the notice for this turn should carry the report
+    if (live) { live.notified = false; live.reported = true; } // the notice for this turn should carry the report
   }
 
   /** MCP identity: session row for a live per-session token, else null. */
@@ -432,7 +440,7 @@ export class SessionManager extends EventEmitter {
     if (s.status === "archived") throw new Error("session archived");
     let live = this.live.get(id);
     if (!live) {
-      live = { adapter: this.adapterFor(s.agent), handle: null, starting: false, queue: [], notified: false, turnActive: false, raw: null,
+      live = { adapter: this.adapterFor(s.agent), handle: null, starting: false, queue: [], notified: false, turnActive: false, turnTrigger: "user", reported: false, raw: null,
         idleTimer: null, lastActive: Date.now(), stopReason: null };
       this.live.set(id, live);
     }
@@ -534,6 +542,8 @@ export class SessionManager extends EventEmitter {
     const { text, trigger } = live.queue.shift()!;
     live.turnActive = true;
     live.notified = false;
+    live.turnTrigger = trigger;
+    live.reported = false;
     live.lastActive = Date.now();
     this.clearIdle(live);
     this.record(id, { kind: "user_msg", trigger, payload: { text }, text });
@@ -845,7 +855,11 @@ export class SessionManager extends EventEmitter {
         live.turnActive = false;
         live.lastActive = Date.now();
         this.setStatus(id, this.hasApprovals(id) ? "awaiting_input" : e.isError ? "error" : "idle");
-        if (!live.queue.length && !this.hasApprovals(id) && !live.notified) { live.notified = true; this.notifyParent(id, e.isError ? "error" : "done"); }
+        if (!live.queue.length && !this.hasApprovals(id) && !live.notified) {
+          live.notified = true;
+          // an interactive child answering the user directly does not wake the parent (unless it reported or failed)
+          if (!(s.interactive && live.turnTrigger === "user" && !live.reported && !e.isError)) this.notifyParent(id, e.isError ? "error" : "done");
+        }
         this.pump(id, live);
         this.armIdle(id, live);
         if (this.waitlist.length) this.evictIdle(); // this session may now be idle and give its slot away
@@ -875,7 +889,7 @@ export class SessionManager extends EventEmitter {
 }
 
 /** Short per-role instructions (G5: <= 2K chars; asserted in tests). */
-export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | "cwd" | "branch"> & { worker_role?: WorkerRole | null }, profile: PermissionProfile, mcp: boolean, parentName: string | null, parentApproveSec = 0): string {
+export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | "cwd" | "branch"> & { worker_role?: WorkerRole | null; interactive?: number }, profile: PermissionProfile, mcp: boolean, parentName: string | null, parentApproveSec = 0): string {
   const head = `You are running inside Maestro session "${s.name}" (agent ${s.agent}, role ${s.role}, profile ${profile}).`;
   if (s.role === "worker") {
     const roleLine = s.worker_role === "reviewer" ? "Your worker role is reviewer: read-only. Review only the task and the branch/diff you were given; you have no information about the author's reasoning and must not ask for it. You cannot edit files; Bash is limited to read-only commands (git diff/log/show, ls, cat, grep) and anything else is denied. Report findings with severity and file:line."
@@ -884,7 +898,9 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
     return [head, roleLine, `You are a worker sub-session${parentName ? ` started by session "${parentName}"` : ""}. Work only in ${s.cwd}${s.branch ? ` (git worktree on branch ${s.branch}; commit there if useful)` : ""}.`,
       "Never run git push and never touch files outside this directory. Writes and commands may need the user's approval; wait for it. A request denied by Maestro policy is final: do not retry it another way.",
       mcp ? `If you cannot go on without information or a decision only the user has, call ask_user (question, optional choices) and wait for the answer; do not use it for things you can find out yourself.` : "",
-      mcp ? `When the task is finished, failed or blocked, call the report_result tool of the ${MCP_SERVER_NAME} MCP server once with status and a short summary: that is how your result reaches your parent.` : ""].filter(Boolean).join(" ");
+      s.interactive ? "You are an interactive sub-session: a normal conversation. The user may talk to you directly at any time; answer them like a chat assistant. You do not need to finish with a report. Messages that start a turn without the user typing them come from your parent session."
+        + (mcp ? ` Call report_result (once, status and short summary) only when your parent asked for a result or you finish a task it gave you.` : "")
+      : mcp ? `When the task is finished, failed or blocked, call the report_result tool of the ${MCP_SERVER_NAME} MCP server once with status and a short summary: that is how your result reaches your parent.` : ""].filter(Boolean).join(" ");
   }
   if (s.role === "maestro") {
     return [head, "You are the Maestro: a cross-project coordinator. You have no file, shell or code tools and no subagents; you act only through the maestro-ai tools.",
@@ -897,7 +913,7 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
       : s.agent === "codex" ? "Your shell runs in a sandbox that sees only minimal system files: not the project, not the home directory, no network; nothing it writes is kept; approval requests are declined." : "You have no file or shell tools.",
     `To read or change code, run commands or do other project work, delegate with the ${MCP_SERVER_NAME} tool spawn_subsession (one clear, self-contained task each; in a git project it runs in its own worktree and branch).`,
     "Set wake_when_done:true to get a short message when it finishes; otherwise check with list_children / read_session. Use send_to_session for follow-ups and stop_session to stop one.",
-    "Each sub-session costs quota: do not spawn for things you can answer yourself.",
+    "If the user wants to talk with a sub-session directly (e.g. \"open a Claude and a Codex conversation\"), spawn it with interactive:true (task optional). Each sub-session costs quota: do not spawn for things you can answer yourself.",
     "To ask the user a question and wait for the answer, call ask_user (question, optional choices); use it only for decisions or facts only the user has.",
     parentApproveSec > 0 ? `A sub-session's medium-risk approval request reaches you as a message starting with "[approval request from subsession". Answer it with approve_request (allow true/false, optional message). Allow only what that sub-session's task clearly needs, deny when unsure; unanswered requests go to the user after ${Math.round(parentApproveSec)}s.` : ""].filter(Boolean).join(" ");
 }

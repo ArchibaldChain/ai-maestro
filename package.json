@@ -15,6 +15,7 @@
     "e2e:codex": "node scripts/e2e-codex-real.ts",
     "e2e:codex-chat": "node scripts/e2e-codex-chat-real.ts",
     "e2e:subsession": "node scripts/e2e-subsession-real.ts",
+    "e2e:interactive": "node scripts/e2e-interactive-real.ts",
     "e2e:codex-chat-leak": "node scripts/e2e-codex-chat-leak.ts",
     "e2e:policy": "node scripts/e2e-policy-real.ts",
     "e2e:roles": "node scripts/e2e-roles-real.ts",

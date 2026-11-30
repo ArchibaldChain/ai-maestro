@@ -188,6 +188,13 @@ CREATE INDEX allow_rule_project ON allow_rule(project);`);
     name: "session.worker_role (M3 worker identities)",
     up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN worker_role TEXT;`); },
   },
+  {
+    // Interactive sub-sessions (design §5.7): spawn_subsession interactive:true makes the child a conversation the user can
+    // talk to directly (no report_result needed; the user's own messages do not wake the parent). Plain ADD COLUMN; 0 = task worker.
+    version: 6,
+    name: "session.interactive (conversational sub-sessions)",
+    up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0;`); },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;
