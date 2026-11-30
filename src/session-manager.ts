@@ -96,12 +96,12 @@ export interface ManagerOptions {
   home?: string;
   /** Global default (MAESTRO_PARENT_APPROVE, backwards compatible): new worker sessions start in `auto` mode instead of `default`. The per-session mode always wins (design §6.6). */
   parentApprove?: boolean;
+  /** MAESTRO_CLAUDE_SANDBOX (default off): Claude worker sessions run Bash in Claude Code's own sandbox (only used when `adapters` is not given). */
+  claudeSandbox?: { enabled: boolean; denyRead?: string[]; allowRead?: string[] };
   /** How long the parent has to answer before the request falls back to the user card. Default 120 s. */
   parentApproveTimeoutMs?: number;
 }
 
-  /** MAESTRO_CLAUDE_SANDBOX (default off): Claude worker sessions run Bash in Claude Code's own sandbox (only used when `adapters` is not given). */
-  claudeSandbox?: { enabled: boolean; denyRead?: string[]; allowRead?: string[] };
 function sumUsage(prev: any, u: any, costDelta: number) {
   const p = prev ?? { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
     turns: 0, est_cost_usd_list: 0 };
