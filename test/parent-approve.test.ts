@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Store } from "../src/db.ts";
 import { instructionsFor, SessionManager, type LiveMessage, type PendingApproval } from "../src/session-manager.ts";
 import { createHandler } from "../src/server.ts";
-import { CHAT_TOOLS, CHAT_TOOLS_PARENT_APPROVE } from "../src/mcp.ts";
+import { CHAT_TOOLS } from "../src/mcp.ts";
 import { decide, routeToParent, type PolicyContext } from "../src/policy.ts";
 import { loadConfig } from "../src/config.ts";
 
@@ -81,7 +81,7 @@ test("config: parent approval is off by default; MAESTRO_PARENT_APPROVE enables 
   assert.ok(instructionsFor({ name: "b", agent: "claude", role: "chat", cwd: "/p".repeat(100), branch: null }, "chat", true, null, 120).length <= 2000);
 });
 
-test("default (off): medium request is a normal user card, parent has no approve_request tool and is not messaged", async () => {
+test("default mode: medium request is a normal user card, the parent is not messaged and approve_request refuses a child that is not in auto mode", async () => {
   const t = await setup();
   try {
     t.manager.sendMessage(t.boss.id, "MCPLIST");
@@ -92,7 +92,7 @@ test("default (off): medium request is a normal user card, parent has no approve
     assert.equal(a.routing, undefined); assert.equal(a.policy!.tier, "ask_user");
     assert.ok(!t.events(t.boss.id).some((e) => e.trigger === "approval-request"));
     t.manager.sendMessage(t.boss.id, t.call("approve_request", { session_id: wid, request_id: a.requestId, allow: true }));
-    await t.reply(t.boss.id, /^mcp approve_request: ERROR .*not available/);
+    await t.reply(t.boss.id, /^mcp approve_request: ERROR .*not in auto mode/);
     t.manager.respondApproval(wid, a.requestId, true);
     await t.reply(wid, /^bash: allowed$/);
     assert.equal(t.events(wid).filter((e) => e.kind === "approval_resp").at(-1)!.trigger, "user");
@@ -103,7 +103,7 @@ test("parent approves / denies a medium request; high risk and always-deny never
   const t = await setup({ parentApprove: true, parentApproveTimeoutMs: 60_000 });
   try {
     t.manager.sendMessage(t.boss.id, "MCPLIST");
-    await t.reply(t.boss.id, new RegExp(`^tools: ${CHAT_TOOLS_PARENT_APPROVE.join(",")}$`));
+    await t.reply(t.boss.id, new RegExp(`^tools: ${CHAT_TOOLS.join(",")}$`));
     const wid = await t.spawn("BASH{npm test}", "w1");
     await t.next((m) => m.kind === "approvals" && m.approvals.some((a) => a.sessionId === wid));
     let a = t.pending(wid)[0];

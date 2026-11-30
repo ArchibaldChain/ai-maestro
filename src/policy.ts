@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { MCP_SERVER_NAME } from "./config.ts";
 
 /**
  * Deterministic approval policy (design §6.6, §6.7 steps 1-2; M3 step 2a). Every approval request of a worker or
@@ -13,6 +14,19 @@ import path from "node:path";
  *              High risk and deny are never routed. Without ctx.parentApprove (default) it is never produced.
  *  deny      - answered at once with a reason, recorded, no card
  */
+/**
+ * Per-session permission mode (design §6.6, change log 二十七). There is deliberately NO bypass / full-access mode.
+ *  manual       every request becomes a user card (always-deny paths and role denials stay denied); no auto-allow tier
+ *  default      the policy below
+ *  auto         default + medium-risk requests of a worker go to its chat parent first (step 2b), user card on timeout
+ *  accept_edits default + edits inside the worktree are accepted without a card (commands unchanged)
+ *  plan         CLI-native plan mode (Claude set_permission_mode, Codex plan collaboration mode); NOT a security boundary,
+ *               the policy decisions are the default ones
+ */
+export type PermissionMode = "manual" | "default" | "auto" | "accept_edits" | "plan";
+export const PERMISSION_MODES: PermissionMode[] = ["manual", "default", "auto", "accept_edits", "plan"];
+export const isPermissionMode = (x: unknown): x is PermissionMode => typeof x === "string" && (PERMISSION_MODES as string[]).includes(x);
+
 export type Tier = "allow" | "ask_parent" | "ask_user" | "deny";
 export type Risk = "low" | "medium" | "high";
 export type RuleKind = "bash_exact" | "bash_prefix";
@@ -42,8 +56,10 @@ export interface PolicyContext {
   dataDir: string;
   /** Allow rules of the session's project. Only ever applied to medium-risk clean Bash commands. */
   rules?: AllowRule[];
-  /** Step 2b: the session has a chat parent that may answer medium-risk requests (set by the manager when enabled). */
+  /** Step 2b: the session is in auto mode and has a chat parent that may answer medium-risk requests (set by the manager). */
   parentApprove?: boolean;
+  /** The session's permission mode (default 'default'). */
+  mode?: PermissionMode;
 }
 
 export interface PolicyRequest {
@@ -806,6 +822,7 @@ export function unwrapCodexCommand(command: unknown): string {
  * Codex commands never route (an accepted Codex command runs outside the sandbox, J.4). high / deny / allow are untouched.
  */
 export function routeToParent(ctx: PolicyContext, d: Decision): Decision {
+  if (ctx.mode === "manual") return d;
   if (!ctx.parentApprove || ctx.role !== "worker" || ctx.profile !== "worker") return d;
   if (d.tier !== "ask_user" || d.risk !== "medium") return d;
   if (d.kind === "other") return d;
@@ -833,8 +850,28 @@ export function restrictForRole(ctx: PolicyContext, req: PolicyRequest, d: Decis
   return d;
 }
 
+const EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "file_change"]);
+
+/**
+ * Permission mode, applied after the role restriction and before routing. Only manual can turn an allow into a card and
+ * only accept_edits can turn a card into an allow; deny is never touched and high risk is never auto-allowed.
+ */
+export function applyMode(ctx: PolicyContext, req: PolicyRequest, d: Decision): Decision {
+  if (d.tier === "deny" || ctx.profile === "chat") return d;
+  if (ctx.mode === "manual" && d.tier === "allow") {
+    return { ...d, tier: "ask_user", rule: undefined, reasons: [...d.reasons, "manual mode: every request asks you"] };
+  }
+  if (ctx.mode === "accept_edits" && d.tier === "ask_user" && d.risk !== "high" && EDIT_TOOLS.has(req.tool)) {
+    const ps = d.paths ?? [];
+    if (ps.length && ps.every((x) => x.zone === "worktree") && !(req.tool === "file_change" && req.grantRoot)) {
+      return { ...d, tier: "allow", risk: "low", reasons: ["accept-edits mode: edit inside the worktree", ...d.reasons.filter((r) => !r.startsWith("Claude flagged it"))] };
+    }
+  }
+  return d;
+}
+
 export function decide(ctx: PolicyContext, req: PolicyRequest): Decision {
-  return routeToParent(ctx, restrictForRole(ctx, req, decideBase(ctx, req)));
+  return routeToParent(ctx, applyMode(ctx, req, restrictForRole(ctx, req, decideBase(ctx, req))));
 }
 
 function decideBase(ctx: PolicyContext, req: PolicyRequest): Decision {
@@ -873,6 +910,9 @@ function decideBase(ctx: PolicyContext, req: PolicyRequest): Decision {
   }
   if (tool === "WebFetch" || tool === "WebSearch") return { tier: "ask_user", risk: "high", kind: "other", reasons: ["uses the network"], summary: tool };
   if (tool === "ExitPlanMode") return { tier: "ask_user", risk: "low", kind: "other", reasons: ["plan approval"], summary: "Approve plan" };
+  // Our own MCP tools are pre-approved with --allowedTools, but the CLI sends them as requests anyway in plan mode (OBSERVED, m0-results P);
+  // what each role may call is limited server-side by the per-session token.
+  if (tool.startsWith(`mcp__${MCP_SERVER_NAME}__`)) return { tier: "allow", risk: "low", kind: "other", reasons: ["Maestro's own MCP tool"], summary: tool };
   if (tool.startsWith("mcp__")) return { tier: "ask_user", risk: "medium", kind: "other", reasons: [`MCP tool ${tool} is not pre-approved`], summary: tool };
   return { tier: "ask_user", risk: "medium", kind: "other", reasons: [`no rule for tool ${tool}`], summary: tool };
 }

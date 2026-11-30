@@ -258,6 +258,12 @@ body.sb-collapsed #open-sidebar { display: inline-flex; }
 .chip .ic { width: 15px; height: 15px; color: var(--muted); }
 .chip-chev { width: 13px !important; height: 13px !important; margin-left: -2px; }
 .chip.sel select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; appearance: none; border: 0; }
+.sess-chips { flex: 1 1 auto; margin-left: 2px; flex-wrap: nowrap; min-width: 0; }
+.sess-chips .chip { max-width: 150px; flex: 0 1 auto; }
+.sess-chips .chip[hidden], .comp-bar .chip[hidden] { display: none; }
+.mode-badge { flex: none; font-size: 11px; line-height: 18px; padding: 0 8px; border-radius: 999px; background: var(--chip); color: var(--muted); white-space: nowrap; }
+.mode-badge.m-manual { background: var(--accent-soft, var(--chip)); color: var(--accent); }
+.mode-badge.m-plan { background: var(--accent-soft, var(--chip)); color: var(--fg2); }
 .chip.need { border-style: dashed; border-color: var(--accent); color: var(--accent); }
 .chip.need .ic { color: var(--accent); }
 .chip.set { color: var(--fg); }
@@ -533,9 +539,11 @@ body.modal { overflow: hidden; }
   input:not([type=checkbox]), textarea, select, .composer textarea { font-size: 16px; }
   .menu button { min-height: 44px; }
   .btn { min-height: 44px; }
-  .ibtn.round { width: 40px; height: 40px; }
-  .send { width: 40px; height: 40px; }
-  .chip { height: 40px; }
+  .ibtn.round { width: 44px; height: 44px; }
+  .send { width: 44px; height: 44px; }
+  .chip { height: 44px; }
+  .sess-chips .chip { max-width: 112px; padding: 0 8px; gap: 4px; }
+  .sess-chips .chip-chev, .sess-chips .chip > .ic:first-child { display: none; }
   .composer { border-radius: 18px; padding: 10px 8px 8px 14px; }
   .composer.col { padding: 10px 8px 8px 14px; }
   .hero h1 { font-size: 26px; }

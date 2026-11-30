@@ -8,7 +8,7 @@ import { tokenEquals } from "./net.ts";
 import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
 import { ModelCatalog } from "./models.ts";
 import { buildBrief } from "./handoff.ts";
-import { canonicalRulePattern } from "./policy.ts";
+import { canonicalRulePattern, isPermissionMode, PERMISSION_MODES } from "./policy.ts";
 import type { Store } from "./db.ts";
 import type { LiveMessage, SessionManager } from "./session-manager.ts";
 
@@ -177,8 +177,12 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         const model = typeof b.model === "string" ? b.model.trim() : undefined;
         const bad = await models.validate(b.agent ?? "claude", model);
         if (bad) throw new HttpError(400, bad);
+        const effort = typeof b.effort === "string" && b.effort.trim() ? b.effort.trim() : undefined;
+        const badEffort = await models.validateEffort(b.agent ?? "claude", model, effort);
+        if (badEffort) throw new HttpError(400, badEffort);
+        if (b.permission_mode != null && !isPermissionMode(b.permission_mode)) throw new HttpError(400, `invalid permission_mode (use ${PERMISSION_MODES.join(", ")})`);
         let s;
-        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: "chat" }); }
+        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: "chat", effort, permissionMode: b.permission_mode ?? undefined }); }
         catch (e: any) { throw new HttpError(400, e.message); }
         return send(res, 201, sessionView(s.id));
       }
@@ -231,6 +235,24 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         const id = m[1], sub = m[2] ?? "";
         if (req.method === "GET" && sub === "") return send(res, 200, sessionView(id));
         sessionView(id); // 404 check
+        // Permission mode / effort: UI token only (MCP session tokens are rejected by the /api auth above), user decisions.
+        if ((req.method === "PATCH" && sub === "") || (req.method === "POST" && (sub === "/mode" || sub === "/effort"))) {
+          const b = await readJson(req);
+          const wantMode = sub === "/mode" ? b.mode : b.permission_mode;
+          const wantEffort = sub === "/effort" ? b.effort : b.effort;
+          if (wantMode === undefined && wantEffort === undefined) throw new HttpError(400, "permission_mode or effort required");
+          if (wantMode !== undefined) {
+            try { await manager.setPermissionMode(id, wantMode); } catch (e: any) { throw new HttpError(400, e.message); }
+          }
+          if (wantEffort !== undefined) {
+            if (wantEffort !== null && typeof wantEffort !== "string") throw new HttpError(400, "effort must be a string or null");
+            const s0 = store.getSession(id)!;
+            const bad = await models.validateEffort(s0.agent, s0.model ?? undefined, wantEffort || undefined);
+            if (bad) throw new HttpError(400, bad);
+            try { await manager.setEffort(id, wantEffort ? String(wantEffort).trim() : null); } catch (e: any) { throw new HttpError(400, e.message); }
+          }
+          return send(res, 200, sessionView(id));
+        }
         if (req.method === "GET" && sub === "/events") {
           return send(res, 200, store.eventsAfter(Number(url.searchParams.get("after") ?? 0), id));
         }

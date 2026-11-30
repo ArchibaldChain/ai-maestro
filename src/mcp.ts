@@ -61,7 +61,7 @@ export const TOOLS: Record<string, ToolDef> = {
   },
   approve_request: {
     name: "approve_request",
-    description: "Answer an approval request of one of your sub-sessions that was sent to you as a message starting with '[approval request from subsession ...]'. Only medium-risk requests are ever sent to you. Allow only what the task clearly needs; deny when unsure (the user is asked if you do not answer in time).",
+    description: "Answer an approval request of one of your sub-sessions that was sent to you as a message starting with '[approval request from subsession ...]'. Only medium-risk requests of sub-sessions in auto permission mode are ever sent to you. Allow only what the task clearly needs; deny when unsure (the user is asked if you do not answer in time).",
     inputSchema: { type: "object", required: ["session_id", "request_id", "allow"], additionalProperties: false, properties: {
       ...idArg, request_id: { type: "string", description: "request_id from the notice" }, allow: { type: "boolean" },
       message: { type: "string", description: "Optional: shown to the sub-session when you deny (say what to do instead)" } } },
@@ -118,16 +118,18 @@ export const TOOLS: Record<string, ToolDef> = {
   },
 };
 
-export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "search_history", "ask_user"];
-/** Chat tools when parent approval is enabled (MAESTRO_PARENT_APPROVE): the same plus approve_request. */
-export const CHAT_TOOLS_PARENT_APPROVE = [...CHAT_TOOLS, "approve_request"];
+/**
+ * approve_request is always in a chat session's tool set: the set is fixed when the process / thread starts and a child can be switched
+ * to auto mode at any time (design §6.6, 二十七). It only works for children whose permission mode is auto (checked per call).
+ */
+export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "search_history", "ask_user", "approve_request"];
 /** Design §5.5 gives workers only report_result; it is silent on workers spawning, so they cannot (no nested spawn in M3 step 1). */
 export const WORKER_TOOLS = ["report_result", "ask_user"];
 /** Maestro role (M4b): coordination tools only; read_session / send_to_session reach only sessions it started (its descendants). */
 export const MAESTRO_TOOLS = ["list_sessions", "list_projects", "start_session", "get_quota", "read_session", "send_to_session", "ask_user"];
 
-export function toolsForRole(role: Role, parentApprove = false): string[] {
-  if (role === "chat") return parentApprove ? CHAT_TOOLS_PARENT_APPROVE : CHAT_TOOLS;
+export function toolsForRole(role: Role, _legacyParentApprove = false): string[] {
+  if (role === "chat") return CHAT_TOOLS;
   if (role === "worker") return WORKER_TOOLS;
   return MAESTRO_TOOLS;
 }
@@ -173,7 +175,7 @@ export class McpTools {
   private readonly manager: SessionManager;
   constructor(d: McpDeps) { this.store = d.store; this.manager = d.manager; }
 
-  list(caller: SessionRow): ToolDef[] { return toolsForRole(caller.role, this.manager.parentApprove).map((n) => TOOLS[n]); }
+  list(caller: SessionRow): ToolDef[] { return toolsForRole(caller.role).map((n) => TOOLS[n]); }
 
   private target(caller: SessionRow, id: unknown): SessionRow {
     if (typeof id !== "string" || !id) throw new ToolError("session_id required");
@@ -192,7 +194,7 @@ export class McpTools {
   }
 
   async call(caller: SessionRow, name: string, args: any, signal?: AbortSignal): Promise<string> {
-    if (!toolsForRole(caller.role, this.manager.parentApprove).includes(name)) throw new ToolError(`tool '${name}' is not available to ${caller.role} sessions`);
+    if (!toolsForRole(caller.role).includes(name)) throw new ToolError(`tool '${name}' is not available to ${caller.role} sessions`);
     args = args && typeof args === "object" ? args : {};
     switch (name) {
       case "spawn_subsession": {

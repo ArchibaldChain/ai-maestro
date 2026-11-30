@@ -662,6 +662,8 @@ function createConversation(root, opts) {
   }
 
   function statusText(p) {
+    if (p.permission_mode) return { l: `Permission mode: ${globalThis.MaestroLogic.modeLabel(p.permission_mode.from)} \u2192 ${globalThis.MaestroLogic.modeLabel(p.permission_mode.to)} (${p.permission_mode.by})${p.note ? " · " + p.note : ""}` };
+    if (p.effort && typeof p.effort === "object") return { l: `Effort: ${p.effort.from || "default"} \u2192 ${p.effort.to || "default"} · ${p.note || ""}` };
     if (p.init && p.agent === "codex") return { q: `Codex thread ${p.resumed ? "resumed" : "started"} · model ${p.model || "?"} · sandbox ${(p.sandbox && p.sandbox.type) || JSON.stringify(p.sandbox)} · approvals ${p.approvalPolicy || "?"}` };
     if (p.init) return { q: `Claude started · model ${p.model} · tools: ${(p.tools || []).join(", ") || "none"} · MCP servers: ${(p.mcp_servers || []).length}` };
     if (p.lifecycle) {
@@ -1153,18 +1155,40 @@ function syncChips() {
   $("chip-name-val").textContent = nm || "Name";
   $("chip-name").classList.toggle("set", !!nm);
   $("new-dev-row").classList.toggle("on", $("new-dev").checked);
+  $("new-mode-val").textContent = selText($("new-mode"));
+  $("new-effort-val").textContent = $("new-effort").value || "Effort";
 }
 // New sessions are always chat sessions (workers are started by a chat session via spawn_subsession).
 // Codex chat runs isolated (S5c) and has no dev mode.
 function syncNewForm() {
   const codex = $("new-agent").value === "codex";
   if (codex) $("new-dev").checked = false;
+  loadNewEffort();
   $("new-dev-row").hidden = codex;
   syncChips();
   loadModels($("new-agent").value);
 }
+// New-session mode / effort chips. Effort choices follow the agent (and, for Codex, the chosen model).
+function initNewModes() {
+  const sel = $("new-mode"); if (sel.options.length) return;
+  for (const m of globalThis.MaestroLogic.MODES.filter((x) => !x.workerOnly)) { const o = new Option(m.label + " - " + m.desc, m.id); o.dataset.short = m.label; sel.append(o); }
+  sel.value = "default";
+}
+let newEffortReq = 0;
+async function loadNewEffort() {
+  const mine = ++newEffortReq, agent = $("new-agent").value;
+  const list = await modelsFor(agent);
+  if (mine !== newEffortReq) return;
+  const choices = globalThis.MaestroLogic.effortChoices(list, modelValue());
+  const es = $("new-effort"), keep = es.value;
+  es.textContent = ""; es.append(new Option("Effort: default", ""));
+  for (const e of choices) es.append(new Option("Effort: " + e, e));
+  es.value = choices.includes(keep) ? keep : "";
+  $("new-effort-chip").hidden = !choices.length;
+  syncChips();
+}
 function modelValue() { const v = $("new-model").value; return v === OTHER ? $("new-model-other").value.trim() : v; }
-function syncOther() { $("new-model-other-row").hidden = $("new-model").value !== OTHER; syncChips(); }
+function syncOther() { $("new-model-other-row").hidden = $("new-model").value !== OTHER; syncChips(); loadNewEffort(); }
 async function loadModels(agent) {
   const sel = $("new-model"), note = $("new-model-note"), mine = ++modelsReq;
   const saved = store.get("model:" + agent);
@@ -1187,6 +1211,8 @@ $("new-model").onchange = syncOther;
 $("new-model-other").addEventListener("input", syncChips);
 $("new-agent").onchange = syncNewForm;
 $("new-dev").onchange = syncChips;
+$("new-mode").onchange = syncChips; $("new-effort").onchange = syncChips;
+initNewModes();
 $("new-name").addEventListener("input", syncChips);
 $("new-cwd").addEventListener("input", syncChips);
 function closePops() { $("pop-cwd").hidden = true; $("pop-name").hidden = true; }
@@ -1227,7 +1253,8 @@ $("new-form").onsubmit = async (ev) => {
   try {
     const agent = $("new-agent").value;
     const s = await api("POST", "/api/sessions", { cwd, name: $("new-name").value.trim() || undefined,
-      model: modelValue() || undefined, agent, devMode: agent !== "codex" && $("new-dev").checked });
+      model: modelValue() || undefined, agent, devMode: agent !== "codex" && $("new-dev").checked,
+      permission_mode: $("new-mode").value || undefined, effort: $("new-effort").value || undefined });
     store.set("lastCwd", cwd); store.set("model:" + agent, modelValue());
     state.sessions.set(s.id, s); $("new-err").textContent = "";
     const text = $("new-msg").value;
@@ -1357,6 +1384,8 @@ function renderHead() {
   const part = (txt, cls) => { sr.append(el("span", "sep", "·"), el("span", cls || null, txt)); };
   part(s.model || "default model");
   part(roleLabel(s));
+  if (s.permission_mode && s.permission_mode !== "default") part(globalThis.MaestroLogic.modeLabel(s.permission_mode) + " mode");
+  if (s.effort) part("effort " + s.effort);
   part(`ctx ${s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"} tok`);
   part(statusLabel(s), "stt stt-" + s.status);
   // right panel
@@ -1367,6 +1396,8 @@ function renderHead() {
   kv(env, "Model", s.model || "default");
   kv(env, "Role", (t.role || s.role) === "worker" ? `worker · ${workerRole(s)}${s.interactive ? " · interactive" : ""}` : t.role || s.role);
   kv(env, "Profile", t.profile);
+  kv(env, "Permission mode", globalThis.MaestroLogic.modeLabel(s.permission_mode));
+  kv(env, "Effort", s.effort || "default");
   if ((t.role || s.role) === "chat") kv(env, "Dev mode", t.dev_mode ? "on" : "off");
   if (t.sandbox) { kv(env, "Sandbox", t.sandbox); kv(env, "Approvals", t.approval_policy || "?"); }
   kv(env, "Status", statusLabel(s));
@@ -1385,6 +1416,7 @@ function renderHead() {
   pt.append(el("div", null, tools), el("div", "muted small", "MCP: " + ((t.mcp_servers || []).join(", ") || "none")));
   if ((t.mcp_tools || []).length) pt.append(el("div", "muted small", "Maestro tools: " + t.mcp_tools.map((x) => x.split(".").pop()).join(", ")));
   renderTreeBar(s);
+  renderModeControls(s);
   const u = s.total_usage;
   $("usage").textContent = u ? `in ${u.input_tokens} / out ${u.output_tokens} / cache read ${u.cache_read_input_tokens} / cache write ${u.cache_creation_input_tokens} · ${u.turns} turns · list-price est $${(u.est_cost_usd_list || 0).toFixed(4)}` : "No usage yet.";
   $("dev-toggle").textContent = s.dev_mode ? "Disable dev mode" : "Enable dev mode";
@@ -1396,6 +1428,54 @@ function renderHead() {
   if (!busy(s)) conv.settle();
   syncSend();
 }
+// Permission mode + effort controls (composer chips) and the header badge. Mode changes are user-only (UI token).
+const modelsCache = new Map(); // agent -> { at, list }
+async function modelsFor(agent) {
+  const hit = modelsCache.get(agent);
+  if (hit && Date.now() - hit.at < 60_000) return hit.list;
+  const list = await api("GET", "/api/models?agent=" + agent).catch(() => ({ models: [] }));
+  modelsCache.set(agent, { at: Date.now(), list });
+  return list;
+}
+let modeCtlFor = "";
+function renderModeControls(s) {
+  const L = globalThis.MaestroLogic;
+  const ms = L.modesFor(s), sel = $("mode-sel");
+  const key = s.id + "|" + s.role + "|" + s.agent;
+  if (modeCtlFor !== key) {
+    modeCtlFor = key; sel.textContent = "";
+    for (const m of ms) { const o = new Option(m.label + " - " + m.desc, m.id); o.dataset.short = m.label; sel.append(o); }
+  }
+  sel.value = s.permission_mode || "default";
+  $("mode-val").textContent = L.modeLabel(s.permission_mode);
+  $("mode-chip").title = "Permission mode: " + L.modeLabel(s.permission_mode);
+  const badge = $("mode-badge");
+  badge.hidden = false; badge.textContent = L.modeLabel(s.permission_mode);
+  badge.className = "mode-badge m-" + (s.permission_mode || "default");
+  badge.title = (L.MODES.find((m) => m.id === s.permission_mode) || {}).desc || "";
+  // effort: Claude one list, Codex per model; hidden for Maestro? no: every agent session may have one
+  const es = $("effort-sel");
+  const render = (choices) => {
+    if (state.current !== s.id) return;
+    const cur = (state.sessions.get(s.id) || s).effort || "";
+    es.textContent = "";
+    es.append(new Option("Effort: default", ""));
+    for (const e of choices) es.append(new Option("Effort: " + e, e));
+    if (cur && !choices.includes(cur)) es.append(new Option("Effort: " + cur, cur));
+    es.value = cur;
+    $("effort-val").textContent = cur ? cur : "Effort";
+    $("effort-chip").hidden = !choices.length && !cur;
+  };
+  render([]);
+  modelsFor(s.agent).then((list) => render(L.effortChoices(list, s.model || "")));
+}
+async function setSessionPatch(patch) {
+  const id = state.current; if (!id) return;
+  try { const n = await api("PATCH", `/api/sessions/${id}`, patch); state.sessions.set(id, { ...state.sessions.get(id), ...n }); renderHead(); renderSessions(); }
+  catch (e) { toast(e.message); renderHead(); }
+}
+$("mode-sel").onchange = () => setSessionPatch({ permission_mode: $("mode-sel").value });
+$("effort-sel").onchange = () => setSessionPatch({ effort: $("effort-sel").value || null });
 // Child view: link back to the parent. Parent view: compact strip of child cards (name, agent, status, last report line).
 function renderTreeBar(s) {
   const bar = $("tree-bar"); bar.textContent = "";

@@ -167,5 +167,25 @@
     return top;
   }
 
-  root.MaestroLogic = { quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree };
+  // Permission modes (design §6.6). `auto` needs a chat parent, so only worker sessions offer it. No bypass / full-access mode exists.
+  const MODES = [
+    { id: "manual", label: "Manual", desc: "Ask for every request (credential paths stay denied)" },
+    { id: "default", label: "Default", desc: "Maestro policy: safe reads and worktree edits run, risky ones ask" },
+    { id: "auto", label: "Auto", desc: "Default, and the parent session decides medium-risk requests", workerOnly: true },
+    { id: "accept_edits", label: "Accept edits", desc: "Default, and edits inside the worktree never ask" },
+    { id: "plan", label: "Plan", desc: "CLI plan mode: plan first, no edits (not a security boundary)" },
+  ];
+  const modeLabel = (id) => (MODES.find((m) => m.id === id) || { label: id || "Default" }).label;
+  const modesFor = (s) => MODES.filter((m) => !m.workerOnly || (s && s.role === "worker"));
+  // Effort choices for a session / new-session form from the /api/models answer: Claude has one list, Codex lists them per model.
+  function effortChoices(list, model) {
+    if (!list) return [];
+    if (Array.isArray(list.efforts) && list.efforts.length) return list.efforts;
+    const ms = list.models || [];
+    const m = ms.find((x) => (model ? x.id === model : x.isDefault));
+    if (m && m.efforts) return m.efforts;
+    return [...new Set(ms.flatMap((x) => x.efforts || []))];
+  }
+
+  root.MaestroLogic = { MODES, modeLabel, modesFor, effortChoices, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree };
 })(globalThis);

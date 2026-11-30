@@ -69,7 +69,8 @@ rl.on("line", async (line) => {
       // env FAKE_CODEX_MODEL_LIST_FAIL=1 -> JSON-RPC error; FAKE_CODEX_MODEL_PAGE=n -> n models per page (cursor = offset)
       if (process.env.FAKE_CODEX_MODEL_LIST_FAIL) return out({ id: m.id, error: { code: -32603, message: "model/list unavailable" } });
       const all = [
-        { id: "gpt-fake", model: "gpt-fake", displayName: "GPT-Fake", description: "fake default", hidden: false, isDefault: true },
+        { id: "gpt-fake", model: "gpt-fake", displayName: "GPT-Fake", description: "fake default", hidden: false, isDefault: true, defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: ["low", "medium", "high"].map((e) => ({ reasoningEffort: e, description: e })) },
         { id: "gpt-fake-mini", model: "gpt-fake-mini", displayName: "GPT-Fake-Mini", description: "", hidden: false, isDefault: false },
         { id: "gpt-hidden", model: "gpt-hidden", displayName: "Hidden", description: "", hidden: true, isDefault: false },
       ].filter((x) => p.includeHidden || !x.hidden);
@@ -83,7 +84,7 @@ rl.on("line", async (line) => {
       if (!loaded.has(p.threadId)) return out({ id: m.id, error: { code: -32600, message: "thread not loaded" } });
       const turnId = crypto.randomUUID();
       reply({ turn: { id: turnId, status: "inProgress", items: [] } });
-      return runTurn(p.threadId, turnId, p.input?.[0]?.text ?? "");
+      return runTurn(p.threadId, turnId, p.input?.[0]?.text ?? "", p);
     }
     default: return out({ id: m.id, error: { code: -32601, message: `fake: ${m.method}` } });
   }
@@ -92,7 +93,7 @@ const interrupted = new Set();
 const startup = (threadId, name) => { notify("mcpServer/startupStatus/updated", { threadId, name, status: "starting", error: null, failureReason: null });
   notify("mcpServer/startupStatus/updated", { threadId, name, status: "ready", error: null, failureReason: null }); };
 
-async function runTurn(threadId, turnId, text) {
+async function runTurn(threadId, turnId, text, params = {}) {
   const st = load(); st.threads[threadId].msgs.push(text); save(st);
   const first = st.threads[threadId].msgs[0];
   notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
@@ -144,6 +145,12 @@ async function runTurn(threadId, turnId, text) {
   if (interrupted.has(turnId)) {
     notify("turn/completed", { threadId, turn: { id: turnId, status: "interrupted", items: [], error: null } });
     return;
+  }
+  if (params.collaborationMode?.mode === "plan") { // experimental plan collaboration mode: a plan item, no approval step (m0-results K.4)
+    const planId = turnId + "-plan";
+    notify("item/plan/delta", { threadId, turnId, itemId: planId, delta: "1. " });
+    notify("item/completed", { threadId, turnId, item: { type: "plan", id: planId, text: `1. plan for: ${text}` } });
+    answer = `planned: ${text}`;
   }
   const msgId = "msg_" + crypto.randomUUID();
   notify("item/started", { threadId, turnId, item: { type: "agentMessage", id: msgId, text: "" } });

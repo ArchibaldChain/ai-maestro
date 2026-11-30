@@ -32,6 +32,8 @@ export interface AppServerOptions {
   clientVersion?: string;
   /** Run with CODEX_HOME = a fresh per-process temp copy (auth.json + apps/plugins off) under `root`; deleted when the process stops. */
   isolatedHome?: { root: string; realHome: string; /** Use this stable dir (kept across restarts, lock-protected) instead of a per-process temp copy. */ stableDir?: string };
+  /** initialize capabilities.experimentalApi (needed for turn/start collaborationMode = plan; m0-results K.4, P). */
+  experimentalApi?: boolean;
   /** When set, any mcpServer/startupStatus/updated for another server name is a violation (emits "violation"). */
   allowedMcpServers?: string[];
 }
@@ -55,7 +57,7 @@ export class CodexAppServer extends EventEmitter {
   private violations = new Map<string, string>();
   /** Increments on every (re)start; approval request ids are namespaced by it. */
   generation = 0;
-  readonly o: Required<Omit<AppServerOptions, "baseEnv" | "cwd" | "isolatedHome" | "allowedMcpServers">> & Pick<AppServerOptions, "baseEnv" | "cwd" | "isolatedHome" | "allowedMcpServers">;
+  readonly o: Required<Omit<AppServerOptions, "baseEnv" | "cwd" | "isolatedHome" | "allowedMcpServers" | "experimentalApi">> & Pick<AppServerOptions, "baseEnv" | "cwd" | "isolatedHome" | "allowedMcpServers" | "experimentalApi">;
 
   constructor(o: AppServerOptions) {
     super();
@@ -112,7 +114,7 @@ export class CodexAppServer extends EventEmitter {
     child.stderr!.on("data", (d: string) => this.emit("stderr", d));
     child.on("close", (code, signal) => this.onClose(gen, code, signal));
     await spawned;
-    await this.request("initialize", { clientInfo: { name: "maestro-ai", title: "Maestro", version: this.o.clientVersion } });
+    await this.request("initialize", { clientInfo: { name: "maestro-ai", title: "Maestro", version: this.o.clientVersion }, ...(this.o.experimentalApi ? { capabilities: { experimentalApi: true } } : {}) });
     this.notify("initialized");
     this.emit("started", { pid: child.pid, generation: gen });
   }

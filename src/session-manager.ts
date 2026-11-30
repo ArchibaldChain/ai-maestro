@@ -7,7 +7,7 @@ import { MCP_SERVER_NAME } from "./config.ts";
 import { createAdapterRegistry } from "./agents/registry.ts";
 import { toolsForRole } from "./mcp.ts";
 import { createWorktree, gitToplevel, SUBSESSION_NAME } from "./worktree.ts";
-import { decide, effectiveTier, type Decision, type PolicyContext } from "./policy.ts";
+import { decide, effectiveTier, isPermissionMode, PERMISSION_MODES, type Decision, type PermissionMode, type PolicyContext } from "./policy.ts";
 import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, ApprovalRequest, QuestionItem, Quota, SessionSpec } from "./agents/types.ts";
 import { WORKER_ROLES, type AgentKind, type EventRow, type PermissionProfile, type Role, type SessionRow, type SessionStatus, type Store, type WorkerRole } from "./db.ts";
 
@@ -39,7 +39,7 @@ export type LiveMessage =
 interface Queued { text: string; trigger: string }
 
 /** Why a handle is being stopped. parent/cascade = stop_session or a cascading stop: no wake_when_done notice. */
-export type StopReason = "user" | "idle" | "evicted" | "parent" | "cascade" | "dev-mode";
+export type StopReason = "user" | "idle" | "evicted" | "parent" | "cascade" | "dev-mode" | "settings";
 
 /** Per-session runtime state. A session holds a "slot" while its handle is alive or starting. */
 interface Live {
@@ -57,6 +57,8 @@ interface Live {
   idleTimer: NodeJS.Timeout | null;
   lastActive: number;
   stopReason: StopReason | null;
+  /** A setting that only a process restart can apply (Claude manual mode, effort) changed during a turn: stop (-> dormant) once idle. */
+  restartAfterTurn?: boolean;
 }
 
 /** Longest accepted answer to an ask_user question (characters). */
@@ -92,7 +94,7 @@ export interface ManagerOptions {
   maxChildren?: number;
   /** Home dir for the policy's always-deny list (~/.ssh, ~/.codex, ...). Default os.homedir(); tests use a fake home. */
   home?: string;
-  /** Step 2b (default off): route medium-risk worker approvals to the chat parent first (MAESTRO_PARENT_APPROVE). */
+  /** Global default (MAESTRO_PARENT_APPROVE, backwards compatible): new worker sessions start in `auto` mode instead of `default`. The per-session mode always wins (design §6.6). */
   parentApprove?: boolean;
   /** How long the parent has to answer before the request falls back to the user card. Default 120 s. */
   parentApproveTimeoutMs?: number;
@@ -192,7 +194,7 @@ export class SessionManager extends EventEmitter {
    */
   createSession(p: { cwd: string; name?: string; model?: string; devMode?: boolean; agent?: string; role?: string;
     parentSessionId?: string; projectId?: string; wakeWhenDone?: boolean; worktree?: string | null; branch?: string | null; createdBy?: string;
-    workerRole?: WorkerRole | null; allowMaestro?: boolean; continuedFrom?: string | null; interactive?: boolean }): SessionRow {
+    workerRole?: WorkerRole | null; allowMaestro?: boolean; continuedFrom?: string | null; interactive?: boolean; permissionMode?: PermissionMode; effort?: string | null }): SessionRow {
     const agent = (p.agent || "claude") as AgentKind;
     const adapter = this.adapterFor(agent);
     const role = (p.role || "chat") as Role;
@@ -203,7 +205,11 @@ export class SessionManager extends EventEmitter {
     const cwd = path.resolve(p.cwd);
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error(`not a directory: ${cwd}`);
     const model = p.model || this.o.defaultModels?.[agent] || (agent === "claude" ? this.o.defaultModel : undefined);
-    const s = this.o.store.createSession({ cwd, name: p.name || path.basename(cwd), model, devMode, agent, role,
+    // Mode at creation: explicit > inherited from the parent (only a stricter `manual` ever propagates) > the global env default (auto for workers) > default.
+    const parent = p.parentSessionId ? this.o.store.getSession(p.parentSessionId) : null;
+    const permissionMode: PermissionMode = p.permissionMode ?? (parent?.permission_mode === "manual" ? "manual" : role === "worker" && this.parentApprove ? "auto" : "default");
+    if (!isPermissionMode(permissionMode) || (permissionMode === "auto" && role !== "worker")) throw new Error(`invalid permission mode '${permissionMode}' for a ${role} session`);
+    const s = this.o.store.createSession({ cwd, name: p.name || path.basename(cwd), model, devMode, agent, role, permissionMode, effort: p.effort || null,
       parentSessionId: p.parentSessionId ?? null, projectId: p.projectId, wakeWhenDone: p.wakeWhenDone, worktree: p.worktree ?? null,
       branch: p.branch ?? null, createdBy: p.createdBy, workerRole: role === "worker" ? p.workerRole ?? "worker" : null, continuedFrom: p.continuedFrom ?? null, interactive: !!p.interactive });
     this.publish({ kind: "session", session: s });
@@ -393,7 +399,7 @@ export class SessionManager extends EventEmitter {
     const ad = this.adapters.get(s.agent);
     const t = ad?.toolset({ role: s.role, profile, cwd: s.cwd, workerRole: s.worker_role });
     return {
-      mcp_tools: this.o.mcpUrl ? toolsForRole(s.role, this.parentApprove).map((n) => `${MCP_SERVER_NAME}.${n}`) : [],
+      mcp_tools: this.o.mcpUrl ? toolsForRole(s.role).map((n) => `${MCP_SERVER_NAME}.${n}`) : [],
       agent: s.agent,
       role: s.role,
       worker_role: s.role === "worker" ? s.worker_role ?? "worker" : null,
@@ -427,11 +433,12 @@ export class SessionManager extends EventEmitter {
 
   private spec(s: SessionRow, token: string | null): SessionSpec {
     const profile = profileOf(s);
-    const tools = toolsForRole(s.role, this.parentApprove);
+    const tools = toolsForRole(s.role);
     const mcpServers = this.o.mcpUrl && token && tools.length ? [{ name: MCP_SERVER_NAME, url: this.o.mcpUrl, token, tools }] : [];
     return { sessionId: s.id, cwd: s.cwd, role: s.role, profile, workerRole: s.role === "worker" ? s.worker_role ?? "worker" : null, model: s.model, nativeId: s.native_id, mcpServers,
+      permissionMode: s.permission_mode, effort: s.effort,
       instructions: instructionsFor(s, profile, mcpServers.length > 0, s.parent_session_id ? this.o.store.getSession(s.parent_session_id)?.name ?? null : null,
-        this.parentApprove ? this.parentApproveTimeoutMs / 1000 : 0) };
+        this.parentApproveTimeoutMs / 1000) };
   }
 
   sendMessage(id: string, text: string, trigger = "user") {
@@ -565,7 +572,7 @@ export class SessionManager extends EventEmitter {
     const project = this.o.store.getProject(s.project_id);
     return { role: s.role, workerRole: s.role === "worker" ? s.worker_role ?? "worker" : undefined, profile: profileOf(s), agent: s.agent, cwd: s.cwd, projectDir: project?.path ?? s.cwd,
       home: this.policyHome, dataDir: this.policyDataDir, rules: project ? this.o.store.listRules(project.id) : [],
-      parentApprove: this.parentApprove && !!this.canRouteTo(s) };
+      mode: s.permission_mode, parentApprove: s.permission_mode === "auto" && !!this.canRouteTo(s) };
   }
 
   private decideFor(id: string, live: Live, r: ApprovalRequest): Decision | null {
@@ -664,6 +671,8 @@ export class SessionManager extends EventEmitter {
     const parent = this.o.store.getSession(parentId);
     const key = `${sessionId}/${requestId}`;
     const a = this.approvals.get(key);
+    const child = this.o.store.getSession(sessionId);
+    if (child && child.permission_mode !== "auto" && !a?.routing) throw new Error(`sub-session ${child.name} is not in auto mode: approve_request only applies to children whose permission mode is auto`);
     if (!parent || !a || !a.routing || a.routing.parentId !== parentId) throw new Error("no pending approval request from that sub-session is waiting for you (already answered, escalated to the user, or never routed to you)");
     if (a.routing.state !== "waiting") throw new Error("this request was already escalated to the user; they decide now");
     if (a.policy?.tier !== "ask_parent" || a.policy.risk !== "medium") throw new Error("only medium-risk requests can be answered by a parent");
@@ -765,6 +774,66 @@ export class SessionManager extends EventEmitter {
     this.publish({ kind: "session", session: this.o.store.getSession(id)! });
   }
 
+  /**
+   * Change a session's permission mode (design §6.6). User-only: the HTTP handler is the only caller besides the CLI-follow
+   * path above; MCP session tokens cannot reach it. Logged as a status event on every change. A switch to `manual` is
+   * inherited by all descendants (stricter propagates); anything looser never propagates.
+   */
+  async setPermissionMode(id: string, mode: unknown, by = "user", o: { skipLive?: boolean } = {}): Promise<SessionRow> {
+    const s = this.o.store.getSession(id);
+    if (!s) throw new Error("no such session");
+    if (!isPermissionMode(mode)) throw new Error(`invalid permission mode '${String(mode)}' (use ${PERMISSION_MODES.join(", ")})`);
+    if (s.status === "archived") throw new Error("session archived");
+    if (mode === "auto" && s.role !== "worker") throw new Error("auto mode sends a worker's medium-risk requests to its chat parent; only worker sessions (started by a chat session) can use it");
+    if (s.permission_mode === mode) return s;
+    this.o.store.updateSession(id, { permission_mode: mode });
+    let note: string | undefined;
+    const live = this.live.get(id);
+    if (!o.skipLive && live?.handle?.alive && live.handle.configure && (mode === "plan" || mode === "manual" || s.permission_mode === "plan" || s.permission_mode === "manual")) {
+      try {
+        const r = live.handle.configure({ mode });
+        note = r.note;
+        if (r.restart) note = (await this.restartWhenIdle(id, live)) ? "the process restarts (--resume) now to apply it" : "the process restarts (--resume) after the current turn to apply it";
+      } catch (e: any) { note = `could not apply the mode to the running CLI now: ${e.message}`; }
+    }
+    this.record(id, { kind: "status", trigger: by === "user" ? "user" : "policy", payload: { permission_mode: { from: s.permission_mode, to: mode, by }, ...(note ? { note } : {}) },
+      text: `permission mode ${s.permission_mode} -> ${mode} (${by})` });
+    this.publish({ kind: "session", session: this.o.store.getSession(id)! });
+    if (mode === "manual") {
+      for (const d of this.o.store.descendants(id)) if (d.permission_mode !== "manual" && d.status !== "archived") await this.setPermissionMode(d.id, "manual", `inherited from ${s.name}`);
+    }
+    return this.o.store.getSession(id)!;
+  }
+
+  /** Reasoning effort (validated by the HTTP handler against the agent's list). Claude: startup flag -> an idle process restarts; Codex: from the next turn. */
+  async setEffort(id: string, effort: string | null): Promise<SessionRow> {
+    const s = this.o.store.getSession(id);
+    if (!s) throw new Error("no such session");
+    if (s.status === "archived") throw new Error("session archived");
+    if ((s.effort ?? null) === (effort || null)) return s;
+    this.o.store.updateSession(id, { effort: effort || null });
+    let note = "applies from the next turn";
+    const live = this.live.get(id);
+    if (live?.handle?.alive && live.handle.configure) {
+      const r = live.handle.configure({ effort: effort || null });
+      if (r.restart) note = (await this.restartWhenIdle(id, live)) ? "the process restarts with --resume and the new effort on the next message" : "the process restarts after the current turn and applies it on the next message";
+      else if (r.note) note = r.note;
+    }
+    this.record(id, { kind: "status", trigger: "user", payload: { effort: { from: s.effort ?? null, to: effort || null }, note }, text: `effort ${s.effort ?? "default"} -> ${effort || "default"}` });
+    this.publish({ kind: "session", session: this.o.store.getSession(id)! });
+    return this.o.store.getSession(id)!;
+  }
+
+  /** Stop the process (-> dormant, resumed with the new startup flags on the next message) now when idle, else after the current turn. Returns true when it stopped now. */
+  private async restartWhenIdle(id: string, live: Live): Promise<boolean> {
+    if (!live.turnActive && !live.queue.length && !this.hasApprovals(id) && !live.starting) {
+      await this.stopProcess(id, "settings");
+      return true;
+    }
+    live.restartAfterTurn = true;
+    return false;
+  }
+
   async stopProcess(id: string, reason: StopReason = "user") {
     const qi = this.waitlist.indexOf(id);
     if (qi >= 0) {
@@ -808,6 +877,12 @@ export class SessionManager extends EventEmitter {
         this.record(id, { kind: "status", payload: { init: true, agent: live.adapter.agent, native_id: e.nativeId, tools: e.tools ?? null, ...(e.info ?? {}) } });
         this.publish({ kind: "session", session: this.o.store.getSession(id)! });
         if (live.handle?.alive && !live.turnActive) this.pump(id, live); // e.g. Codex thread resumed after app-server restart
+        return;
+      }
+      case "cli_mode": {
+        // the CLI left plan mode itself (ExitPlanMode approved): follow it so the UI and the policy agree
+        const s = this.o.store.getSession(id);
+        if (s && s.permission_mode === "plan" && e.mode !== "plan") void this.setPermissionMode(id, "default", `cli (${e.mode})`, { skipLive: true });
         return;
       }
       case "approval_req": {
@@ -860,6 +935,7 @@ export class SessionManager extends EventEmitter {
           // an interactive child answering the user directly does not wake the parent (unless it reported or failed)
           if (!(s.interactive && live.turnTrigger === "user" && !live.reported && !e.isError)) this.notifyParent(id, e.isError ? "error" : "done");
         }
+        if (live.restartAfterTurn && !live.queue.length && !this.hasApprovals(id)) { live.restartAfterTurn = false; void this.restartWhenIdle(id, live); return; }
         this.pump(id, live);
         this.armIdle(id, live);
         if (this.waitlist.length) this.evictIdle(); // this session may now be idle and give its slot away

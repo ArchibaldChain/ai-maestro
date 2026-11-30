@@ -19,6 +19,7 @@ if (process.env.FAKE_CLAUDE_LOG) {
 const sessionId = argVal("--resume") || crypto.randomUUID();
 const toolsArg = argVal("--tools") ?? "default";
 const tools = toolsArg === "" ? [] : toolsArg.split(/[ ,]+/).filter(Boolean);
+let permMode = argVal("--permission-mode") || "default"; // set_permission_mode control requests change it (m0-results K.2)
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const util = Number(process.env.FAKE_UTIL ?? 0.85);
 
@@ -27,6 +28,13 @@ let busy = Promise.resolve();
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const m = JSON.parse(line);
+  if (m.type === "control_request" && m.request?.subtype === "set_permission_mode") {
+    if (process.env.FAKE_CLAUDE_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ control: m.request }) + "\n");
+    permMode = m.request.mode;
+    out({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response: { mode: permMode } } });
+    out({ type: "system", subtype: "status", status: null, permissionMode: permMode, session_id: sessionId });
+    return;
+  }
   if (m.type === "control_response") { const w = waiters.get(m.response.request_id); if (w) { waiters.delete(m.response.request_id); w(m.response.response); } return; }
   if (m.type === "user") busy = busy.then(() => turn(m.message.content));
 });
@@ -53,12 +61,22 @@ function mcpServer() {
 async function turn(text) {
   const pre = text.split("MCPCALL:")[0];
   out({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools, mcp_servers: [], model: argVal("--model") || "claude-fake",
-    permissionMode: "default", apiKeySource: "none", claude_code_version: "2.1.329" });
+    permissionMode: permMode, apiKeySource: "none", claude_code_version: "2.1.329" });
   if (pre.includes("CRASH")) { process.stderr.write("fake crash\n"); process.exit(3); }
   if (pre.includes("GARBAGE")) process.stdout.write("this is not json\n");
   if (pre.includes("SLOW")) await new Promise((r) => setTimeout(r, 400));
   const denials = [];
   let reply = `echo: ${text}`;
+  if (pre.includes("SHOWMODE")) reply = `mode: ${permMode}`;
+  if (pre.includes("EXITPLAN")) { // ExitPlanMode approval: allow -> the CLI switches itself back to default (m0-results K.2)
+    const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
+    out({ type: "assistant", message: { id: "msg_p", role: "assistant", content: [{ type: "tool_use", id: toolUseId, name: "ExitPlanMode", input: {} }] }, parent_tool_use_id: null, session_id: sessionId });
+    const requestId = crypto.randomUUID();
+    const decision = await new Promise((resolve) => { waiters.set(requestId, resolve);
+      out({ type: "control_request", request_id: requestId, request: { subtype: "can_use_tool", tool_name: "ExitPlanMode", input: {}, tool_use_id: toolUseId, requires_user_interaction: true } }); });
+    if (decision.behavior === "allow") { permMode = "default"; out({ type: "system", subtype: "status", status: null, permissionMode: "default", session_id: sessionId }); }
+    reply = `exitplan: ${decision.behavior}`;
+  }
   const bash = /BASH\{([^}]*)\}/.exec(pre);
   if (bash) {
     const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");

@@ -96,12 +96,25 @@ export interface RunnerOptions {
   allowedTools?: string[];
   /** Extra env for the child only (e.g. the per-session MCP token referenced as ${MAESTRO_MCP_TOKEN} in the MCP config). */
   extraEnv?: Record<string, string>;
+  /** Start in plan mode (--permission-mode plan; the only mode we ever pass: never bypass / acceptEdits / dontAsk). */
+  planMode?: boolean;
+  /** --effort level (low, medium, high, xhigh, max). */
+  effort?: string | null;
+  /**
+   * Manual permission mode: --settings with `ask` rules so the CLI sends every Bash / file-tool use as a can_use_tool request
+   * instead of approving read-only commands and in-cwd reads itself (OBSERVED, m0-results P). ask beats allow, never loosens.
+   */
+  manual?: boolean;
 }
+/** Tools the manual mode forces to ask (the CLI's own read-only auto-approval would otherwise never reach the daemon policy). */
+export const MANUAL_ASK_TOOLS = ["Bash", "Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit"];
+export const manualSettings = () => JSON.stringify({ permissions: { ask: MANUAL_ASK_TOOLS } });
+export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 /** Env var the Claude MCP config references for the per-session bearer token (the file itself holds no secret). */
 export const MCP_TOKEN_ENV = "MAESTRO_MCP_TOKEN";
 
-export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "workerRole" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath" | "allowedTools">): string[] {
+export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "workerRole" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath" | "allowedTools" | "planMode" | "effort" | "manual">): string[] {
   const args = [
     "-p",
     "--input-format", "stream-json",
@@ -112,6 +125,9 @@ export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "workerRole" 
     "--strict-mcp-config",
   ];
   if (o.model) args.push("--model", o.model);
+  if (o.effort && CLAUDE_EFFORTS.includes(o.effort)) args.push("--effort", o.effort);
+  if (o.planMode) args.push("--permission-mode", "plan");
+  if (o.manual) args.push("--settings", manualSettings());
   if (o.resumeId) args.push("--resume", o.resumeId);
   if (o.mcpConfigPath) args.push("--mcp-config", o.mcpConfigPath);
   if (o.appendSystemPrompt) args.push("--append-system-prompt", o.appendSystemPrompt);
@@ -215,6 +231,12 @@ export class ClaudeRunner extends EventEmitter {
 
   sendUserMessage(text: string) {
     this.write({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "" });
+  }
+
+  private ctlSeq = 0;
+  /** control_request set_permission_mode (OBSERVED to work mid-session, m0-results K.2). Only plan / default are ever sent. */
+  setPermissionMode(mode: "plan" | "default") {
+    this.write({ type: "control_request", request_id: `maestro-mode-${++this.ctlSeq}`, request: { subtype: "set_permission_mode", mode } });
   }
 
   /** Answer a can_use_tool control_request (format verified in M0, docs/m0-results.md B.3). */

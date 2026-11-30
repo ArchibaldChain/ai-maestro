@@ -48,7 +48,7 @@ console.log(`[${APP_NAME}] idle -> dormant after ${cfg.idleMinutes} min; max ${c
   console.log(`[${APP_NAME}] child env: whitelist; ${env.dropped.length} host variables dropped, ${env.kept.length} passed (${env.kept.join(", ")}); MAESTRO_CHILD_ENV_PASSTHROUGH: ${cfg.childEnvPassthrough.length ? cfg.childEnvPassthrough.join(", ") : "(empty)"}`);
   if (env.refused.length) console.warn(`[${APP_NAME}] MAESTRO_CHILD_ENV_PASSTHROUGH: never passed (CLAUDE*/ANTHROPIC*/OPENAI*/CODEX*): ${env.refused.join(", ")}`);
 }
-console.log(`[${APP_NAME}] parent approval of medium-risk worker requests: ${cfg.parentApprove ? `ON (timeout ${cfg.parentApproveTimeoutSec}s, then the user is asked)` : "off (MAESTRO_PARENT_APPROVE=1 enables it)"}`);
+console.log(`[${APP_NAME}] parent approval of medium-risk worker requests: ${cfg.parentApprove ? `default for new worker sessions = auto mode (timeout ${cfg.parentApproveTimeoutSec}s, then the user is asked)` : `only for sessions in auto mode (timeout ${cfg.parentApproveTimeoutSec}s); MAESTRO_PARENT_APPROVE=1 makes auto the default for new workers`}`);
 try { console.log(`[${APP_NAME}] Codex chat sandbox profile chat_min reads: :minimal + ${resolveCodexPackageDir(cfg.codexBin)}`); }
 catch (e: any) { console.warn(`[${APP_NAME}] Codex chat sessions will fail to start: ${e.message}`); }
 console.log(`[${APP_NAME}] MCP server '${APP_NAME}' at http://127.0.0.1:${cfg.port}${MCP_PATH} (per-session tokens)`);

@@ -195,6 +195,14 @@ CREATE INDEX allow_rule_project ON allow_rule(project);`);
     name: "session.interactive (conversational sub-sessions)",
     up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0;`); },
   },
+  {
+    // Per-session permission mode (design §6.6): manual | default | auto | accept_edits | plan, validated by the daemon
+    // (no CHECK: ADD COLUMN stays trivial). Every existing session is 'default' (= today's behaviour). The `effort` column
+    // has existed since v1 and is now used.
+    version: 7,
+    name: "session.permission_mode (per-session permission modes)",
+    up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'default';`); },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

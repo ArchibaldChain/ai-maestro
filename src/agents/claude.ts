@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ClaudeRunner, claudeTools, MCP_TOKEN_ENV, type RunnerEvent } from "../claude-runner.ts";
+import type { PermissionMode } from "../policy.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
 } from "./types.ts";
@@ -31,8 +32,12 @@ class ClaudeSession implements AgentSession {
   private readonly sink: Sink;
   private turnActive = false;
   private lastCost = 0; // result.total_cost_usd is cumulative per process
+  private cliMode: string;
+  private manual: boolean;
 
-  constructor(runner: ClaudeRunner, sink: Sink) {
+  constructor(runner: ClaudeRunner, sink: Sink, mode: PermissionMode = "default") {
+    this.cliMode = mode === "plan" ? "plan" : "default";
+    this.manual = mode === "manual";
     this.runner = runner;
     this.sink = sink;
     runner.on("raw", (line: string) => sink({ type: "raw", line }));
@@ -44,6 +49,18 @@ class ClaudeSession implements AgentSession {
   send(text: string) { this.turnActive = true; this.runner.sendUserMessage(text); }
   respondApproval(requestId: string, d: ApprovalDecision) { this.runner.respondPermission(requestId, d); }
   stop() { return this.runner.stop(); }
+  /** plan <-> default over control_request (m0-results K.2); effort is a CLI flag, so a change needs a process restart. */
+  configure(c: { mode?: PermissionMode; effort?: string | null }) {
+    if (c.effort !== undefined) return { applied: false, restart: true, note: "Claude effort is a startup flag: it applies when the session process restarts (next wake)" };
+    if (c.mode === undefined) return { applied: true };
+    // manual = --settings ask rules, a startup flag: crossing that boundary needs a restart (the manager does it when idle)
+    if ((c.mode === "manual") !== this.manual) return { applied: false, restart: true, note: "manual mode is applied by restarting the CLI process (--resume) when it is idle" };
+    const want = c.mode === "plan" ? "plan" : "default";
+    if (want === this.cliMode) return { applied: true };
+    this.runner.setPermissionMode(want);
+    this.cliMode = want;
+    return { applied: true };
+  }
 
   private ev(kind: Extract<AdapterEvent, { type: "event" }>["kind"], payload: unknown, extra: { text?: string | null; parentToolUseId?: string | null; agentId?: string | null } = {}) {
     this.sink({ type: "event", kind, payload, ...extra });
@@ -113,6 +130,11 @@ class ClaudeSession implements AgentSession {
       }
       case "system": {
         const sub = e.subtype;
+        if (sub === "status" && typeof e.raw?.permissionMode === "string" && e.raw.permissionMode !== this.cliMode) {
+          // e.g. ExitPlanMode approved: the CLI switched itself back to default (m0-results K.2)
+          this.cliMode = e.raw.permissionMode;
+          this.sink({ type: "cli_mode", mode: e.raw.permissionMode });
+        }
         if (sub.startsWith("task_") || sub === "background_tasks_changed") this.ev("subagent", e.raw, { agentId: e.raw.task_id ?? null });
         return; // other system events only go to raw.jsonl
       }
@@ -143,6 +165,7 @@ export class ClaudeAdapter implements AgentAdapter {
     reportsQuota: true,
     supportsMcp: true,
     supportsHardToolBlock: true, // --tools allowlist + --strict-mcp-config (S1/S3)
+    supportsPlanMode: true, // control_request set_permission_mode (m0-results K.2)
   };
   private readonly o: ClaudeAdapterOptions;
   constructor(o: ClaudeAdapterOptions) { this.o = o; }
@@ -174,8 +197,9 @@ export class ClaudeAdapter implements AgentAdapter {
       for (const t of m.tools) allowedTools.push(`mcp__${m.name}__${t}`);
     }
     const runner = new ClaudeRunner({ claudeBin: this.o.claudeBin, cwd: spec.cwd, profile: spec.profile, workerRole: spec.workerRole, model: spec.model,
-      resumeId, baseEnv: this.o.baseEnv, appendSystemPrompt: spec.instructions || null, mcpConfigPath, allowedTools, extraEnv });
-    const s = new ClaudeSession(runner, sink);
+      resumeId, baseEnv: this.o.baseEnv, appendSystemPrompt: spec.instructions || null, mcpConfigPath, allowedTools, extraEnv,
+      planMode: spec.permissionMode === "plan", effort: spec.effort, manual: spec.permissionMode === "manual" });
+    const s = new ClaudeSession(runner, sink, spec.permissionMode);
     runner.start();
     return s;
   }

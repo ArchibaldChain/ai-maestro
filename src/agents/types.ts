@@ -1,4 +1,5 @@
 import type { AgentKind, EventKind, PermissionProfile, Role, WorkerRole } from "../db.ts";
+import type { PermissionMode } from "../policy.ts";
 
 /**
  * AgentAdapter contract (design §13.2). SessionManager only sees this interface and the
@@ -15,6 +16,8 @@ export interface Capabilities {
   supportsMcp: boolean;
   /** Tool restrictions are hard-enforced by the agent. Without it: sandboxed worker sessions only (§6.0, §13.2). */
   supportsHardToolBlock: boolean;
+  /** CLI-native plan mode can be switched on and off (Claude: set_permission_mode; Codex: plan collaboration mode per turn). */
+  supportsPlanMode: boolean;
 }
 
 /**
@@ -37,6 +40,10 @@ export interface SessionSpec {
   mcpServers?: McpServerSpec[];
   /** Short per-session instructions incl. memory pointer (§7.2; G5: <= 2K chars). */
   instructions?: string;
+  /** Permission mode; adapters only act on `plan` (the others are daemon policy, never passed to the CLI). */
+  permissionMode?: PermissionMode;
+  /** Reasoning effort (Claude --effort low|medium|high|xhigh|max; Codex turn/start effort); null = the CLI's default. */
+  effort?: string | null;
 }
 
 export interface UsageDelta {
@@ -94,6 +101,8 @@ export type AdapterEvent =
   /** The agent itself asks the user something (Codex item/tool/requestUserInput); answered via AgentSession.respondQuestion. */
   | { type: "question_req"; requestId: string; items: QuestionItem[] }
   | { type: "quota"; quota: Quota; raw: unknown }
+  /** The CLI changed its own permission mode (Claude: plan approved via ExitPlanMode switches back to default). */
+  | { type: "cli_mode"; mode: string }
   /** One user turn finished. */
   | { type: "turn_done"; usage: UsageDelta; costDeltaUsd: number; contextTokens: number | null; isError: boolean; payload: unknown; error?: unknown }
   /** Session handle is gone (process exited / thread unloaded). crashed = died mid-turn unexpectedly. */
@@ -111,6 +120,8 @@ export interface AgentSession {
   respondApproval(requestId: string, d: ApprovalDecision): void;
   /** Answer a `question_req` (one answer string per item, in order). Optional: only agents that ask natively. */
   respondQuestion?(requestId: string, answers: string[]): void;
+  /** Apply a changed permission mode (plan on/off) and/or effort to the live session. `restart` = needs a process restart (Claude effort). */
+  configure?(c: { mode?: PermissionMode; effort?: string | null }): { applied: boolean; restart?: boolean; note?: string };
   /** Stop the process / unload the thread. Emits `exit` once done. */
   stop(): Promise<void>;
 }

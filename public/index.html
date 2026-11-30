@@ -50,6 +50,7 @@
     <header class="topbar">
       <button type="button" class="ibtn" id="open-sidebar" aria-label="Open sidebar" title="Open sidebar"><i data-icon="menu" class="only-narrow"></i><i data-icon="sidebar" class="only-wide"></i><span id="awaiting" class="badge" hidden>0</span></button>
       <button type="button" class="title-btn" id="title-btn" aria-haspopup="menu" aria-expanded="false"><span id="title">Maestro</span><i data-icon="chevDown" class="title-chev"></i></button>
+      <span id="mode-badge" class="mode-badge" hidden title="Permission mode"></span>
       <span class="spacer"></span>
       <button type="button" id="quota-top" class="quota only-narrow" title="Usage limits">--</button>
       <button type="button" class="ibtn" id="panel-toggle" aria-label="Session info" title="Session info" aria-pressed="false"><i data-icon="panel"></i></button>
@@ -79,6 +80,10 @@
                 <select id="new-agent" aria-label="Agent"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
               <label class="chip sel" title="Model"><span class="chip-val" id="model-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
                 <select id="new-model" aria-label="Model"><option value="">Default</option></select></label>
+              <label class="chip sel" title="Permission mode (can be changed later)"><i data-icon="shield"></i><span class="chip-val" id="new-mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
+                <select id="new-mode" aria-label="Permission mode"></select></label>
+              <label class="chip sel" id="new-effort-chip" title="Reasoning effort"><span class="chip-val" id="new-effort-val">Effort</span><i data-icon="chevDown" class="chip-chev"></i>
+                <select id="new-effort" aria-label="Reasoning effort"></select></label>
               <label class="chip toggle" id="new-dev-row" title="Dev mode: Read/Edit/Write/Bash; writes inside the project and read-only commands run, risky ones need your approval"><input id="new-dev" type="checkbox"><span class="tg"></span><span>Dev mode</span></label>
               <button type="button" class="chip" id="chip-name" aria-haspopup="dialog"><span id="chip-name-val">Name</span></button>
             </div>
@@ -114,6 +119,12 @@
           <textarea id="msg" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
           <div class="comp-bar">
             <button type="button" class="ibtn round" id="plus" aria-label="Session actions" title="Session actions"><i data-icon="plus"></i></button>
+            <div class="chips sess-chips">
+              <label class="chip sel" id="mode-chip" title="Permission mode"><i data-icon="shield"></i><span class="chip-val" id="mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
+                <select id="mode-sel" aria-label="Permission mode"></select></label>
+              <label class="chip sel" id="effort-chip" title="Reasoning effort"><span class="chip-val" id="effort-val">Effort</span><i data-icon="chevDown" class="chip-chev"></i>
+                <select id="effort-sel" aria-label="Reasoning effort"></select></label>
+            </div>
             <span class="spacer"></span>
             <button type="submit" class="send" id="send" aria-label="Send" title="Send" disabled><i data-icon="arrowUp" class="ic-send"></i><i data-icon="stop" class="ic-stop"></i></button>
           </div>

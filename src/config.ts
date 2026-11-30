@@ -16,7 +16,7 @@ export const MCP_PATH = "/mcp";
 
 export const COOKIE_NAME = `${APP_NAME}_token`;
 
-export interface ModelOption { id: string; label: string; description?: string; isDefault?: boolean }
+export interface ModelOption { id: string; label: string; description?: string; isDefault?: boolean; /** Codex: reasoning efforts this model supports (model/list) and its default. */ efforts?: string[]; defaultEffort?: string }
 
 /** Claude model choices for the new-session form: the single place to edit. Aliases are accepted by `claude --model`. */
 export const CLAUDE_MODEL_ALIASES: ModelOption[] = [

@@ -112,9 +112,21 @@ class CodexSession implements AgentSession, ThreadHandler {
   private readonly settings: Record<string, unknown>;
   private readonly isolated: boolean;
   private terminated = false;
+  /** Permission mode plan = the experimental plan collaboration mode (per turn); effort = turn/start effort (this and later turns). */
+  private planMode: boolean;
+  private planSent = false;
+  private effort: string | null;
+  private model: string | null;
 
-  constructor(adapter: CodexAdapter, server: CodexAppServer, settings: Record<string, unknown>, sink: Sink, isolated = false) {
+  constructor(adapter: CodexAdapter, server: CodexAppServer, settings: Record<string, unknown>, sink: Sink, isolated = false, init: { mode?: string; effort?: string | null } = {}) {
     this.adapter = adapter; this.server = server; this.settings = settings; this.sink = sink; this.isolated = isolated;
+    this.planMode = init.mode === "plan"; this.effort = init.effort ?? null; this.model = (settings.model as string | null) ?? null;
+  }
+
+  configure(c: { mode?: string; effort?: string | null }) {
+    if (c.mode !== undefined) this.planMode = c.mode === "plan";
+    if (c.effort !== undefined) this.effort = c.effort;
+    return { applied: true, note: "takes effect from the next turn" };
   }
 
   get alive() { return this.loaded && !this.down; }
@@ -138,6 +150,7 @@ class CodexSession implements AgentSession, ThreadHandler {
       if (resumeId && /no rollout found/i.test(String(e?.message))) throw new Error(rolloutGoneMessage(resumeId, this.isolated));
       throw e;
     }
+    this.model = r?.model ?? this.model;
     this.threadId = r?.thread?.id ?? resumeId;
     if (!this.threadId) throw new Error(`${method}: no thread id in response`);
     this.server.register(this.threadId, this);
@@ -179,7 +192,15 @@ class CodexSession implements AgentSession, ThreadHandler {
     this.turnActive = true;
     this.totalAtTurnStart = this.lastTokenUsage?.total ?? null;
     this.adapter.noteActive(this);
-    this.server.request("turn/start", { threadId: this.threadId, input: [{ type: "text", text, text_elements: [] }] })
+    const turn: Record<string, unknown> = { threadId: this.threadId, input: [{ type: "text", text, text_elements: [] }] };
+    if (this.effort) turn.effort = this.effort;
+    // plan collaboration mode (K.4): settings.model is required; switching back needs an explicit default turn
+    if ((this.planMode || this.planSent) && this.model) {
+      turn.collaborationMode = { mode: this.planMode ? "plan" : "default", settings: { model: this.model, developer_instructions: null } };
+      this.planSent = this.planMode;
+    }
+    assertSafeCodexParams(turn);
+    this.server.request("turn/start", turn)
       .then((r) => { if (r?.turn?.id) this.turnId = r.turn.id; })
       .catch((e) => {
         if (!this.turnActive) return;
@@ -225,6 +246,9 @@ class CodexSession implements AgentSession, ThreadHandler {
     this.sink({ type: "raw", line: raw });
     switch (method) {
       case "item/agentMessage/delta":
+        if (p.delta) this.sink({ type: "delta", text: p.delta, parentToolUseId: null });
+        return;
+      case "item/plan/delta":
         if (p.delta) this.sink({ type: "delta", text: p.delta, parentToolUseId: null });
         return;
       case "item/started": return this.itemStarted(p.item ?? {});
@@ -281,6 +305,9 @@ class CodexSession implements AgentSession, ThreadHandler {
 
   private itemCompleted(it: any) {
     switch (it.type) {
+      case "plan": // plan collaboration mode: the full markdown plan (no approval step; the user switches the mode back to execute)
+        if (it.text) this.sink({ type: "event", kind: "assistant_msg", payload: { text: it.text, id: it.id, plan: true }, text: it.text });
+        return;
       case "agentMessage":
         if (it.text) this.sink({ type: "event", kind: "assistant_msg", payload: { text: it.text, id: it.id, phase: it.phase ?? null }, text: it.text });
         return;
@@ -460,6 +487,7 @@ export class CodexAdapter implements AgentAdapter {
     reportsQuota: true,
     supportsMcp: true,
     supportsHardToolBlock: CODEX_HARD_TOOL_BLOCK_VERIFIED,
+    supportsPlanMode: true, // experimental plan collaboration mode, per turn (m0-results K.4, P)
   };
   readonly server: CodexAppServer;
   /** Separate app-server for chat/maestro roles; its CODEX_HOME is an isolated temp copy (S5c). */
@@ -475,8 +503,8 @@ export class CodexAdapter implements AgentAdapter {
     this.dataDir = o.dataDir;
     this.o = o;
     cleanupStaleCodexHomes(isolatedHomeRoot(o.dataDir)); // crashed daemon left temp homes (credential copies) behind
-    this.server = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs });
-    this.isolatedServer = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs,
+    this.server = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs, experimentalApi: true });
+    this.isolatedServer = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs, experimentalApi: true,
       isolatedHome: { root: isolatedHomeRoot(o.dataDir), stableDir: chatHomeDir(o.dataDir), realHome: realCodexHome(o.baseEnv ?? process.env) }, allowedMcpServers: [MCP_SERVER_NAME] });
     for (const [srv, name] of [[this.server, "codex-app-server.err"], [this.isolatedServer, "codex-app-server-isolated.err"]] as const) {
       const errLog = path.join(o.dataDir, name);
@@ -503,7 +531,9 @@ export class CodexAdapter implements AgentAdapter {
       for (const m of r?.data ?? []) {
         if (m.hidden) continue;
         const id = String(m.model ?? m.id);
-        out.push({ id, label: m.displayName || id, ...(m.description ? { description: m.description } : {}), ...(m.isDefault ? { isDefault: true } : {}) });
+        const efforts = (m.supportedReasoningEfforts ?? []).map((e: any) => String(e?.reasoningEffort ?? "")).filter(Boolean);
+        out.push({ id, label: m.displayName || id, ...(m.description ? { description: m.description } : {}), ...(m.isDefault ? { isDefault: true } : {}),
+          ...(efforts.length ? { efforts, ...(m.defaultReasoningEffort ? { defaultEffort: String(m.defaultReasoningEffort) } : {}) } : {}) });
       }
       cursor = r?.nextCursor ?? null;
       if (!cursor) break;
@@ -547,7 +577,7 @@ export class CodexAdapter implements AgentAdapter {
     let runCwd: string | undefined;
     if (isolated) { runCwd = path.join(this.dataDir, "sessions", spec.sessionId, "cwd"); fs.mkdirSync(runCwd, { recursive: true, mode: 0o700 }); }
     const settings = codexThreadSettings({ ...spec, runCwd, codexPackageDir: isolated ? this.codexPackageDir() : undefined });
-    const s = new CodexSession(this, isolated ? this.isolatedServer : this.server, settings, sink, isolated);
+    const s = new CodexSession(this, isolated ? this.isolatedServer : this.server, settings, sink, isolated, { mode: spec.permissionMode, effort: spec.effort });
     await s.open(resumeId);
     this.sessions.add(s);
     return s;

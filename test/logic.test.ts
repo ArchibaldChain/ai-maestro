@@ -91,3 +91,16 @@ test("quotaAlert: only real windows at >= 80% / >= 95%, dismissal per level, oth
   assert.equal(L.quotaAlert(q(0.85, 0.2), { [y.key]: 1 }), null); // dismissed yellow stays hidden
   assert.equal(L.quotaAlert(q(0.96, 0.2), { [y.key]: 1 }).level, "red"); // but red shows again
 });
+
+test("permission modes UI logic: auto only for workers, no bypass-like mode exists, effort choices per agent / model", () => {
+  const L = (globalThis as any).MaestroLogic;
+  assert.deepEqual(L.modesFor({ role: "chat" }).map((m: any) => m.id), ["manual", "default", "accept_edits", "plan"]);
+  assert.deepEqual(L.modesFor({ role: "worker" }).map((m: any) => m.id), ["manual", "default", "auto", "accept_edits", "plan"]);
+  assert.ok(!L.MODES.some((m: any) => /bypass|full|yolo|dangerous/i.test(m.id + m.label)));
+  assert.equal(L.modeLabel("accept_edits"), "Accept edits");
+  assert.deepEqual(L.effortChoices({ efforts: ["low", "high"], models: [] }, ""), ["low", "high"]);
+  const codex = { models: [{ id: "a", isDefault: true, efforts: ["low", "medium"] }, { id: "b", efforts: ["low", "max"] }] };
+  assert.deepEqual(L.effortChoices(codex, ""), ["low", "medium"]);
+  assert.deepEqual(L.effortChoices(codex, "b"), ["low", "max"]);
+  assert.deepEqual(L.effortChoices({ models: [] }, ""), []);
+});
