@@ -1,6 +1,7 @@
 # 调研：复用开源 UI 与 ACP（Agent Client Protocol）作为 adapter 层
 
 > 状态：只读调研（2026-11-29）。没有 clone、安装或运行任何第三方代码；只读了 README / 官方文档 / GitHub 上的源码文件。本文不改 design.md，结论由用户决定是否并入。
+> **更新（2026-11-30，三十）**：五个遗漏功能里的**图片输入已实现并验证**（实验 1 与实验 4 已做，结果见 m0-results.md R：Claude 的 `image` 块与 Codex 的 `localImage` 都可用，Codex chat 沙箱不挡 `localImage`，data URL 会回显进 raw 日志所以用路径）；其余四项（@ 提及、斜杠命令、语音、外部 MCP）仍按本文原状，未做。
 > 标注：**DOCUMENTED** = 官方文档或 README（附 URL）；**READ-IN-SOURCE** = 读了对方源码文件（附文件 URL，读的是 2026-11-29 的 `main`）；**INFERRED** = 推断；**NOT VERIFIED** = 没查到或没测。我们自己的事实引用 `docs/m0-results.md` 的节号（OBSERVED）。
 > 读源码用的是抓取工具给出的摘要，不是逐行审计；标 READ-IN-SOURCE 的结论可信度高于 INFERRED，但仍不能替代安全审计。
 

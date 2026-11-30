@@ -76,8 +76,10 @@
       <div class="home-inner col">
         <div class="hero"><span class="mark big" aria-hidden="true"></span><h1>What should we work on?</h1></div>
         <form id="new-form" class="composer new-composer" autocomplete="off">
+          <div id="new-att" class="att-row" hidden></div>
           <textarea id="new-msg" rows="2" placeholder="Describe a task (optional first message)" enterkeyhint="send"></textarea>
           <div class="comp-bar">
+            <button type="button" class="ibtn round" id="new-plus" aria-label="Attach images" title="Attach images (or paste / drop them)"><i data-icon="plus"></i></button>
             <div class="chips">
               <button type="button" class="chip" id="chip-cwd" aria-haspopup="dialog"><i data-icon="folder"></i><span id="chip-cwd-val">Choose folder</span></button>
               <button type="button" class="chip sel" id="new-agent-chip" title="Agent (fixed after creation)" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="agent-val">Claude</span><i data-icon="chevDown" class="chip-chev"></i></button>
@@ -121,9 +123,10 @@
       <div id="log" class="log"><div id="log-inner" class="col conv"></div></div>
       <div class="composer-wrap">
         <form id="send-form" class="composer col">
+          <div id="msg-att" class="att-row" hidden></div>
           <textarea id="msg" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
           <div class="comp-bar">
-            <button type="button" class="ibtn round" id="plus" aria-label="Session actions" title="Session actions"><i data-icon="plus"></i></button>
+            <button type="button" class="ibtn round" id="plus" aria-label="Attach images" title="Attach images (or paste / drop them)"><i data-icon="plus"></i></button>
             <div class="chips sess-chips">
               <button type="button" class="chip sel" id="mode-chip" title="Permission mode" aria-haspopup="menu" aria-expanded="false"><i data-icon="shield"></i><span class="chip-val" id="mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
               <select id="mode-sel" class="state" aria-label="Permission mode" hidden></select>
@@ -155,6 +158,11 @@
   </aside>
 </div>
 
+<input type="file" id="file-in" accept="image/*" multiple hidden>
+<div id="lb" class="lb" hidden role="dialog" aria-label="Image" aria-modal="true">
+  <div class="lb-bar"><a id="lb-open" class="btn" target="_blank" rel="noopener">Open in new tab</a><button type="button" id="lb-close" class="ibtn" aria-label="Close"><i data-icon="x"></i></button></div>
+  <img id="lb-img" alt="Attached image">
+</div>
 <div id="menu" class="menu" role="menu" tabindex="-1" hidden></div>
 <div id="quota-pop" class="pop" hidden></div>
 <div id="toast" class="toast" hidden></div>

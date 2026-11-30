@@ -976,3 +976,37 @@ PATH 里没有 bwrap（`PATH=<只含 claude 二进制符号链接的目录>`）�
 - 能做到：写入限制在 worktree + 它的 git 元数据（hooks / config 受保护）、loopback 与直连网络关闭、外网按主机逐个问我们、`dangerouslyDisableSandbox` 可整体关闭、缺依赖时拒绝启动、subagent 同样受限、worktree 内 `git add <file>`/`commit` 可用、worker 写不了 `.claude/settings*.json`、`.mcp.json` 等。
 - **做不到 / 残留风险**：(1) 读不受限，必须靠 `denyRead` 列表（凭据目录、数据目录）——没列的路径（如其他项目的 `.env`）可读；经已批准的主机可被带出。(2) 主仓库 `.git` 的 refs / objects 可写：worker 能建 / 改任何分支（含 main，已验证建分支）；无法用 deny/allow 键收窄到 `maestro/*`。(3) 沙箱内 `git add -A` 不可用。(4) 一个有 `Bash` 的 reviewer / tester 如果也 autoAllow，会绕过 `policy.ts` 的 role 限制（reviewer 只读 allowlist），所以我们对它们不开 autoAllow。
 - NOT VERIFIED：用户 `~/.claude/settings.json`（未读）里若有 `sandbox.excludedCommands` / `allowUnsandboxedCommands:true` 会不会与我们的 `--settings` 合并（`allowUnsandboxedCommands:false` 在我们的 `--settings` 里，布尔值通常是最后一个来源赢，但没测用户级 settings）；项目 settings 是否在 `-p` 下加载；`excludedCommands` 的真实语义；`config.worktree` / `core.hooksPath` 能否被利用；长跑稳定性与性能开销（每条命令多一次 bwrap）；`npm install`、`docker`、需要 unix socket / loopback 的工具；bwrap 在运行中途不可用；嵌套 / `enableWeakerNestedSandbox`；沙箱对 `WebFetch` / `WebSearch`（我们本来不给）；Codex 不受影响（本节只测 Claude）。
+
+## R. 图片输入实测（2026-11-30，Claude Code 2.1.329，codex-cli 0.154.0，模型 haiku / gpt-5.6-luna）
+
+方法：干净 env（无 API key，Claude 子进程只有 HOME/PATH/USER/LANG/TERM），scratch 在 `/var/tmp`；图片用 ffmpeg `drawtext` 画词（`PINEAPPLE42`、`KIWI7`）；Claude 用与生产相同的参数（`-p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio --strict-mcp-config --tools ""`，chat 配置）直连；Codex 用 `CodexAppServer` + 生产的 `codexThreadSettings`（chat = 隔离 CODEX_HOME + `chat_min`；worker = `workspace-write`）。驱动脚本在 scratch，未入库；入库的真实回归是 `npm run e2e:images`。
+
+### R.1 Claude（OBSERVED）
+
+- **stream-json 的 user 消息带 `image` 块可用**：`content:[{type:"image",source:{type:"base64",media_type,data}},{type:"text",text}]`，模型读出了图里的词和背景色。PNG、JPEG、WebP、GIF 都行；`--tools ""` 的 chat 配置照常工作；一条消息两张图（逐个读出）也行。
+- **`--resume` 后仍记得图**：第一个进程发图后退出，第二个进程 `--resume <session_id>` 问“之前那张图里的词”，答对。（CLI 自己把图存进 `~/.claude/projects/<cwd>/*.jsonl`，我们管不到那份。）
+- **stdout 不回显用户消息**，所以 `raw.jsonl`（只记 CLI 的 stdout）里没有图片字节；不用加 `--replay-user-messages`。
+- **声明类型不被检查**：PNG 字节声明成 `image/jpeg` 照样读对（CLI/API 自己嗅探）。所以类型必须由我们按魔数判定。
+- **坏图不报错**：SVG（`image/svg+xml`）和“文本文件冒充 png”都不是错误——`result.is_error:false`，模型只是说“图没传过来，无法读取尺寸”。即不会有错误形态可供捕获，**不校验就会静默丢图**。
+- **大小**（均 `is_error:false`，模型读对）：4000×3000、8000×8000、12000×3000 的纯色 PNG（几十~几百 KB）都行（CLI 自己缩放）；随机噪声 PNG 3.4 MB / 9.6 MB / 16 MB / **48 MB（单行 stdin 约 65 MB）** 都被接受并答对。没有试到上限；我们自己限制（见下）。
+
+### R.2 Codex（OBSERVED）
+
+- `codex app-server generate-json-schema`：`TurnStartParams.input[]` 的 `UserInput` 有 `{type:"image",url,detail?}`、`{type:"localImage",path,detail?}`（另有 audio / localAudio / skill / mention）。
+- **chat（`chat_min`，隔离 home）与 worker 两种线程都能读图**：`image{url:"data:image/png;base64,…"}` 和 `localImage{path}` 都读对。
+- **`localImage` 的路径由 app-server 自己（沙箱外）读取**：chat 线程里路径是 `/var/tmp/...`（不在 `chat_min` 允许读的范围内）照样读成功。所以我们给 `<数据目录>/sessions/<id>/attachments/<hash>.<ext>` 即可，不需要放进沙箱可读位置。
+- **`image{url}` 的 data URL 会被 app-server 回显进通知流**：`item/started` / `item/completed` 的 `userMessage.content[].url` 含完整 base64，会进 `raw.jsonl`；`localImage` 的回显只有路径。**所以选 `localImage`**，另外对 raw 行做 base64 擦除作为兜底。
+- **resume**：`localImage` 回合后 `thread/unsubscribe` → `thread/resume`，问“之前图里的词”答对；**删掉原文件后再 resume 也答对**（图已进 rollout）。
+- 大小：随机噪声 PNG 3.4 / 9.6 / 16 MB 的 `localImage` 都行，9.6 MB 的 data URL 也行；8000×8000、12000×3000 纯色 PNG 行。
+- 坏图同样**不报错**：SVG、文本冒充 png 的回合 `status:completed`，模型说“没能加载图片”；路径不存在也是 completed，模型说 file-not-found。`turn/start` 本身不拒绝。
+
+### R.3 经生产接线（`npm run e2e:images`，进程内 daemon，真实 CLI）
+
+Claude haiku chat 与 Codex chat（gpt-5.6-luna）各一次：上传 PNG（640×220，随机词）→ 发送 → 读回该词；会话 dormant 后唤醒再问 → 仍答对；唤醒后再带图发送 → 答对；event 行与 `raw.jsonl` 里没有 base64；`user_msg` 事件带引用。全部通过。模型有时把词读成带空格（“QUINCE DVBB”）或把 0 读成 O，脚本因此用无易混字母的随机词并忽略空白。
+
+### R.4 未验证
+
+- 动画 GIF 是否逐帧给模型（浏览器端未重新编码时原文件直接发出）；HEIC 只在浏览器能解码时（Safari / iOS）被转成 PNG/JPEG，Chrome 桌面解码 HEIC 会失败（提示不支持）；iOS 相机/相册的 `<input accept="image/*">` 行为未在真机测。
+- 各 API 的真实上限（5 MB / 8000 px 之类）：本机只证明“CLI 接受 48 MB 的 stdin 行并答对”，没有找到失败点；我们的 8 MB/张、20 MB/条、5 张、8000 px 是自设值。
+- 提示注入：图里的文字对模型等同用户输入，没有做对抗测试。
+- Codex 的 rollout 里含图片字节（`codex-chat-home` 下），Claude 的 `~/.claude/projects` 同样；删除 session 时我们只删自己的 `attachments/` 目录，**这两份 CLI 自己的副本不会被清**。

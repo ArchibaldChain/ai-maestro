@@ -216,5 +216,44 @@
     return [...new Set(ms.flatMap((x) => x.efforts || []))];
   }
 
-  root.MaestroLogic = { MODES, modeLabel, modesFor, effortChoices, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+  // ---- image attachments (composer): which files are accepted, when and how to downscale / re-encode before upload ----
+  // The server re-checks everything (magic bytes, 8 MB per image, 5 per message, 20 MB per message, 8000 px); these numbers only keep
+  // phone photos small. Pure functions: the DOM / canvas part lives in app.js.
+  const IMG = { types: ["image/png", "image/jpeg", "image/webp", "image/gif"], maxImages: 5, maxSide: 2000, targetBytes: 3 * 1024 * 1024, hardBytes: 8 * 1024 * 1024 };
+  /** "ok" (try it), "svg" (refused: scripts), "other" (not an image). A file without a type is tried: the decoder decides. */
+  function classifyImage(f) {
+    const type = str(f && f.type).toLowerCase(), name = str(f && f.name).toLowerCase();
+    if (type === "image/svg+xml" || (!type && /\.svgz?$/.test(name))) return "svg";
+    if (type.startsWith("image/") || !type) return "ok";
+    return "other";
+  }
+  /** Image files out of a clipboard / drop item list ([{kind, type, getAsFile}] or File[]), in order. */
+  function imageFiles(items) {
+    const out = [];
+    for (const it of Array.from(items || [])) {
+      const f = it && typeof it.getAsFile === "function" ? (it.kind === "file" ? it.getAsFile() : null) : it;
+      if (f && classifyImage(f) !== "other") out.push(f);
+    }
+    return out;
+  }
+  /** How many of `n` new images fit next to `have` already attached ones. */
+  const imageRoom = (have, n) => Math.max(0, Math.min(n, IMG.maxImages - have));
+  /**
+   * What to do with a decoded image { type, size, width, height }: keep the original bytes, or re-encode at `width` x `height`
+   * trying `steps` in order until one is below the target (the last one is used regardless). PNG first only when it helps
+   * (downscaling, or a type change); photos and big PNGs go straight to JPEG.
+   */
+  function planImage(f) {
+    const type = str(f.type).toLowerCase(), w = f.width, h = f.height, longest = Math.max(w, h);
+    const scale = longest > IMG.maxSide ? IMG.maxSide / longest : 1;
+    const allowed = IMG.types.includes(type);
+    const reencode = !allowed || scale < 1 || f.size > IMG.targetBytes;
+    const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
+    const jpegs = [0.9, 0.8, 0.7, 0.55].map((quality) => ({ type: "image/jpeg", quality }));
+    const pngFirst = type !== "image/jpeg" && (scale < 1 || !allowed) && !(f.size > IMG.targetBytes && scale === 1);
+    return { reencode, width, height, steps: !reencode ? [] : pngFirst ? [{ type: "image/png" }, ...jpegs] : jpegs };
+  }
+  const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
+
+  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);

@@ -137,3 +137,37 @@ test("menuStep: arrow keys skip separators and disabled items and wrap", () => {
   assert.equal(L.menuStep([{ sep: true }, { disabled: true }], -1, 1), -1);
   assert.equal(L.menuStep([], 0, 1), -1);
 });
+
+test("images: classify, pick files out of clipboard items, room, and the downscale / re-encode plan", () => {
+  assert.equal(L.classifyImage({ type: "image/png", name: "a.png" }), "ok");
+  assert.equal(L.classifyImage({ type: "image/svg+xml", name: "a.svg" }), "svg");
+  assert.equal(L.classifyImage({ type: "", name: "ICON.SVG" }), "svg");
+  assert.equal(L.classifyImage({ type: "image/heic", name: "a.heic" }), "ok"); // the decoder decides; the plan converts it
+  assert.equal(L.classifyImage({ type: "", name: "photo" }), "ok");
+  assert.equal(L.classifyImage({ type: "application/pdf", name: "a.pdf" }), "other");
+  const png = { type: "image/png", name: "x" };
+  const items = [{ kind: "string", type: "text/plain", getAsFile: () => null }, { kind: "file", type: "image/png", getAsFile: () => png },
+    { kind: "file", type: "application/pdf", getAsFile: () => ({ type: "application/pdf", name: "p" }) }];
+  assert.deepEqual(L.imageFiles(items), [png]);
+  assert.deepEqual(L.imageFiles([png, { type: "text/plain", name: "t" }]), [png]); // a FileList / File[]
+  assert.deepEqual(L.imageFiles(null), []);
+  assert.deepEqual([L.imageRoom(0, 3), L.imageRoom(3, 4), L.imageRoom(5, 1), L.imageRoom(2, 0)], [3, 2, 0, 0]);
+  const MB = 1048576;
+  // small allowed image: untouched
+  assert.deepEqual(L.planImage({ type: "image/png", size: 200000, width: 1200, height: 800 }), { reencode: false, width: 1200, height: 800, steps: [] });
+  // 4000x3000 screenshot PNG: scaled so the longest side is 2000, PNG first, then JPEG fallbacks
+  const big = L.planImage({ type: "image/png", size: 5 * MB, width: 4000, height: 3000 });
+  assert.deepEqual([big.reencode, big.width, big.height], [true, 2000, 1500]);
+  assert.deepEqual(big.steps.map((s: any) => s.type), ["image/png", "image/jpeg", "image/jpeg", "image/jpeg", "image/jpeg"]);
+  // a phone photo: JPEG stays JPEG, only quality steps
+  const photo = L.planImage({ type: "image/jpeg", size: 6 * MB, width: 4032, height: 3024 });
+  assert.deepEqual([photo.width, photo.height], [2000, 1500]);
+  assert.ok(photo.steps.every((s: any) => s.type === "image/jpeg") && photo.steps[0].quality > photo.steps.at(-1).quality);
+  // heavy PNG without scaling: JPEG directly (a PNG re-encode would not get smaller)
+  assert.equal(L.planImage({ type: "image/png", size: 4 * MB, width: 1800, height: 1000 }).steps[0].type, "image/jpeg");
+  // a type the server refuses (HEIC) is converted even when small
+  const heic = L.planImage({ type: "image/heic", size: 100000, width: 800, height: 600 });
+  assert.deepEqual([heic.reencode, heic.steps[0].type], [true, "image/png"]);
+  assert.equal(L.planImage({ type: "image/gif", size: 1000, width: 10, height: 10 }).reencode, false);
+  assert.deepEqual([L.fmtBytes(512), L.fmtBytes(2048), L.fmtBytes(3 * MB)], ["512 B", "2 KB", "3.0 MB"]);
+});

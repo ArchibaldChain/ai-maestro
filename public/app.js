@@ -699,9 +699,22 @@ function createConversation(root, opts) {
         // who sent it: the user, the parent session (task / send_to_session) or a sub-session notice (wake)
         const ORIGIN = { "tool:spawn_subsession": "Task from parent session", "tool:send_to_session": "Message from parent session", "tool:start_session": "Started by Maestro", wake: "Sub-session notice", handoff: "Handoff brief", "approval-request": "Approval request from sub-session" };
         const origin = ORIGIN[e.trigger];
-        const w = el("div", "msg-user" + (origin ? " from-session" : ""));
+        const imgs = Array.isArray(p.images) ? p.images.filter((i) => i && /^[0-9a-f]{64}\.(png|jpg|webp|gif)$/.test(i.id)) : [];
+        const w = el("div", "msg-user" + (origin ? " from-session" : "") + (imgs.length ? " has-img" : ""));
         if (origin) w.append(el("div", "msg-origin", origin));
-        w.append(el("div", "bubble", p.text)); put(w); break;
+        if (imgs.length) {
+          // thumbnails come back through the authenticated attachments endpoint (cookie); a click opens the lightbox
+          const row = el("div", "msg-imgs");
+          for (const i of imgs) {
+            const src = `/api/sessions/${e.session_id}/attachments/${i.id}`;
+            const b = el("button", "msg-img"); b.type = "button"; b.title = `${i.width}\u00d7${i.height}`; b.setAttribute("aria-label", `Open image ${i.width} by ${i.height}`);
+            const im = el("img"); im.src = src; im.alt = "Attached image"; im.loading = "lazy"; im.width = i.width; im.height = i.height; im.decoding = "async";
+            b.append(im); b.onclick = () => opts.openImage && opts.openImage(src); row.append(b);
+          }
+          w.append(row);
+        }
+        if (p.text) w.append(el("div", "bubble", p.text));
+        put(w); break;
       }
       case "assistant_msg": assistant(p.text || ""); break;
       case "subagent": {
@@ -793,7 +806,7 @@ function createConversation(root, opts) {
 
 // ==== 4. App ====
 
-const state = { sessions: new Map(), approvals: [], quota: {}, current: null, lastSeq: 0, es: null, loading: false, buf: [], view: null };
+const state = { sessions: new Map(), agents: {}, approvals: [], quota: {}, current: null, lastSeq: 0, es: null, loading: false, buf: [], view: null };
 const AGENT_LABEL = { claude: "Claude", codex: "Codex" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", waking: "Waking", idle: "Idle", awaiting_input: "Needs input", dormant: "Dormant", error: "Error", archived: "Archived" };
 const store = {
@@ -818,6 +831,152 @@ function toast(msg) {
   const t = $("toast"); t.textContent = msg; t.hidden = false;
   clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 4500);
 }
+
+// ---- image attachments: paste, drop, file picker -> thumbnails above the text box -> uploaded with the message ----
+// Pictures are decoded in the browser and, when big, downscaled (longest side 2000 px) and re-encoded (see MaestroLogic.planImage) before the
+// upload; the server checks type (magic bytes), size and dimensions again. Pending images are blobs in memory only (blob: thumbnails).
+const att = { chat: [], new: [], sending: false, carry: null };
+const ATT = { chat: { row: "msg-att", form: "send-form", ta: "msg" }, new: { row: "new-att", form: "new-form", ta: "new-msg" } };
+let attSeq = 0;
+const canImages = (agent) => !!(state.agents[agent] && state.agents[agent].capabilities && state.agents[agent].capabilities.supportsImages);
+const agentOf = (which) => (which === "chat" ? (state.sessions.get(state.current) || {}).agent : $("new-agent").value);
+
+async function prepareImage(file) {
+  const L = globalThis.MaestroLogic;
+  let bmp;
+  try { bmp = await createImageBitmap(file); }
+  catch { throw new Error("could not read this image (damaged, or a format this browser cannot decode)"); }
+  try {
+    const plan = L.planImage({ type: file.type, size: file.size, width: bmp.width, height: bmp.height });
+    if (!plan.reencode) return { blob: file, width: bmp.width, height: bmp.height };
+    let out = null;
+    for (const step of plan.steps) {
+      const cv = document.createElement("canvas"); cv.width = plan.width; cv.height = plan.height;
+      const ctx = cv.getContext("2d");
+      if (step.type === "image/jpeg") { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, plan.width, plan.height); } // no alpha in JPEG
+      ctx.drawImage(bmp, 0, 0, plan.width, plan.height);
+      const blob = await new Promise((r) => cv.toBlob(r, step.type, step.quality));
+      if (!blob || blob.type !== step.type) continue;
+      out = blob;
+      if (blob.size <= L.IMG.targetBytes) break;
+    }
+    if (!out) throw new Error("could not compress this image");
+    if (out.size > L.IMG.hardBytes) throw new Error(`still ${L.fmtBytes(out.size)} after compression (limit ${L.fmtBytes(L.IMG.hardBytes)})`);
+    return { blob: out, width: plan.width, height: plan.height };
+  } finally { if (bmp.close) bmp.close(); }
+}
+
+function renderAtt(which) {
+  const row = $(ATT[which].row), list = att[which];
+  row.textContent = ""; row.hidden = !list.length;
+  for (const it of list) {
+    const d = el("div", "att" + (it.url ? "" : " busy"));
+    if (it.url) { const im = el("img"); im.src = it.url; im.alt = it.name; d.append(im); }
+    d.title = it.blob ? `${it.name} · ${it.width}×${it.height} · ${globalThis.MaestroLogic.fmtBytes(it.blob.size)}` : `${it.name} (preparing…)`;
+    const x = el("button", "att-x"); x.type = "button"; x.setAttribute("aria-label", `Remove ${it.name}`); x.append(icon("x"));
+    x.onclick = () => removeAtt(which, it.key);
+    d.append(x); row.append(d);
+  }
+  if (which === "chat") syncSend(); else newSubmitState();
+}
+function removeAtt(which, key) {
+  const i = att[which].findIndex((x) => x.key === key);
+  if (i < 0) return;
+  if (att[which][i].url) URL.revokeObjectURL(att[which][i].url);
+  att[which].splice(i, 1); renderAtt(which);
+}
+function clearAtt(which) {
+  for (const it of att[which]) if (it.url) URL.revokeObjectURL(it.url);
+  att[which] = []; renderAtt(which);
+}
+const attReady = (which) => { const ok = att[which].every((i) => i.url); if (!ok) toast("Still preparing the images…"); return ok; };
+
+async function addImages(which, files) {
+  const L = globalThis.MaestroLogic, agent = agentOf(which);
+  const list = Array.from(files || []);
+  if (!list.length) return;
+  if (!agent || !canImages(agent)) { toast(`${AGENT_LABEL[agent] || "This agent"} sessions cannot take images`); return; }
+  if (which === "chat" && (state.sessions.get(state.current) || {}).archived_at) return;
+  const notes = [];
+  if (L.imageRoom(att[which].length, list.length) < list.length) notes.push(`At most ${L.IMG.maxImages} images per message`);
+  for (const f of list) {
+    if (!L.imageRoom(att[which].length, 1)) break;
+    const name = f.name || "pasted image";
+    const cls = L.classifyImage(f);
+    if (cls === "svg") { notes.push(`${name}: SVG is not accepted (it can carry scripts); use PNG, JPEG, WebP or GIF`); continue; }
+    if (cls === "other") { notes.push(`${name}: not an image`); continue; }
+    const it = { key: ++attSeq, name, blob: null, url: null, width: 0, height: 0 };
+    att[which].push(it); renderAtt(which);
+    try { Object.assign(it, await prepareImage(f)); it.url = URL.createObjectURL(it.blob); }
+    catch (e) { const i = att[which].indexOf(it); if (i >= 0) att[which].splice(i, 1); notes.push(`${name}: ${e.message}`); }
+    renderAtt(which);
+  }
+  if (notes.length) toast(notes.join(" · "));
+}
+
+async function uploadAll(sessionId, items) {
+  const ids = [];
+  for (const it of items) {
+    const r = await fetch(`/api/sessions/${sessionId}/attachments`, { method: "POST", credentials: "same-origin",
+      headers: { "content-type": it.blob.type || "application/octet-stream" }, body: it.blob });
+    if (r.status === 401) { showLogin(); throw new Error("unauthorized"); }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`${it.name}: ${j.error || r.statusText}`);
+    ids.push(j.id);
+  }
+  return ids;
+}
+/** The new-session upload failed after the session was created: text and images move to that session's composer. */
+function restoreCarry(id) {
+  const c = att.carry;
+  if (!c || c.id !== id || !c.failed) return;
+  att.carry = null;
+  $("msg").value = c.text; autosize($("msg")); att.chat = c.imgs; renderAtt("chat");
+}
+
+let fileFor = "chat";
+function pickFiles(which) {
+  const agent = agentOf(which);
+  if (!agent || !canImages(agent)) { toast(`${AGENT_LABEL[agent] || "This agent"} sessions cannot take images`); return; }
+  fileFor = which; $("file-in").click();
+}
+$("file-in").onchange = () => { const f = Array.from($("file-in").files || []); $("file-in").value = ""; addImages(fileFor, f); };
+$("plus").onclick = () => pickFiles("chat");
+$("new-plus").onclick = () => pickFiles("new");
+for (const which of ["chat", "new"]) {
+  $(ATT[which].ta).addEventListener("paste", (ev) => {
+    const cd = ev.clipboardData; if (!cd) return;
+    const files = globalThis.MaestroLogic.imageFiles(cd.items && cd.items.length ? cd.items : cd.files);
+    // a copied spreadsheet range or web text also carries a picture of itself: text wins when there is any
+    if (!files.length || cd.getData("text/plain").trim()) return;
+    ev.preventDefault(); addImages(which, files);
+  });
+}
+// Drop files anywhere in the window: onto the composer of the open view (a dropped file would otherwise navigate away from the app).
+const hasFiles = (ev) => !!ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files");
+const dropTarget = () => (state.view === "chat" ? "chat" : state.view === "home" ? "new" : null);
+const unmarkDrop = () => { for (const w of ["chat", "new"]) $(ATT[w].form).classList.remove("dragging"); };
+document.addEventListener("dragover", (ev) => {
+  if (!hasFiles(ev)) return;
+  ev.preventDefault();
+  const w = dropTarget(); unmarkDrop();
+  if (w) { ev.dataTransfer.dropEffect = "copy"; $(ATT[w].form).classList.add("dragging"); }
+});
+document.addEventListener("dragleave", (ev) => { if (!ev.relatedTarget) unmarkDrop(); });
+document.addEventListener("drop", (ev) => {
+  if (!hasFiles(ev)) return;
+  ev.preventDefault(); unmarkDrop();
+  const w = dropTarget();
+  if (w) addImages(w, globalThis.MaestroLogic.imageFiles(ev.dataTransfer.files));
+});
+
+function openLightbox(src) {
+  $("lb-img").src = src; $("lb-open").href = src; $("lb").hidden = false; document.body.classList.add("modal"); $("lb-close").focus();
+}
+function closeLightbox() { $("lb").hidden = true; $("lb-img").removeAttribute("src"); document.body.classList.remove("modal"); }
+$("lb-close").onclick = closeLightbox;
+$("lb").addEventListener("click", (ev) => { if (ev.target === $("lb") || ev.target === $("lb-img")) closeLightbox(); });
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !$("lb").hidden) { ev.stopPropagation(); closeLightbox(); } }, true);
 
 // ---- layout: views, sidebar drawer / collapse, right panel ----
 function show(view) {
@@ -1109,7 +1268,6 @@ async function toggleDev(id) {
 }
 function stopSession(id, cascade) { api("POST", `/api/sessions/${id}/stop`, cascade ? { cascade: true } : undefined).catch((e) => toast(e.message)); }
 $("title-btn").onclick = () => { const s = state.sessions.get(state.current); if (s && state.view === "chat") openMenu($("title-btn"), sessionActions(s)); };
-$("plus").onclick = () => { const s = state.sessions.get(state.current); if (s) openMenu($("plus"), sessionActions(s)); };
 $("dev-toggle").onclick = () => toggleDev(state.current);
 $("stop").onclick = () => stopSession(state.current);
 
@@ -1358,6 +1516,7 @@ function syncChips() {
 // Codex chat runs isolated (S5c) and has no dev mode.
 function syncNewForm() {
   const codex = $("new-agent").value === "codex";
+  $("new-plus").disabled = !canImages($("new-agent").value);
   if (codex) $("new-dev").checked = false;
   loadNewEffort();
   $("new-dev-row").hidden = codex;
@@ -1452,6 +1611,7 @@ $("new-form").onsubmit = async (ev) => {
   ev.preventDefault();
   const cwd = $("new-cwd").value.trim();
   if (!cwd) { $("new-err").textContent = "Choose a project directory first."; togglePop("pop-cwd", "new-cwd"); return; }
+  if (!attReady("new")) return;
   const btn = $("new-send"); btn.disabled = true;
   try {
     const agent = $("new-agent").value;
@@ -1460,10 +1620,21 @@ $("new-form").onsubmit = async (ev) => {
       permission_mode: $("new-mode").value || undefined, effort: $("new-effort").value || undefined });
     store.set("lastCwd", cwd); store.set("model:" + agent, modelValue());
     state.sessions.set(s.id, s); $("new-err").textContent = "";
-    const text = $("new-msg").value;
+    const text = $("new-msg").value, imgs = att.new;
     $("new-msg").value = ""; $("new-name").value = ""; syncChips(); autosize($("new-msg"));
+    if (imgs.length) {
+      // upload first: when it fails the session exists already, so the text and the images move to its composer for another try
+      att.carry = { id: s.id, text, imgs, failed: false }; att.new = []; renderAtt("new");
+    }
     location.hash = "s=" + s.id;
-    if (text.trim()) await api("POST", `/api/sessions/${s.id}/messages`, { text }).catch((e) => toast(e.message));
+    if (imgs.length) {
+      try {
+        const ids = await uploadAll(s.id, imgs);
+        await api("POST", `/api/sessions/${s.id}/messages`, { text, attachments: ids });
+        att.carry = null; for (const i of imgs) URL.revokeObjectURL(i.url);
+        if (state.current === s.id) { $("msg").value = ""; clearAtt("chat"); syncSend(); }
+      } catch (e) { toast(e.message); if (att.carry) att.carry.failed = true; if (state.current === s.id) restoreCarry(s.id); }
+    } else if (text.trim()) await api("POST", `/api/sessions/${s.id}/messages`, { text }).catch((e) => toast(e.message));
   } catch (e) { $("new-err").textContent = e.message; }
   finally { btn.disabled = false; }
 };
@@ -1570,6 +1741,7 @@ const conv = createConversation($("log-inner"), {
   },
   onError: (e) => toast(e.message),
   onDenial: addDenial,
+  openImage: (src) => openLightbox(src),
 });
 const busy = (s) => s && ["running", "waking", "awaiting_input"].includes(s.status);
 
@@ -1686,7 +1858,7 @@ $("effort-sel").onchange = () => setSessionPatch({ effort: $("effort-sel").value
 function renderArchBar(s) {
   const bar = $("arch-bar"), arch = !!s.archived_at;
   bar.textContent = ""; bar.hidden = !arch;
-  $("msg").disabled = arch; $("mode-chip").disabled = arch; $("effort-chip").disabled = arch; $("plus").disabled = false;
+  $("msg").disabled = arch; $("mode-chip").disabled = arch; $("effort-chip").disabled = arch; $("plus").disabled = arch || !canImages(s.agent);
   $("msg").placeholder = arch ? "Archived: unarchive to continue" : "Message";
   $("dev-toggle").disabled = arch; $("stop").disabled = arch;
   if (!arch) return;
@@ -1725,11 +1897,11 @@ function renderTreeBar(s) {
 }
 function syncSend() {
   const s = state.sessions.get(state.current);
-  const has = !!$("msg").value.trim();
+  const has = !!$("msg").value.trim() || att.chat.length > 0;
   const stop = !has && busy(s);
   const b = $("send");
   b.classList.toggle("stop", stop); b.classList.toggle("ready", has);
-  b.disabled = (!has && !stop) || !!(s && s.archived_at);
+  b.disabled = (!has && !stop) || !!(s && s.archived_at) || att.sending;
   b.setAttribute("aria-label", stop ? "Stop process" : "Send"); b.title = stop ? "Stop process" : "Send";
 }
 
@@ -1743,6 +1915,7 @@ function addDenial(text) {
 
 async function openSession(id) {
   closeMenu();
+  if (state.current !== id) clearAtt("chat");
   state.current = id; state.lastSeq = 0; state.loading = true; state.buf = [];
   conv.reset();
   $("denials").textContent = ""; $("denials-box").hidden = true; $("denials-n").textContent = "0";
@@ -1756,6 +1929,7 @@ async function openSession(id) {
   } catch (e) { console.error("openSession", e); toast(e.message); }
   finally { if (state.current === id) { state.loading = false; state.buf = []; renderHead(); } }
   scrollDown(true);
+  restoreCarry(id);
   if (!isTouch()) $("msg").focus();
 }
 function goHome() {
@@ -1772,11 +1946,24 @@ window.addEventListener("hashchange", route);
 
 $("send-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  const text = $("msg").value;
-  if (!text.trim()) { if (busy(state.sessions.get(state.current))) stopSession(state.current); return; }
-  $("msg").value = ""; autosize($("msg")); syncSend();
-  try { await api("POST", `/api/sessions/${state.current}/messages`, { text }); scrollDown(true); }
-  catch (e) { toast(e.message); $("msg").value = text; autosize($("msg")); syncSend(); }
+  const text = $("msg").value, id = state.current, imgs = att.chat;
+  if (!text.trim() && !imgs.length) { if (busy(state.sessions.get(id))) stopSession(id); return; }
+  if (att.sending || !attReady("chat")) return;
+  if (!imgs.length) {
+    $("msg").value = ""; autosize($("msg")); syncSend();
+    try { await api("POST", `/api/sessions/${id}/messages`, { text }); scrollDown(true); }
+    catch (e) { toast(e.message); $("msg").value = text; autosize($("msg")); syncSend(); }
+    return;
+  }
+  // with images: upload them to this session first (text and thumbnails stay until the message is accepted)
+  att.sending = true; renderAtt("chat"); syncSend();
+  try {
+    const ids = await uploadAll(id, imgs);
+    await api("POST", `/api/sessions/${id}/messages`, { text, attachments: ids });
+    if (state.current === id) { $("msg").value = ""; autosize($("msg")); clearAtt("chat"); }
+    scrollDown(true);
+  } catch (e) { toast(e.message); }
+  finally { att.sending = false; renderAtt("chat"); syncSend(); }
 };
 function autosize(t) { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, window.innerHeight * 0.4) + "px"; }
 $("msg").addEventListener("input", () => { autosize($("msg")); syncSend(); });
@@ -1794,6 +1981,7 @@ async function refreshSessions() {
   try {
     const st = await api("GET", "/api/state");
     state.sessions = new Map([...st.sessions, ...(st.archived || [])].map((s) => [s.id, { ...(state.sessions.get(s.id) || {}), ...s }]));
+    state.agents = st.agents || state.agents;
     renderSessions(); renderHead();
     if (state.current && !state.sessions.has(state.current)) { state.current = null; location.hash = "new"; route(); }
   } catch {}
@@ -1844,7 +2032,7 @@ function connect() {
 async function boot() {
   const st = await api("GET", "/api/state");
   state.sessions = new Map([...st.sessions, ...(st.archived || [])].map((s) => [s.id, s]));
-  state.approvals = st.approvals; state.quota = st.quota || {};
+  state.approvals = st.approvals; state.quota = st.quota || {}; state.agents = st.agents || {};
   const c = store.get("lastCwd"); if (c && !$("new-cwd").value) $("new-cwd").value = c;
   state.view = null;
   syncNewForm(); newSubmitState(); renderQuota(); renderAwaiting(); connect();
