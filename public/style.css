@@ -109,23 +109,28 @@ body.sb-collapsed .sidebar { display: none; }
 .sb-more:hover { color: var(--fg); }
 @media (hover: hover) { .sb-row:hover .sb-more { display: inline-flex; } }
 .sb-empty { color: var(--faint); font-size: 13px; padding: 8px; }
-/* session tree: children indented under their parent, twisty to collapse, rollup chip on collapsed parents */
-.sb-row.child { margin-left: calc(var(--depth, 0) * 14px); }
-.sb-row.child::before { content: ""; position: absolute; left: -7px; top: 0; bottom: 0; border-left: 1px solid var(--line2); }
-.sb-twist { flex: none; width: 22px; height: 30px; display: inline-flex; align-items: center; justify-content: center; margin-right: -6px; border-radius: 6px; color: var(--faint); }
+/* session tree: every session of a project sits one fixed step (12px) inside its project; sub-sessions one more step with a guide line */
+.sb-list.in-proj { margin-left: 12px; }
+.sb-row.child { margin-left: 12px; }
+.sb-row.child::before { content: ""; position: absolute; left: -1px; top: 0; bottom: 0; border-left: 1px solid var(--line3); pointer-events: none; }
+.sb-twist { flex: none; width: 22px; height: 30px; display: inline-flex; align-items: center; justify-content: center; margin-right: -4px; border-radius: 6px; color: var(--faint); }
 .sb-twist:hover { color: var(--fg); background: var(--hover); }
 .sb-twist svg { width: 14px; height: 14px; transition: transform .15s; }
 .sb-twist.open svg { transform: rotate(90deg); }
-.sb-twist-pad { flex: none; width: 4px; }
+.sb-twist-pad { flex: none; width: 18px; }
+.in-proj .sb-open { padding-left: 4px; }
 .sb-roll { flex: none; font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 999px; background: var(--chip); color: var(--muted); }
 .sb-roll.busy { background: var(--accent-soft, var(--chip)); color: var(--accent); }
-.sb-proj { margin-top: 4px; }
-.sb-ph { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 34px; padding: 6px 8px; border-radius: 8px; color: var(--fg2); font-size: 13px; font-weight: 600; text-align: left; }
-.sb-ph:hover { background: var(--hover); }
-.sb-ph .ph-chev { width: 14px; height: 14px; flex: none; color: var(--faint); transition: transform .15s; }
+.sb-proj { margin-top: 10px; padding-top: 6px; border-top: 1px solid var(--line); }
+.sb-proj:first-child { margin-top: 2px; border-top: 0; padding-top: 0; }
+.sb-ph { display: flex; align-items: center; gap: 5px; width: 100%; min-height: 28px; padding: 4px 8px 4px 4px; border-radius: 6px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; text-align: left; }
+.sb-ph:hover { color: var(--fg); }
+.sb-ph .ph-chev { width: 13px; height: 13px; flex: none; color: var(--faint); transition: transform .15s; }
 .sb-ph.open .ph-chev { transform: rotate(90deg); }
+.sb-ph .ph-ic { width: 14px; height: 14px; flex: none; color: var(--faint); }
 .ph-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ph-count { flex: none; font-size: 11px; color: var(--faint); font-weight: 500; }
+.ph-count { flex: none; font-size: 11px; color: var(--faint); font-weight: 500; letter-spacing: 0; }
+.sb-ph .sb-roll { text-transform: none; letter-spacing: 0; }
 .upd-bar { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 90; min-height: 44px; padding: 0 16px; border-radius: 999px;
   background: var(--accent); color: #fff; font-size: 14px; box-shadow: var(--shadow); }
 .checklist { padding: 2px 12px 8px 14px; }
@@ -519,12 +524,12 @@ body.modal { overflow: hidden; }
   .topbar .spacer { flex: 0 0 4px; }
   .badge { top: 6px; right: 6px; }
   .sb-item, .sb-open { min-height: 44px; }
-  .sb-twist { width: 44px; height: 44px; margin-right: -12px; }
-  .sb-row.child { margin-left: calc(var(--depth, 0) * 12px); }
+  .sb-twist { width: 28px; height: 44px; margin-right: -8px; }
+  .sb-twist-pad { width: 20px; }
   .tb-parent { min-height: 44px; }
   .kid { width: 168px; }
   .sb-gh { padding-top: 14px; }
-  .sb-ph { min-height: 44px; }
+  .sb-ph { min-height: 44px; font-size: 11.5px; }
   input:not([type=checkbox]), textarea, select, .composer textarea { font-size: 16px; }
   .menu button { min-height: 44px; }
   .btn { min-height: 44px; }

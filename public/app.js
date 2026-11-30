@@ -1028,7 +1028,7 @@ function sessionRow(s, waiting, o = {}) {
     tw.append(icon("chevRight"));
     tw.onclick = (ev) => { ev.stopPropagation(); tree.toggle(s.id); };
     li.append(tw);
-  } else if (o.depth) li.append(el("span", "sb-twist-pad"));
+  } else if (o.inProj) li.append(el("span", "sb-twist-pad"));
   const b = el("button", "sb-open"); b.type = "button";
   b.title = `${s.name}\n${s.cwd}\n${AGENT_LABEL[s.agent] || s.agent} · ${s.model || "default model"} · ${roleLabel(s)} · ${statusLabel(s)}`;
   const t = el("span", "sb-title", s.name);
@@ -1069,7 +1069,7 @@ function renderSessions() {
     const sec = el("section", "sb-proj");
     const h = el("button", "sb-ph" + (pc ? "" : " open")); h.type = "button"; h.setAttribute("aria-expanded", String(!pc));
     h.title = g.name;
-    h.append(icon("chevRight", "ph-chev"), el("span", "ph-name", g.name));
+    h.append(icon("chevRight", "ph-chev"), icon("folder", "ph-ic"), el("span", "ph-name", g.name));
     if (pc && g.wait) h.append(el("span", "sb-roll wait", `${g.wait} need input`));
     else if (pc && g.pwait) h.append(el("span", "sb-roll busy", `${g.pwait} waiting for parent`));
     else if (pc && g.busy) h.append(el("span", "sb-roll busy", `${g.busy} running`));
@@ -1077,10 +1077,11 @@ function renderSessions() {
     h.onclick = () => tree.ptoggle(g.id);
     sec.append(h);
     if (!pc) {
-      const list = el("ul", "sb-list");
+      const list = el("ul", "sb-list in-proj");
+      // one fixed indent step for every session of the project; sub-sessions (any depth) get exactly one more step
       const put = (n, depth) => {
         const collapsed = tree.collapsed(n.s.id);
-        list.append(sessionRow(n.s, isWaiting(n.s, waiting, pwaiting), { depth, kids: n.kids, collapsed, descCount: n.desc, rollup: n.wait, pwaitN: n.pwait, busyN: n.busy, pw: pwaiting.has(n.s.id) }));
+        list.append(sessionRow(n.s, isWaiting(n.s, waiting, pwaiting), { inProj: true, depth: Math.min(depth, 1), kids: n.kids, collapsed, descCount: n.desc, rollup: n.wait, pwaitN: n.pwait, busyN: n.busy, pw: pwaiting.has(n.s.id) }));
         if (!collapsed) for (const k of n.kids) put(k, depth + 1);
       };
       for (const r of g.roots) put(r, 0);
