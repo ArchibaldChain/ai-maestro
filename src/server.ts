@@ -19,6 +19,10 @@ const STATIC: Record<string, [string, string]> = {
   "/errfmt.js": ["errfmt.js", "text/javascript; charset=utf-8"],
   "/logic.js": ["logic.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
+  "/favicon.ico": ["brand/favicon.ico", "image/x-icon"],
+  "/brand/logo.png": ["brand/logo.png", "image/png"],
+  "/brand/logo-192.png": ["brand/logo-192.png", "image/png"],
+  "/brand/logo-32.png": ["brand/logo-32.png", "image/png"],
 };
 
 /** Cheap fingerprint of the served front end (mtime+size), so an open page can notice it is stale after an update. */

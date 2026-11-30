@@ -72,6 +72,11 @@ test("HTTP + SSE: auth, create session, stream, approval allow/deny, usage, rate
     assert.equal((await fetch(base + "/api/state")).status, 401);
     assert.equal((await fetch(base + "/api/state", { headers: { authorization: "Bearer nope" } })).status, 401);
     assert.equal((await fetch(base + "/")).status, 200); // static shell is public, holds no data
+    for (const f of ["/brand/logo.png", "/brand/logo-192.png", "/favicon.ico"]) {
+      const r = await fetch(base + f);
+      assert.equal(r.status, 200, f);
+      assert.match(r.headers.get("content-type") ?? "", /^image\//);
+    }
     const login = await post("/api/login", { token }, {});
     assert.equal(login.status, 200);
     const cookie = login.headers.get("set-cookie")!.split(";")[0];

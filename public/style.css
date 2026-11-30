@@ -79,6 +79,7 @@ body.anon .sidebar, body.anon .topbar, body.anon .panel { display: none !importa
 body.sb-collapsed .sidebar { display: none; }
 .sb-head { display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 8px 0 14px; flex: none; }
 .brand { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; font-weight: 600; font-size: 16px; letter-spacing: -.01em; }
+.logo { width: 24px; height: 24px; border-radius: 50%; flex: none; display: block; }
 .mark { display: inline-flex; color: var(--accent); }
 .mark .ic { width: 18px; height: 18px; stroke-width: 2.6; }
 .mark.big .ic { width: 40px; height: 40px; stroke-width: 2.2; }
