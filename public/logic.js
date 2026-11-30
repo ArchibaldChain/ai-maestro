@@ -216,6 +216,10 @@
     return [...new Set(ms.flatMap((x) => x.efforts || []))];
   }
 
+  /** Text of the combined composer chip: "agent · model · Effort" (new form) or "model · Effort" (session, agent omitted). Empty parts are skipped. */
+  const capFirst = (x) => (x ? x.charAt(0).toUpperCase() + x.slice(1) : "");
+  const modelEffortLabel = (parts) => [parts.agent, parts.model || "Default", capFirst(parts.effort)].filter(Boolean).join(" \u00b7 ");
+
   // ---- image attachments (composer): which files are accepted, when and how to downscale / re-encode before upload ----
   // The server re-checks everything (magic bytes, 8 MB per image, 5 per message, 20 MB per message, 8000 px); these numbers only keep
   // phone photos small. Pure functions: the DOM / canvas part lives in app.js.
@@ -255,5 +259,5 @@
   }
   const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
 
-  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);

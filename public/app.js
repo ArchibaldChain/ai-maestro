@@ -1058,7 +1058,7 @@ function popMenu(anchor, items, o = {}) {
   m.textContent = ""; m.className = "menu"; m._onPick = o.onPick || null;
   const radio = !!o.radio || items.some((it) => it.checked);
   m.classList.toggle("has-check", radio);
-  m.setAttribute("aria-label", o.title || "Menu");
+  m.setAttribute("aria-label", o.title || o.label || "Menu");
   if (o.title) m.append(el("div", "pm-head", o.title));
   items.forEach((it, i) => {
     if (it.sep) { const d = el("div", "pm-sep"); d.setAttribute("role", "separator"); m.append(d); return; }
@@ -1119,7 +1119,7 @@ document.addEventListener("click", (ev) => {
   if (!qp.hidden && !qp.contains(ev.target) && !ev.target.closest(".quota")) qp.hidden = true;
   for (const id of ["pop-cwd", "pop-name"]) {
     const p = $(id);
-    if (!p.hidden && !p.contains(ev.target) && !ev.target.closest("#chip-cwd, #chip-name") && $("fsb").hidden) p.hidden = true;
+    if (!p.hidden && !p.contains(ev.target) && !ev.target.closest("#chip-cwd, #new-more") && $("fsb").hidden) p.hidden = true;
   }
 });
 window.addEventListener("resize", () => closeMenu());
@@ -1135,6 +1135,14 @@ function bindChoice(chipId, selId, title) {
     const items = [...sel.options].map((o) => ({ value: o.value, title: o.dataset.title || o.dataset.short || o.textContent, desc: o.dataset.desc || "", checked: o.value === sel.value, disabled: o.disabled }));
     popMenu(chip, items, { title, radio: true, onPick: (it) => { if (sel.value !== it.value) { sel.value = it.value; sel.dispatchEvent(new Event("change")); } } });
   };
+}
+
+/** Popover with several sections (headers) that each mirror a hidden <select>; a pick writes the select and fires its change event. */
+function selSection(items, header, sel) {
+  if (items.length) items.push({ sep: true });
+  items.push({ header });
+  for (const o of sel.options) items.push({ title: o.dataset.title || o.dataset.short || o.textContent, desc: o.dataset.desc || "", checked: o.value === sel.value, disabled: o.disabled,
+    run: () => { if (sel.value !== o.value) { sel.value = o.value; sel.dispatchEvent(new Event("change")); } } });
 }
 
 // A real process (or a queue slot) behind the session; "idle" alone just means "nothing happening".
@@ -1499,18 +1507,16 @@ const OTHER = "__other__";
 let modelsReq = 0;
 function selText(sel) { const o = sel.options[sel.selectedIndex]; return o ? (o.dataset.short || o.textContent) : ""; }
 function syncChips() {
-  $("agent-val").textContent = selText($("new-agent"));
-  $("model-val").textContent = $("new-model").value === OTHER ? ($("new-model-other").value.trim() || "Custom model") : selText($("new-model"));
+  const mdl = $("new-model").value === OTHER ? ($("new-model-other").value.trim() || "Custom model") : selText($("new-model"));
+  $("model-val").textContent = globalThis.MaestroLogic.modelEffortLabel({ agent: selText($("new-agent")), model: mdl, effort: $("new-effort").value });
   const cwd = $("new-cwd").value.trim();
   $("chip-cwd-val").textContent = cwd ? (cwd.split("/").filter(Boolean).pop() || "/") : "Choose folder";
   $("chip-cwd").title = cwd || "Project directory";
   $("chip-cwd").classList.toggle("need", !cwd);
-  const nm = $("new-name").value.trim();
-  $("chip-name-val").textContent = nm || "Name";
-  $("chip-name").classList.toggle("set", !!nm);
-  $("new-dev-row").classList.toggle("on", $("new-dev").checked);
+  const nm = $("new-name").value.trim(), dev = $("new-dev").checked;
+  $("new-more").classList.toggle("set", !!nm || dev);
+  $("new-more").title = "More options" + (dev || nm ? " (" + [dev ? "dev mode on" : "", nm ? "name: " + nm : ""].filter(Boolean).join(", ") + ")" : ": dev mode, name");
   $("new-mode-val").textContent = selText($("new-mode"));
-  $("new-effort-val").textContent = $("new-effort").value || "Effort";
 }
 // New sessions are always chat sessions (workers are started by a chat session via spawn_subsession).
 // Codex chat runs isolated (S5c) and has no dev mode.
@@ -1519,7 +1525,6 @@ function syncNewForm() {
   $("new-plus").disabled = !canImages($("new-agent").value);
   if (codex) $("new-dev").checked = false;
   loadNewEffort();
-  $("new-dev-row").hidden = codex;
   syncChips();
   loadModels($("new-agent").value);
 }
@@ -1544,7 +1549,6 @@ async function loadNewEffort() {
   es.textContent = ""; es.append(effortOption("", "Default"));
   for (const e of choices) es.append(effortOption(e, e));
   es.value = choices.includes(keep) ? keep : "";
-  $("new-effort-chip").hidden = !choices.length;
   syncChips();
 }
 function modelValue() { const v = $("new-model").value; return v === OTHER ? $("new-model-other").value.trim() : v; }
@@ -1573,8 +1577,22 @@ $("new-agent").onchange = syncNewForm;
 $("new-dev").onchange = syncChips;
 $("new-mode").onchange = syncChips; $("new-effort").onchange = syncChips;
 initNewModes();
-bindChoice("new-agent-chip", "new-agent", "Agent"); bindChoice("new-model-chip", "new-model", "Model");
-bindChoice("new-mode-chip", "new-mode", "Permission mode"); bindChoice("new-effort-chip", "new-effort", "Reasoning effort");
+$("new-model-chip").onclick = () => {
+  const items = [];
+  selSection(items, "Agent (fixed after creation)", $("new-agent"));
+  selSection(items, "Model (fixed after creation)", $("new-model"));
+  if ($("new-effort").options.length > 1) selSection(items, "Reasoning effort", $("new-effort"));
+  popMenu($("new-model-chip"), items, { label: "Agent, model and reasoning effort", radio: true });
+};
+bindChoice("new-mode-chip", "new-mode", "Permission mode");
+$("new-more").onclick = () => {
+  const codex = $("new-agent").value === "codex", nm = $("new-name").value.trim();
+  popMenu($("new-more"), [
+    codex ? null : { title: "Dev mode", desc: "Read/Edit/Write/Bash; writes inside the project and read-only commands run, risky ones need your approval", hint: $("new-dev").checked ? "On" : "Off",
+      run: () => { $("new-dev").checked = !$("new-dev").checked; syncChips(); } },
+    { title: "Name\u2026", desc: "Session name (default: the directory name)", hint: nm ? nm.slice(0, 18) : "", run: () => togglePop("pop-name", "new-name") },
+  ], { label: "More options" });
+};
 $("new-name").addEventListener("input", syncChips);
 $("new-cwd").addEventListener("input", syncChips);
 function closePops() { $("pop-cwd").hidden = true; $("pop-name").hidden = true; }
@@ -1584,7 +1602,6 @@ function togglePop(id, focus) {
   if (open && id === "pop-cwd") renderRecentDirs();
 }
 $("chip-cwd").onclick = () => togglePop("pop-cwd", "new-cwd");
-$("chip-name").onclick = () => togglePop("pop-name", "new-name");
 $("cwd-done").onclick = closePops; $("name-done").onclick = closePops;
 for (const id of ["new-cwd", "new-name"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); closePops(); } });
 function renderRecentDirs() {
@@ -1757,10 +1774,7 @@ function renderHead() {
   const sr = $("status-row"); sr.textContent = "";
   sr.append(el("span", "agent " + (s.agent || "claude"), AGENT_LABEL[s.agent] || "Claude"));
   const part = (txt, cls) => { sr.append(el("span", "sep", "·"), el("span", cls || null, txt)); };
-  part(s.model || "default model");
-  part(roleLabel(s));
-  if (s.permission_mode && s.permission_mode !== "default") part(globalThis.MaestroLogic.modeLabel(s.permission_mode) + " mode");
-  if (s.effort) part("effort " + s.effort);
+  part(roleLabel(s)); // model / effort / permission mode live in the composer chips now
   part(`ctx ${s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"} tok`);
   part(statusLabel(s), "stt stt-" + s.status);
   // right panel
@@ -1840,8 +1854,8 @@ function renderModeControls(s) {
     for (const e of choices) es.append(effortOption(e, e));
     if (cur && !choices.includes(cur)) es.append(effortOption(cur, cur));
     es.value = cur;
-    $("effort-val").textContent = cur ? cur : "Effort";
-    $("effort-chip").hidden = !choices.length && !cur;
+    $("effort-val").textContent = L.modelEffortLabel({ model: s.model, effort: cur });
+    $("effort-chip").title = "Model: " + (s.model || "default") + (cur ? " \u00b7 effort: " + cur : "");
   };
   render([]);
   modelsFor(s.agent).then((list) => render(L.effortChoices(list, s.model || "")));
@@ -1851,7 +1865,13 @@ async function setSessionPatch(patch) {
   try { const n = await api("PATCH", `/api/sessions/${id}`, patch); state.sessions.set(id, { ...state.sessions.get(id), ...n }); renderHead(); renderSessions(); }
   catch (e) { toast(e.message); renderHead(); }
 }
-bindChoice("mode-chip", "mode-sel", "Permission mode"); bindChoice("effort-chip", "effort-sel", "Reasoning effort");
+bindChoice("mode-chip", "mode-sel", "Permission mode");
+$("effort-chip").onclick = () => {
+  const s = state.sessions.get(state.current); if (!s || $("effort-chip").disabled) return;
+  const items = [{ header: "Model (fixed after creation)" }, { title: s.model || "Default", desc: "The model cannot be changed once the session exists", checked: true, disabled: true }];
+  if ($("effort-sel").options.length > 1) selSection(items, "Reasoning effort", $("effort-sel"));
+  popMenu($("effort-chip"), items, { label: "Model and reasoning effort", radio: true });
+};
 $("mode-sel").onchange = () => setSessionPatch({ permission_mode: $("mode-sel").value });
 $("effort-sel").onchange = () => setSessionPatch({ effort: $("effort-sel").value || null });
 // Archived session: read-only banner with Unarchive; composer and chips disabled.

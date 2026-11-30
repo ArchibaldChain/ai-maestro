@@ -280,8 +280,14 @@ button.chip { background: none; font-size: 13px; }
 .chip[aria-expanded=true] { background: var(--active); color: var(--fg); }
 .chip:disabled { opacity: .5; cursor: default; }
 .chip:disabled:hover { background: none; color: var(--fg2); }
-.sess-chips { flex: 1 1 auto; margin-left: 2px; flex-wrap: nowrap; min-width: 0; }
+.sess-chips { flex: 0 1 auto; margin-left: 2px; flex-wrap: nowrap; min-width: 0; }
 .sess-chips .chip { max-width: 150px; flex: 0 1 auto; }
+.comp-bar > .spacer { flex: 1 1 0; min-width: 0; }
+.me-chip { flex: 0 1 auto; min-width: 0; max-width: 220px; }
+.chip.icon-only { width: 32px; padding: 0; justify-content: center; }
+.chip.icon-only .ic { width: 17px; height: 17px; }
+.chip.icon-only.set { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
+.new-composer .chips { margin-left: 2px; }
 .sess-chips .chip[hidden], .comp-bar .chip[hidden] { display: none; }
 .mode-badge { flex: none; font-size: 11px; line-height: 18px; padding: 0 8px; border-radius: 999px; background: var(--chip); color: var(--muted); white-space: nowrap; }
 .mode-badge.m-manual { background: var(--accent-soft, var(--chip)); color: var(--accent); }
@@ -335,8 +341,8 @@ button.chip { background: none; font-size: 13px; }
 .status-row { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px 6px; padding-top: 7px; font-size: 12px; color: var(--faint); }
 .status-row .sep { opacity: .7; }
 .stt-running, .stt-waking { color: var(--accent); }
-.stt-awaiting_input { color: var(--warn); }
-.stt-error { color: var(--bad); }
+.stt-awaiting_input { color: var(--warn); font-weight: 600; }
+.stt-error { color: var(--bad); font-weight: 600; }
 .agent { font-size: 11px; font-weight: 600; border-radius: 5px; padding: 1px 6px; background: var(--accent-soft); color: var(--accent); }
 .agent.codex { background: rgba(70,170,150,.16); color: #4fb3a0; }
 
@@ -566,6 +572,20 @@ body.modal { overflow: hidden; }
   .send { width: 44px; height: 44px; }
   .chip { height: 44px; }
   .sess-chips .chip { max-width: 112px; padding: 0 8px; gap: 4px; }
+  .me-chip { max-width: 44vw; padding: 0 8px; gap: 4px; }
+  .chip.icon-only { width: 44px; }
+  /* new-session form: line 1 = project, agent/model/effort, mode; line 2 = +, more, send */
+  .new-composer .comp-bar { flex-wrap: wrap; row-gap: 6px; }
+  .new-composer .chips { display: contents; }
+  .new-composer .comp-bar::after { content: ""; order: 3; flex-basis: 100%; height: 0; }
+  .new-composer #chip-cwd { order: 1; max-width: 118px; }
+  .new-composer #new-model-chip { order: 2; max-width: 190px; }
+  .new-composer #new-mode-chip { order: 3; max-width: 120px; }
+  .new-composer #new-mode-chip .ic { display: none; }
+  .new-composer #new-plus { order: 4; }
+  .new-composer #new-more { order: 5; }
+  .new-composer .send { order: 6; margin-left: auto; }
+  .new-composer .chip { flex: 0 1 auto; }
   .sess-chips .chip-chev, .sess-chips .chip > .ic:first-child { display: none; }
   .composer { border-radius: 18px; padding: 10px 8px 8px 14px; }
   .composer.col { padding: 10px 8px 8px 14px; }

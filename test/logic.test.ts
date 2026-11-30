@@ -171,3 +171,11 @@ test("images: classify, pick files out of clipboard items, room, and the downsca
   assert.equal(L.planImage({ type: "image/gif", size: 1000, width: 10, height: 10 }).reencode, false);
   assert.deepEqual([L.fmtBytes(512), L.fmtBytes(2048), L.fmtBytes(3 * MB)], ["512 B", "2 KB", "3.0 MB"]);
 });
+
+test("modelEffortLabel: combined composer chip text", () => {
+  const f = L.modelEffortLabel;
+  assert.equal(f({ model: "haiku", effort: "medium" }), "haiku · Medium");
+  assert.equal(f({ model: "", effort: "" }), "Default");
+  assert.equal(f({ agent: "Claude", model: "Default", effort: "xhigh" }), "Claude · Default · Xhigh");
+  assert.equal(f({ agent: "Codex", model: "gpt-5", effort: "" }), "Codex · gpt-5");
+});
