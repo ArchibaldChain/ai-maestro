@@ -13,6 +13,7 @@
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
   --sb-w: 248px; --panel-w: 288px; --col: 680px; --gut: 24px; --tap: 36px;
+  --logo-ring: var(--fg);
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) {
@@ -24,6 +25,7 @@
     --bubble: #efede8; --chip: rgba(0,0,0,.06); --code-bg: #f4f3ef;
     --ok: #2f8f4e; --ok-soft: rgba(47,143,78,.12); --warn: #b97800; --warn-soft: rgba(201,140,0,.14);
     --bad: #c8382f; --bad-soft: rgba(200,56,47,.07); --plus: #2b8a48; --minus: #c63f35;
+    --logo-ring: var(--line3);
     --shadow: 0 10px 30px rgba(0,0,0,.1), 0 1px 3px rgba(0,0,0,.08);
     color-scheme: light;
   }
@@ -78,8 +80,8 @@ body.anon .sidebar, body.anon .topbar, body.anon .panel { display: none !importa
   padding-top: env(safe-area-inset-top); }
 body.sb-collapsed .sidebar { display: none; }
 .sb-head { display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 8px 0 14px; flex: none; }
-.brand { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; font-weight: 600; font-size: 16px; letter-spacing: -.01em; }
-.logo { width: 24px; height: 24px; border-radius: 50%; flex: none; display: block; }
+.brand { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; min-height: 44px; font-weight: 600; font-size: 16px; letter-spacing: -.01em; }
+.logo { width: 32px; height: 32px; border-radius: 50%; flex: none; display: block; box-shadow: 0 0 0 1.5px var(--logo-ring); margin: 1.5px; }
 .mark { display: inline-flex; color: var(--accent); }
 .mark .ic { width: 18px; height: 18px; stroke-width: 2.6; }
 .mark.big .ic { width: 40px; height: 40px; stroke-width: 2.2; }
