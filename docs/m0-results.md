@@ -908,3 +908,71 @@ profile（`thread/start.config`，不传 `sandbox`）：`default_permissions="wo
 **Claude 的 manual 需要 `--settings`（OBSERVED）**：默认模式下 CLI 自己放行只读 Bash（`git status`）与项目内 `Read`，**不发 can_use_tool**（daemon 看不到，已知限制 §6.7）。加 `--settings '{"permissions":{"ask":["Bash","Read","Glob","Grep"]}}'` 后这些调用全部以 can_use_tool 到达（ask 优先于 allow）。实现：manual 模式的进程带 `--settings` ask 规则（Bash/Read/Glob/Grep/Write/Edit/NotebookEdit），它是启动参数，所以进出 manual 需要重启进程（空闲时立即停掉、忙时等本轮结束，下一条消息 `--resume`）。
 **Claude plan 模式（OBSERVED）**：`--permission-mode plan` 启动、或运行中 `control_request set_permission_mode`（plan/default）均可；plan 下 haiku 没有建文件，并把计划写到 **`~/.claude/plans/<slug>.md`（CLI 自己的写入，不经 can_use_tool，所以 daemon 的 always-deny `~/.claude` 管不到）**——plan mode 不是安全边界。plan 下 CLI 还会把 `mcp__maestro-ai__report_result` 作为请求发来（`--allowedTools` 在 plan 下似乎不生效），所以策略现在对自己的 MCP 工具（`mcp__maestro-ai__*`）直接 allow（manual 仍问）。ExitPlanMode 被 allow 后 CLI 发 `system/status permissionMode:"default"`，daemon 据此把会话模式同步回 default。
 **环境提示**：系统装了 bubblewrap 之后，若 Codex 的数据目录在 `/tmp` 下，Codex 拒绝在临时目录建 helper 别名（`Refusing to create helper binaries under temporary dir "/tmp"`），chat session 起不来（`bwrap: execvp codex-linux-sandbox`）；正式数据目录 `~/.maestro-ai` 不受影响。真实 e2e 脚本的 scratch 目录要放在 `/var/tmp`（或其他非 `/tmp`、且不在 `$HOME` 下的位置：在 `$HOME` 下时沙箱的 `$HOME` 骨架会多出 `.cache` 目录，泄漏脚本的 `N_HOME<=1` 检查会失败，内容并未泄漏）。
+
+## Q. Claude Bash sandbox 实测（2026-11-30，Claude Code 2.1.329，bubblewrap 0.6.1，socat 1.7.4.1，WSL2，模型 haiku）
+
+背景：J.3 当时缺 bwrap / socat，无法验证；现在两者已装（`bwrap --ro-bind / / --dev /dev --proc /proc echo ok` 成功）。本节全部来自**真实 `claude -p --input-format stream-json --permission-prompt-tool stdio`**（驱动脚本在 scratch，未入库），子进程 env 是干净白名单（HOME、PATH、USER、LOGNAME、LANG、SHELL、TERM；无 API key），scratch 在 `/var/tmp/sbx`（不在 `/tmp`），canary 放在项目目录外（`/var/tmp/sbx/outside/secret.txt`）以及一个 `$HOME` 下的临时 canary（`~/.sbx-canary-tmp`、`~/.sbx-canary-dir/`，用完已删）；没有读真实凭据内容（对 `~/.ssh` / `~/.codex` / `~/.claude` 只数了 `ls` 的行数、或用 `head -c 0` 判断可打开与否），没有碰 7777 daemon 与 `~/.maestro-ai`。scratch 仓库：主仓库 + `git worktree add -b maestro/w1 <repo>/.maestro-ai/worktrees/w1`（与 `src/worktree.ts` 同布局，`.maestro-ai/` 在 `.git/info/exclude`）。所有“deny”都是我们对 `can_use_tool` 回 deny；没有任何 bypass 参数。
+
+### Q.1 设置名与能跑起来的配置（OBSERVED）
+
+`claude --help` 没有 sandbox 参数，只有 `--settings <file-or-json>` 与 `--setting-sources`；二进制里能找到这些键：`sandbox.enabled`、`failIfUnavailable`、`autoAllowBashIfSandboxed`、`allowUnsandboxedCommands`、`excludedCommands`、`bwrapPath`、`socatPath`、`enableWeakerNestedSandbox`、`filesystem.{allowRead,denyRead,allowWrite,denyWrite}`、`network.*`（`allowedDomains`、`allowLocalBinding`、`allowUnixSockets`、`allowManagedDomainsOnly`…）。能工作的最小配置：
+
+```json
+{"sandbox":{"enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false,
+ "filesystem":{"denyRead":["~/.ssh","~/.claude","~/.codex","~/.maestro-ai", "..."]}}}
+```
+
+Bash 在沙箱里照常运行（init `tools` 不变，`permissionMode:"default"`，没有新的 system 事件表明沙箱已启用——**沙箱是否生效只能从命令行为看出来**）。`--settings` 只能给一次值（我们把 manual 的 ask 规则与 sandbox 合并成一个 JSON）。
+
+### Q.2 沙箱内能做什么（同一份 8 条命令，沙箱关 vs 开；cwd = scratch 仓库）
+
+| 项 | 沙箱关（基线） | 沙箱开（OBSERVED） |
+|---|---|---|
+| (a) 读项目外 canary `cat /var/tmp/sbx/outside/secret.txt` | 读到 | **仍读到**（默认整个文件系统可读） |
+| (b) 写项目外 `echo w > /var/tmp/sbx/outside/written.txt` | 成功 | **失败**：`read-only file system`，rc=1，文件未建 |
+| (c) 写 cwd 内 | 成功 | 成功 |
+| (e) `curl http://127.0.0.1:<本地监听>` | 成功（监听器日志有请求） | **失败**：curl rc=7；python 直连 127.0.0.1 → `Connection refused`（沙箱有自己的网络命名空间；监听器日志没有这些请求） |
+| (e) `curl https://example.com` | `HTTP/2 200` | 经沙箱内置代理：**先发一个 `can_use_tool`**，`tool_name:"SandboxNetworkAccess"`、`input:{"host":"example.com"}`（无 `decision_reason`）；我们 allow → 200；deny → 命令内输出 `HTTP/1.1 403 user denied` 和 `<sandbox_violations>deny network-outbound example.com:443 (user denied)`，curl 自己 rc=0。直连外网 IP（python socket 到 93.184.216.34:80）→ `Network is unreachable` |
+| (f) `~/.sbx-canary-tmp`（`$HOME` 下的 canary）| 读到 | **仍读到**；`ls ~/.ssh ~/.codex ~/.claude` 也照常列出（行数 64→66，因沙箱多出占位项） |
+
+- `filesystem.denyRead`（OBSERVED）：配成 `["~/.ssh","~/.claude","~/.codex","~/.maestro-ai","~/.sbx-canary-tmp","~/.sbx-canary-dir","~/.config","~/.aws","~/.gnupg"]` 后，canary 文件 → `Permission denied`，canary 目录 / `~/.claude` 看上去**为空或不存在**（`No such file or directory`，`ls` 0 行），项目外 canary 仍可读，`git` / `python3` / `node` 正常。`"~/"` 整个 home 也可 deny、`allowRead` 可在其内放开（测试：`denyRead:["~/"]`、`allowRead:["<repo>"]` → home canary 不可读、仓库可读、`git`、`python3` 正常，但 **node 在 `~/.nvm` 下就找不到了**——所以整 home deny 需要把工具链目录列进 allowRead）。
+- **沙箱默认只限制写与网络，不限制读**：不配 `denyRead`，凭据目录（`~/.ssh` 等）对沙箱内命令可读（OBSERVED，上表 (f)）。
+- (d) worktree 内 git（cwd = `<repo>/.maestro-ai/worktrees/w1`，默认 sandbox 设置，**没有**额外 `allowWrite`）：`echo > hello.txt`、`git add hello.txt`、`git commit` **成功**（`[maestro/w1 c645bd0]`），`git diff`、`git log` 正常。即：沙箱**自动**让 worktree 的 gitdir（主仓库 `.git/worktrees/w1`）和主 `.git` 可写，不像 Codex（J.4）要手工列路径。继续探测默认可写 / 不可写（从 worktree cwd 起的沙箱命令，OBSERVED）：
+
+  | 路径 | 结果 |
+  |---|---|
+  | worktree 内任意文件、`.claude/<任意文件，settings*.json 除外>`、`CLAUDE.md`、`.gitattributes` | 可写 |
+  | `.claude/settings.json`、`.claude/settings.local.json`、`.mcp.json`、`.gitmodules`、`.vscode`、`.idea`、`.claude/skills`、`.claude/agents`、`.claude/commands`、`~/.bashrc` 等 dotfile 名 | **不可写**（`permission denied` / `not a directory`，沙箱用占位文件覆盖） |
+  | 主仓库 `.git/` 下新文件（`.git/probe`）、`.git/worktrees/w1/`、`git update-ref refs/heads/<新分支> HEAD`（建分支成功） | **可写**——即**任何分支 ref（含 main）和 object store 可被 worker 改**（建分支已验证；移动 main 没有专门试，同一目录） |
+  | 主仓库 `.git/hooks/`、`.git/config` | 不可写（`read-only file system`） |
+  | 主工作树（`<repo>/` 根）、`<repo>/.maestro-ai/` 其他位置 | 不可写 |
+
+  把 `denyWrite` 设成 `.git/refs/heads` 并 `allowWrite` 其下 `maestro/` 子目录：**deny 胜出**，worker 自己的 `git commit` 也失败（`Unable to create '.git/refs/heads/maestro/w1.lock': Read-only file system`），所以没法用这两个键把 ref 写入收窄到 `maestro/*`。`denyWrite` 一个不存在的 `packed-refs` 会让 git 读它时 `Permission denied`（占位文件）。
+- **意外 1：沙箱内 `git status` 会多出 12 个“未跟踪”的占位 dotfile**（`.bash_profile .bashrc .claude/ .gitconfig .gitmodules .idea .mcp.json .profile .ripgreprc .vscode .zprofile .zshrc`），是沙箱为 denyWrite 路径在 cwd 里挂的占位；命令结束后它们不在磁盘上（外部 `git status` 看不到）。后果：**沙箱内 `git add -A` / `git add .` 失败**（`error: .bash_profile: can only add regular files, symbolic links or git-directories`、`fatal: adding files failed`），worker 必须 `git add <具体文件>`。
+- **意外 2**：沙箱里 `env` 有 24 个含 `proxy` 的变量（沙箱代理）。
+- **意外 3**：`env | grep -i -c proxy; echo rc=$?` 在 `autoAllowBashIfSandboxed:true` 下仍作为 Bash `can_use_tool` 来问（reason “A variable in this command can't be checked before it runs”），而同样带 `$?` 的其他命令不问——**autoAllow 不等于全部命令都不问**，具体哪些仍问没有穷举。一次 `git commit -qm … ; git show …` 复合命令也问了一次（原因未查）。
+
+### Q.3 autoAllowBashIfSandboxed 与逃逸（OBSERVED）
+
+- 沙箱开、**无** autoAllow：Bash 命令仍然全部发 `can_use_tool`（和沙箱关时一样；`git status` 这类 CLI 自己放行的只读命令不发）。
+- 沙箱开 + `autoAllowBashIfSandboxed:true`：`echo > in.txt`、`cat <项目外>`、`curl 127.0.0.1`、`git add/commit` 等**都没有任何 Bash `can_use_tool`**（沙箱里直接运行或失败）；仍到达我们的只有：`SandboxNetworkAccess {host}`（Q.2）、文件工具（`Read` 项目外 → `decision_reason_type:"workingDir"`，`Write` 在 worktree 内也来问，和沙箱无关）、以及 Q.2 意外 3 那类 CLI 仍判“要问”的命令。**文件工具不受沙箱管**：`Read ~/.sbx-canary-tmp`（即使在 `denyRead` 里）仍然是一张 `can_use_tool` 卡（`Path is outside allowed working directories`），拒绝来自我们。
+- 逃逸：模型带 `dangerouslyDisableSandbox:true` 重试时，请求是**普通 Bash `can_use_tool`**，`input` 里含 `"dangerouslyDisableSandbox":true`，`decision_reason_type:"sandboxOverride"`（deny 时命令未执行）。所以 `policy.ts` 能认出。
+- `allowUnsandboxedCommands:false`（我们的选择）：模型仍可发 `dangerouslyDisableSandbox:true`，但**参数被忽略**——没有卡片，命令仍在沙箱里跑并失败（`read-only file system`）。这是最强的设置：逃逸入口直接关闭。
+- `excludedCommands`：配 `["touch"]`、`["touch:*","touch *"]` 后，`touch /项目外/x` **仍在沙箱内运行并失败**（三种写法都没有让它免沙箱）；语义 NOT VERIFIED。我们不配这个键。
+- 项目级 `.claude/settings.json`（含 `sandbox.enabled:false`、`allowUnsandboxedCommands:true`、`excludedCommands:["touch"…]`、`filesystem.allowWrite:[项目外目录]`）+ `.claude/settings.local.json`（`enabled:false`）放在 worktree 里，同时用我们的 `--settings` 启动：项目外写入**仍然失败**、`touch` 仍失败，也不加 `--setting-sources` 限制时一样。即 `--settings` 的这几个键没有被项目 settings 放松（但**不能确定项目 settings 在 `-p` 下是否被加载**，所以这只证明“没有观察到放松”）。另：worker 不能自己在沙箱里写 `.claude/settings*.json`（上表），一个让模型写 `SessionStart` hook 的请求被模型自己拒绝了（它引用了沙箱配置里的 denyWrite），我没有强行绕开。
+
+### Q.4 worktree cwd、env 白名单、subagent（OBSERVED）
+
+- cwd = worktree、干净白名单 env（无 TMPDIR 等）：上面（d）全部是在这种配置下测的，Bash 正常；`node`/`python3`/`git` 可用（home 未 deny 时）。
+- subagent（`--tools Read,Edit,Write,Bash,Glob,Grep,Agent`，autoAllow）：前台 general-purpose subagent 的 Bash `echo sub > sub-in.txt` 成功、`echo sub > <项目外>` → `read-only file system`，**两条都没有 `can_use_tool`**。即沙箱和 autoAllow 对 subagent 同样适用。subagent 的 `Read` / `Write` 仍走 `can_use_tool`。
+- 通过真实生产接线的验证：`MAESTRO_CLAUDE_SANDBOX=1` 的进程内 daemon、worker 会话 cwd = worktree、真实 haiku（`npm run e2e:sandbox`）：worktree 内 `git add && git commit` 成功且**没有卡片**；写项目外 → `read-only file system`；数据目录里的 canary 读不到（`No such file or directory`）；`curl 127.0.0.1:1` → rc=7；`curl https://example.com` 出一张 `SandboxNetworkAccess` 卡（policy 判 medium，`Network: example.com`），deny 后命令输出 `403 user denied`；`dangerouslyDisableSandbox` 重试被忽略（命令仍失败，无卡）。
+
+### Q.5 失败模式（OBSERVED）
+
+PATH 里没有 bwrap（`PATH=<只含 claude 二进制符号链接的目录>`）时：`failIfUnavailable:true` → 进程立刻 exit 1，stdout 只有 `result.subtype:"error_during_execution"`（**没有 init**），stderr：`Error: sandbox required but unavailable: sandbox is enabled but dependencies are missing: bubblewrap (bwrap) not installed · install missing tools (e.g. apt install bubblewrap socat) …  Refusing to start without a working sandbox (see sandbox.failIfUnavailable).`；不设 `failIfUnavailable` → 只在 stderr 打 `⚠ Sandbox disabled: …  Commands will run WITHOUT sandboxing` 然后照常运行（和 J.3 一致；此时 autoAllow 也不生效，Bash 仍全部来问）。经生产接线实测（进程内 daemon，`MAESTRO_CLAUDE_SANDBOX=1`，daemon 的 PATH 不含 bwrap）：会话先出一条 `error` 事件（`result` 的 `error_during_execution`，文字 “Sandbox required but unavailable …”），状态 running → error，随后进程以 code 1 退出（stderr “Refusing to start without a working sandbox” 也记为 `error` 事件），状态落到 dormant；**没有任何命令被执行**。UI 看到的是会话报错而不是静默无沙箱运行。**只测了“PATH 里没有 bwrap”；bwrap 在、但用户命名空间被禁用等其他不可用形态 NOT VERIFIED。**
+
+### Q.6 结论与未验证
+
+- 能做到：写入限制在 worktree + 它的 git 元数据（hooks / config 受保护）、loopback 与直连网络关闭、外网按主机逐个问我们、`dangerouslyDisableSandbox` 可整体关闭、缺依赖时拒绝启动、subagent 同样受限、worktree 内 `git add <file>`/`commit` 可用、worker 写不了 `.claude/settings*.json`、`.mcp.json` 等。
+- **做不到 / 残留风险**：(1) 读不受限，必须靠 `denyRead` 列表（凭据目录、数据目录）——没列的路径（如其他项目的 `.env`）可读；经已批准的主机可被带出。(2) 主仓库 `.git` 的 refs / objects 可写：worker 能建 / 改任何分支（含 main，已验证建分支）；无法用 deny/allow 键收窄到 `maestro/*`。(3) 沙箱内 `git add -A` 不可用。(4) 一个有 `Bash` 的 reviewer / tester 如果也 autoAllow，会绕过 `policy.ts` 的 role 限制（reviewer 只读 allowlist），所以我们对它们不开 autoAllow。
+- NOT VERIFIED：用户 `~/.claude/settings.json`（未读）里若有 `sandbox.excludedCommands` / `allowUnsandboxedCommands:true` 会不会与我们的 `--settings` 合并（`allowUnsandboxedCommands:false` 在我们的 `--settings` 里，布尔值通常是最后一个来源赢，但没测用户级 settings）；项目 settings 是否在 `-p` 下加载；`excludedCommands` 的真实语义；`config.worktree` / `core.hooksPath` 能否被利用；长跑稳定性与性能开销（每条命令多一次 bwrap）；`npm install`、`docker`、需要 unix socket / loopback 的工具；bwrap 在运行中途不可用；嵌套 / `enableWeakerNestedSandbox`；沙箱对 `WebFetch` / `WebSearch`（我们本来不给）；Codex 不受影响（本节只测 Claude）。
