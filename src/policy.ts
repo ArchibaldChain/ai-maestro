@@ -847,6 +847,7 @@ export function restrictForRole(ctx: PolicyContext, req: PolicyRequest, d: Decis
   }
   if (FILE_WRITE.has(req.tool)) return deny("no file writes");
   if (wr === "reviewer" && req.tool === "Bash" && d.tier !== "allow") return deny("Bash is limited to the read-only allowlist");
+  if (wr === "reviewer" && req.tool === "SandboxNetworkAccess") return deny("no network");
   return d;
 }
 
@@ -906,7 +907,20 @@ function decideBase(ctx: PolicyContext, req: PolicyRequest): Decision {
   if (tool === "Bash") {
     const c = req.input?.command;
     if (typeof c !== "string" || !c.trim()) return { tier: "ask_user", risk: "medium", kind: "command", reasons: ["empty command"], summary: "Runs: (empty)" };
-    return bashDecision(ctx, c, deny, { blockedPath: req.blockedPath });
+    const d = bashDecision(ctx, c, deny, { blockedPath: req.blockedPath });
+    // Claude Bash sandbox (m0-results Q.3): a command that asks to run OUTSIDE the sandbox (dangerouslyDisableSandbox / sandboxOverride) is never auto-allowed,
+    // whatever the command looks like; deny stays deny.
+    if (d.tier !== "deny" && (req.input?.dangerouslyDisableSandbox === true || req.decisionReasonType === "sandboxOverride")) {
+      return { ...d, tier: "ask_user", risk: "high", rule: undefined, offerRule: undefined, reasons: ["runs OUTSIDE Claude's sandbox (dangerouslyDisableSandbox)", ...d.reasons.filter((r) => !r.startsWith("project rule") && !r.startsWith("read-only command"))] };
+    }
+    return d;
+  }
+  // Claude Bash sandbox: a sandboxed command wants to reach a host (m0-results Q.3). The sandbox is only the filesystem / loopback floor; the host list is ours.
+  if (tool === "SandboxNetworkAccess") {
+    const host = typeof req.input?.host === "string" ? req.input.host.trim() : "";
+    const local = !host || host === "localhost" || /^[\d.:\[\]]+$/.test(host) || /(^|\.)(local|internal|localhost|lan|home\.arpa)$/i.test(host);
+    return { tier: "ask_user", risk: local ? "high" : "medium", kind: "other", summary: `Network: ${host || "(unknown host)"}`,
+      reasons: [local ? "a sandboxed command wants to reach an IP address or local / internal host" : "a sandboxed command wants to reach this host"] };
   }
   if (tool === "WebFetch" || tool === "WebSearch") return { tier: "ask_user", risk: "high", kind: "other", reasons: ["uses the network"], summary: tool };
   if (tool === "ExitPlanMode") return { tier: "ask_user", risk: "low", kind: "other", reasons: ["plan approval"], summary: "Approve plan" };

@@ -64,9 +64,17 @@ export interface Config {
   parentApprove: boolean;
   /** MAESTRO_PARENT_APPROVE_TIMEOUT_SEC (default 120): without an answer the request falls back to the user card. */
   parentApproveTimeoutSec: number;
+  /**
+   * MAESTRO_CLAUDE_SANDBOX (default OFF): Claude worker sessions get Claude Code's own Bash sandbox (bubblewrap + socat; Linux/WSL2),
+   * with failIfUnavailable (no silent fallback) and sandboxed Bash auto-allowed; everything else still goes through the policy
+   * (m0-results Q, design §6.7). MAESTRO_CLAUDE_SANDBOX_DENY_READ / _ALLOW_READ: extra comma-separated paths (`~/` allowed).
+   */
+  claudeSandbox: { enabled: boolean; denyRead: string[]; allowRead: string[] };
 }
 
 const truthy = (v: string | undefined) => /^(1|true|yes|on)$/i.test((v ?? "").trim());
+
+const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 
 function num(v: string | undefined, def: number, min: number): number {
   const n = v == null || v === "" ? def : Number(v);
@@ -92,5 +100,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     childEnvPassthrough: childEnvPassthrough(env),
     parentApprove: truthy(env.MAESTRO_PARENT_APPROVE),
     parentApproveTimeoutSec: num(env.MAESTRO_PARENT_APPROVE_TIMEOUT_SEC, 120, 0.05),
+    claudeSandbox: { enabled: truthy(env.MAESTRO_CLAUDE_SANDBOX), denyRead: list(env.MAESTRO_CLAUDE_SANDBOX_DENY_READ), allowRead: list(env.MAESTRO_CLAUDE_SANDBOX_ALLOW_READ) },
   };
 }

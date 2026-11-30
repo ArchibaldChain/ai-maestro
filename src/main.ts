@@ -20,7 +20,7 @@ const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg
   defaultModel: cfg.defaultModel, defaultModels: { codex: cfg.codexDefaultModel }, idleMs: cfg.idleMinutes * 60_000, maxRunning: cfg.maxRunning,
   // The CLIs run on this host and always reach the MCP endpoint over loopback (bound below).
   mcpUrl: `http://127.0.0.1:${cfg.port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren,
-  parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000 });
+  parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000, claudeSandbox: cfg.claudeSandbox });
 const handler = createHandler({ store, manager, token });
 
 // Bind only loopback + the Tailscale address; never 0.0.0.0 (design §8.2).
@@ -48,6 +48,7 @@ console.log(`[${APP_NAME}] idle -> dormant after ${cfg.idleMinutes} min; max ${c
   console.log(`[${APP_NAME}] child env: whitelist; ${env.dropped.length} host variables dropped, ${env.kept.length} passed (${env.kept.join(", ")}); MAESTRO_CHILD_ENV_PASSTHROUGH: ${cfg.childEnvPassthrough.length ? cfg.childEnvPassthrough.join(", ") : "(empty)"}`);
   if (env.refused.length) console.warn(`[${APP_NAME}] MAESTRO_CHILD_ENV_PASSTHROUGH: never passed (CLAUDE*/ANTHROPIC*/OPENAI*/CODEX*): ${env.refused.join(", ")}`);
 }
+console.log(`[${APP_NAME}] Claude Bash sandbox for worker sessions: ${cfg.claudeSandbox.enabled ? "ON (MAESTRO_CLAUDE_SANDBOX; failIfUnavailable: a session refuses to start without bwrap + socat)" : "off (MAESTRO_CLAUDE_SANDBOX=1 enables it)"}`);
 console.log(`[${APP_NAME}] parent approval of medium-risk worker requests: ${cfg.parentApprove ? `default for new worker sessions = auto mode (timeout ${cfg.parentApproveTimeoutSec}s, then the user is asked)` : `only for sessions in auto mode (timeout ${cfg.parentApproveTimeoutSec}s); MAESTRO_PARENT_APPROVE=1 makes auto the default for new workers`}`);
 try { console.log(`[${APP_NAME}] Codex chat sandbox profile chat_min reads: :minimal + ${resolveCodexPackageDir(cfg.codexBin)}`); }
 catch (e: any) { console.warn(`[${APP_NAME}] Codex chat sessions will fail to start: ${e.message}`); }

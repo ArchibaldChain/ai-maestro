@@ -105,16 +105,44 @@ export interface RunnerOptions {
    * instead of approving read-only commands and in-cwd reads itself (OBSERVED, m0-results P). ask beats allow, never loosens.
    */
   manual?: boolean;
+  /**
+   * Claude Code's own Bash sandbox (bubblewrap) via --settings, opt-in (MAESTRO_CLAUDE_SANDBOX, m0-results Q). Always with
+   * failIfUnavailable: without bwrap/socat the process refuses to start instead of silently running unsandboxed.
+   */
+  sandbox?: SandboxOptions | null;
+}
+export interface SandboxOptions {
+  /** autoAllowBashIfSandboxed: sandboxed Bash runs without a can_use_tool request. Off for reviewer / tester / manual (their Bash must keep reaching the policy). */
+  autoAllow: boolean;
+  /** filesystem.denyRead: paths a sandboxed command cannot read (the sandbox reads the whole filesystem otherwise, Q.2). */
+  denyRead: string[];
+  /** filesystem.allowRead: re-allowed inside a denyRead region (e.g. toolchain dirs when denyRead has "~/"). */
+  allowRead?: string[];
+}
+/** Credential-ish paths hidden from sandboxed commands (Q.2: without denyRead they are readable). `~/` is expanded by the CLI. */
+export const SANDBOX_DENY_READ_DEFAULT = ["~/.ssh", "~/.claude", "~/.codex", "~/.maestro-ai", "~/.aws", "~/.gnupg", "~/.config/gh",
+  "~/.config/gcloud", "~/.docker", "~/.kube", "~/.netrc", "~/.npmrc", "~/.pypirc"];
+/** Default list + the daemon data dir + extras (MAESTRO_CLAUDE_SANDBOX_DENY_READ), without duplicates. */
+export const sandboxDenyRead = (dataDir: string, extra: string[] = []) => [...new Set([...SANDBOX_DENY_READ_DEFAULT, dataDir, ...extra])];
+/** The `sandbox` settings object. allowUnsandboxedCommands:false = `dangerouslyDisableSandbox` is ignored (Q.3); no excludedCommands. */
+export function sandboxSettings(s: SandboxOptions) {
+  return { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: s.autoAllow, allowUnsandboxedCommands: false,
+    filesystem: { denyRead: s.denyRead, ...(s.allowRead?.length ? { allowRead: s.allowRead } : {}) } };
 }
 /** Tools the manual mode forces to ask (the CLI's own read-only auto-approval would otherwise never reach the daemon policy). */
 export const MANUAL_ASK_TOOLS = ["Bash", "Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit"];
 export const manualSettings = () => JSON.stringify({ permissions: { ask: MANUAL_ASK_TOOLS } });
+/** One --settings value (a second --settings flag is not merged): manual ask rules and / or the sandbox. Null when neither. */
+export function claudeSettings(o: Pick<RunnerOptions, "manual" | "sandbox">): string | null {
+  if (!o.manual && !o.sandbox) return null;
+  return JSON.stringify({ ...(o.manual ? { permissions: { ask: MANUAL_ASK_TOOLS } } : {}), ...(o.sandbox ? { sandbox: sandboxSettings(o.sandbox) } : {}) });
+}
 export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 /** Env var the Claude MCP config references for the per-session bearer token (the file itself holds no secret). */
 export const MCP_TOKEN_ENV = "MAESTRO_MCP_TOKEN";
 
-export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "workerRole" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath" | "allowedTools" | "planMode" | "effort" | "manual">): string[] {
+export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "workerRole" | "model" | "resumeId" | "appendSystemPrompt" | "mcpConfigPath" | "allowedTools" | "planMode" | "effort" | "manual" | "sandbox">): string[] {
   const args = [
     "-p",
     "--input-format", "stream-json",
@@ -127,7 +155,8 @@ export function buildClaudeArgs(o: Pick<RunnerOptions, "profile" | "workerRole" 
   if (o.model) args.push("--model", o.model);
   if (o.effort && CLAUDE_EFFORTS.includes(o.effort)) args.push("--effort", o.effort);
   if (o.planMode) args.push("--permission-mode", "plan");
-  if (o.manual) args.push("--settings", manualSettings());
+  const settings = claudeSettings(o);
+  if (settings) args.push("--settings", settings);
   if (o.resumeId) args.push("--resume", o.resumeId);
   if (o.mcpConfigPath) args.push("--mcp-config", o.mcpConfigPath);
   if (o.appendSystemPrompt) args.push("--append-system-prompt", o.appendSystemPrompt);

@@ -22,7 +22,8 @@
     "e2e:policy": "node scripts/e2e-policy-real.ts",
     "e2e:roles": "node scripts/e2e-roles-real.ts",
     "e2e:ask-user": "node scripts/e2e-ask-user-real.ts",
-    "e2e:maestro": "node scripts/e2e-maestro-real.ts"
+    "e2e:maestro": "node scripts/e2e-maestro-real.ts",
+    "e2e:sandbox": "node scripts/e2e-sandbox-real.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

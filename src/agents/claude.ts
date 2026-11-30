@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ClaudeRunner, claudeTools, MCP_TOKEN_ENV, type RunnerEvent } from "../claude-runner.ts";
+import { ClaudeRunner, claudeTools, MCP_TOKEN_ENV, sandboxDenyRead, type RunnerEvent, type SandboxOptions } from "../claude-runner.ts";
 import type { PermissionMode } from "../policy.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
@@ -24,6 +24,8 @@ export interface ClaudeAdapterOptions {
   claudeBin: string;
   dataDir: string;
   baseEnv?: NodeJS.ProcessEnv;
+  /** MAESTRO_CLAUDE_SANDBOX (default off): worker sessions run Bash inside Claude Code's own sandbox (m0-results Q). */
+  sandbox?: { enabled: boolean; denyRead?: string[]; allowRead?: string[] };
 }
 
 /** One `claude -p` stream-json process per live session (wraps ClaudeRunner; parses its stream into normalized events). */
@@ -174,9 +176,18 @@ export class ClaudeAdapter implements AgentAdapter {
 
   toolset(spec: Pick<SessionSpec, "role" | "profile" | "cwd" | "workerRole">): ToolsetInfo {
     return { profile: spec.profile, configured_tools: claudeTools(spec.profile, spec.workerRole), mcp_servers: ["maestro-ai (strict: no other MCP server)"],
+      ...(this.sandboxFor(spec) ? { sandbox: this.sandboxFor(spec)!.autoAllow ? "Claude Bash sandbox (bubblewrap): sandboxed commands run without a card; writes only in the worktree + its git metadata, network per host with a card, escapes disabled; the session refuses to start when the sandbox is unavailable" : "Claude Bash sandbox (bubblewrap) enabled but commands still go through the policy cards; the session refuses to start when the sandbox is unavailable" } : {}),
       ...(spec.profile === "chat" ? {} : { approval_policy: "stdio, decided by the daemon policy: writes inside the session dir and read-only commands are auto-allowed; protected files, paths outside, network, installs and other risky commands ask you; credential dirs are denied" }),
       ...(spec.profile === "worker" && spec.workerRole === "reviewer" ? { notes: "reviewer: read-only. No Write/Edit/Agent; Bash only for the read-only allowlist (git status/diff/log/show, ls, cat, grep, ...), every other command is denied by the daemon without a card" } : {}),
       ...(spec.profile === "worker" && spec.workerRole === "tester" ? { notes: "tester: reads + runs commands; no Write/Edit/Agent. Bash asks as usual (allow-list/project rules cover test commands); the daemon cannot stop a command from writing files" } : {}) };
+  }
+
+  /** Sandbox settings for a session, or null: only worker profiles, only when MAESTRO_CLAUDE_SANDBOX is on. Reviewer / tester / manual keep every Bash request going to the policy. */
+  private sandboxFor(spec: Pick<SessionSpec, "profile" | "workerRole" | "permissionMode">): SandboxOptions | null {
+    const sb = this.o.sandbox;
+    if (!sb?.enabled || spec.profile !== "worker") return null;
+    const autoAllow = (spec.workerRole ?? "worker") === "worker" && spec.permissionMode !== "manual";
+    return { autoAllow, denyRead: sandboxDenyRead(this.o.dataDir, sb.denyRead), allowRead: sb.allowRead };
   }
 
   private open(spec: SessionSpec, resumeId: string | null, sink: Sink): AgentSession {
@@ -198,7 +209,7 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     const runner = new ClaudeRunner({ claudeBin: this.o.claudeBin, cwd: spec.cwd, profile: spec.profile, workerRole: spec.workerRole, model: spec.model,
       resumeId, baseEnv: this.o.baseEnv, appendSystemPrompt: spec.instructions || null, mcpConfigPath, allowedTools, extraEnv,
-      planMode: spec.permissionMode === "plan", effort: spec.effort, manual: spec.permissionMode === "manual" });
+      planMode: spec.permissionMode === "plan", effort: spec.effort, manual: spec.permissionMode === "manual", sandbox: this.sandboxFor(spec) });
     const s = new ClaudeSession(runner, sink, spec.permissionMode);
     runner.start();
     return s;

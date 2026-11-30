@@ -77,16 +77,28 @@ async function turn(text) {
     if (decision.behavior === "allow") { permMode = "default"; out({ type: "system", subtype: "status", status: null, permissionMode: "default", session_id: sessionId }); }
     reply = `exitplan: ${decision.behavior}`;
   }
-  const bash = /BASH\{([^}]*)\}/.exec(pre);
+  const bash = /BASH(ESC)?\{([^}]*)\}/.exec(pre);
+  const net = /NET\{([^}]*)\}/.exec(pre);
+  if (net) {
+    // Claude Bash sandbox network request (m0-results Q.3): tool_name SandboxNetworkAccess, input {host}
+    const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
+    const requestId = crypto.randomUUID();
+    const decision = await new Promise((resolve) => {
+      waiters.set(requestId, resolve);
+      out({ type: "control_request", request_id: requestId, request: { subtype: "can_use_tool", tool_name: "SandboxNetworkAccess", display_name: "SandboxNetworkAccess",
+        input: { host: net[1] }, permission_suggestions: [], tool_use_id: toolUseId } });
+    });
+    reply = `net: ${decision.behavior === "allow" ? "allowed" : `denied: ${decision.message}`}`;
+  }
   if (bash) {
     const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
-    const input = { command: bash[1], description: "fake bash" };
+    const input = { command: bash[2], description: "fake bash", ...(bash[1] ? { dangerouslyDisableSandbox: true } : {}) };
     out({ type: "assistant", message: { id: "msg_b", role: "assistant", content: [{ type: "tool_use", id: toolUseId, name: "Bash", input }] }, parent_tool_use_id: null, session_id: sessionId });
     const requestId = crypto.randomUUID();
     const decision = await new Promise((resolve) => {
       waiters.set(requestId, resolve);
       out({ type: "control_request", request_id: requestId, request: { subtype: "can_use_tool", tool_name: "Bash", display_name: "Bash", input,
-        description: "fake bash", permission_suggestions: [], tool_use_id: toolUseId } });
+        description: "fake bash", permission_suggestions: [], tool_use_id: toolUseId, ...(bash[1] ? { decision_reason_type: "sandboxOverride" } : {}) } });
     });
     const ok = decision.behavior === "allow";
     out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: !ok, content: ok ? "(not run)" : decision.message }] }, parent_tool_use_id: null, session_id: sessionId });

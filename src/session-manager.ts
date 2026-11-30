@@ -100,6 +100,8 @@ export interface ManagerOptions {
   parentApproveTimeoutMs?: number;
 }
 
+  /** MAESTRO_CLAUDE_SANDBOX (default off): Claude worker sessions run Bash in Claude Code's own sandbox (only used when `adapters` is not given). */
+  claudeSandbox?: { enabled: boolean; denyRead?: string[]; allowRead?: string[] };
 function sumUsage(prev: any, u: any, costDelta: number) {
   const p = prev ?? { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
     turns: 0, est_cost_usd_list: 0 };
@@ -146,7 +148,7 @@ export class SessionManager extends EventEmitter {
   constructor(o: ManagerOptions) {
     super();
     this.o = o;
-    this.adapters = o.adapters ?? createAdapterRegistry({ dataDir: o.dataDir, claudeBin: o.claudeBin, codexBin: o.codexBin, baseEnv: o.baseEnv });
+    this.adapters = o.adapters ?? createAdapterRegistry({ dataDir: o.dataDir, claudeBin: o.claudeBin, codexBin: o.codexBin, baseEnv: o.baseEnv, claudeSandbox: o.claudeSandbox });
     this.idleMs = o.idleMs ?? 60 * 60_000;
     this.maxRunning = Math.max(1, o.maxRunning ?? 6);
     this.maxDepth = Math.max(1, o.maxDepth ?? 2);
