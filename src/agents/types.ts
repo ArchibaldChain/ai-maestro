@@ -1,5 +1,6 @@
 import type { AgentKind, EventKind, PermissionProfile, Role, WorkerRole } from "../db.ts";
 import type { PermissionMode } from "../policy.ts";
+import type { AgentImage } from "../attachments.ts";
 
 /**
  * AgentAdapter contract (design §13.2). SessionManager only sees this interface and the
@@ -18,6 +19,8 @@ export interface Capabilities {
   supportsHardToolBlock: boolean;
   /** CLI-native plan mode can be switched on and off (Claude: set_permission_mode; Codex: plan collaboration mode per turn). */
   supportsPlanMode: boolean;
+  /** User messages may carry images (AgentSession.send images). Verified per agent in m0-results R; without it the manager refuses images. */
+  supportsImages: boolean;
 }
 
 /**
@@ -115,8 +118,8 @@ export interface AgentSession {
   readonly alive: boolean;
   /** Info recorded in the process-started status event (pid, args, thread id...). */
   describe(): Record<string, unknown>;
-  /** Begin a user turn. */
-  send(text: string): void;
+  /** Begin a user turn. `images` are stored attachment files (paths); the adapter turns them into the agent's own input items. */
+  send(text: string, images?: AgentImage[]): void;
   respondApproval(requestId: string, d: ApprovalDecision): void;
   /** Answer a `question_req` (one answer string per item, in order). Optional: only agents that ask natively. */
   respondQuestion?(requestId: string, answers: string[]): void;

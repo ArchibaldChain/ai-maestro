@@ -6,6 +6,8 @@
 // GARBAGE -> non-JSON line; SLOW -> 400 ms turn. Only the text before the first "MCPCALL:" is scanned for these words.
 // MCPCALL:<tool> <json args to end of message> -> calls the tool on the server from --mcp-config (streamable HTTP, ${VAR}
 // expanded from env like the real CLI) and replies "mcp <tool>: <result text>".  MCPLIST -> replies with the tool names.
+// A user message whose content is an array with image blocks (base64 source) is answered "echo: <text> [images: N image/png:123B,...]"
+// (decoded sizes; FAKE_CLAUDE_LOG gets {images:[{media_type, bytes, magic}]}); the image data itself is never echoed.
 import fs from "node:fs";
 import readline from "node:readline";
 import crypto from "node:crypto";
@@ -58,7 +60,14 @@ function mcpServer() {
   return { name, rpc };
 }
 
-async function turn(text) {
+async function turn(content) {
+  const blocks = Array.isArray(content) ? content : [{ type: "text", text: String(content) }];
+  const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  const images = blocks.filter((b) => b.type === "image").map((b) => {
+    const buf = Buffer.from(b.source?.data ?? "", "base64");
+    return { media_type: b.source?.media_type, bytes: buf.length, magic: buf.subarray(0, 4).toString("hex") };
+  });
+  if (images.length && process.env.FAKE_CLAUDE_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ images }) + "\n");
   const pre = text.split("MCPCALL:")[0];
   out({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools, mcp_servers: [], model: argVal("--model") || "claude-fake",
     permissionMode: permMode, apiKeySource: "none", claude_code_version: "2.1.329" });
@@ -66,7 +75,7 @@ async function turn(text) {
   if (pre.includes("GARBAGE")) process.stdout.write("this is not json\n");
   if (pre.includes("SLOW")) await new Promise((r) => setTimeout(r, 400));
   const denials = [];
-  let reply = `echo: ${text}`;
+  let reply = `echo: ${text}${images.length ? ` [images: ${images.length} ${images.map((i) => `${i.media_type}:${i.bytes}B`).join(",")}]` : ""}`;
   if (pre.includes("SHOWMODE")) reply = `mode: ${permMode}`;
   if (pre.includes("EXITPLAN")) { // ExitPlanMode approval: allow -> the CLI switches itself back to default (m0-results K.2)
     const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");

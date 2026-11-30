@@ -9,6 +9,8 @@
 //   SLOW -> 300 ms before completing               RECALL -> reply with the thread's first message
 //   PERMS -> item/permissions/requestApproval (escalation request)
 //   ASK -> item/tool/requestUserInput with two questions (the first has options); replies "asked: <answers json>"
+//   turn input items of type localImage / image are counted: the reply gets " [images: N localImage,image]" and the log "images" (path or
+//   data URL length; a localImage path must exist, else the turn fails like the real app-server's "no image at that path" answer)
 // Thread history persists in $FAKE_CODEX_STATE so thread/resume works across restarts.
 import fs from "node:fs";
 import readline from "node:readline";
@@ -84,7 +86,10 @@ rl.on("line", async (line) => {
       if (!loaded.has(p.threadId)) return out({ id: m.id, error: { code: -32600, message: "thread not loaded" } });
       const turnId = crypto.randomUUID();
       reply({ turn: { id: turnId, status: "inProgress", items: [] } });
-      return runTurn(p.threadId, turnId, p.input?.[0]?.text ?? "", p);
+      const items = p.input ?? [];
+      const imgs = items.filter((i) => i.type === "localImage" || i.type === "image");
+      if (imgs.length) log({ images: imgs.map((i) => ({ type: i.type, path: i.path ?? null, urlLen: i.url ? i.url.length : null, exists: i.path ? fs.existsSync(i.path) : null })) });
+      return runTurn(p.threadId, turnId, items.find((i) => i.type === "text")?.text ?? "", p, imgs);
     }
     default: return out({ id: m.id, error: { code: -32601, message: `fake: ${m.method}` } });
   }
@@ -93,13 +98,13 @@ const interrupted = new Set();
 const startup = (threadId, name) => { notify("mcpServer/startupStatus/updated", { threadId, name, status: "starting", error: null, failureReason: null });
   notify("mcpServer/startupStatus/updated", { threadId, name, status: "ready", error: null, failureReason: null }); };
 
-async function runTurn(threadId, turnId, text, params = {}) {
+async function runTurn(threadId, turnId, text, params = {}, imgs = []) {
   const st = load(); st.threads[threadId].msgs.push(text); save(st);
   const first = st.threads[threadId].msgs[0];
   notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
   notify("thread/status/changed", { threadId, status: { type: "active", activeFlags: [] } });
   if (text.includes("DIE")) { await sleep(20); process.exit(1); }
-  let answer = `echo: ${text}`;
+  let answer = `echo: ${text}${imgs.length ? ` [images: ${imgs.length} ${imgs.map((i) => i.type).join(",")}]` : ""}`;
   const sm = /SRVSTART:(\S+)/.exec(text);
   if (sm) { startup(threadId, sm[1]); await sleep(150); }
   if (text.includes("CMD")) {

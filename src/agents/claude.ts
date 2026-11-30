@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ClaudeRunner, claudeTools, MCP_TOKEN_ENV, sandboxDenyRead, type RunnerEvent, type SandboxOptions } from "../claude-runner.ts";
 import type { PermissionMode } from "../policy.ts";
+import type { AgentImage } from "../attachments.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
 } from "./types.ts";
@@ -48,7 +49,7 @@ class ClaudeSession implements AgentSession {
 
   get alive() { return this.runner.alive; }
   describe() { return { process: "started", pid: this.runner.pid, args: this.runner.args }; }
-  send(text: string) { this.turnActive = true; this.runner.sendUserMessage(text); }
+  send(text: string, images?: AgentImage[]) { this.runner.sendUserMessage(text, images); this.turnActive = true; }
   respondApproval(requestId: string, d: ApprovalDecision) { this.runner.respondPermission(requestId, d); }
   stop() { return this.runner.stop(); }
   /** plan <-> default over control_request (m0-results K.2); effort is a CLI flag, so a change needs a process restart. */
@@ -168,6 +169,7 @@ export class ClaudeAdapter implements AgentAdapter {
     supportsMcp: true,
     supportsHardToolBlock: true, // --tools allowlist + --strict-mcp-config (S1/S3)
     supportsPlanMode: true, // control_request set_permission_mode (m0-results K.2)
+    supportsImages: true, // stream-json user message with base64 image blocks (m0-results R.1)
   };
   private readonly o: ClaudeAdapterOptions;
   constructor(o: ClaudeAdapterOptions) { this.o = o; }

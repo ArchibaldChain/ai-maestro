@@ -68,8 +68,11 @@ export function buildBrief(store: Store, sessionId: string, o: { pending?: Pendi
   const planText = plan ? `## Current plan / todo (last checklist the session kept; [x] done, [~] in progress)\n${clip(plan.text, 1500)}` : "";
   const msgs = (store.db.prepare("SELECT kind, trigger, payload, text FROM event WHERE session_id = ? AND kind IN ('user_msg','assistant_msg') ORDER BY seq DESC LIMIT ?")
     .all(s.id, o.lastN ?? BRIEF_LAST_N) as any[]).reverse().map((e) => {
-    let t = e.text; if (t == null) { try { t = JSON.parse(e.payload).text; } catch {} }
-    return { who: e.kind === "user_msg" ? (e.trigger && e.trigger !== "user" ? `user (${e.trigger})` : "user") : "assistant", text: flat(t) };
+    let t = e.text, imgs = 0;
+    try { const pl = JSON.parse(e.payload); if (t == null) t = pl.text; if (Array.isArray(pl.images)) imgs = pl.images.length; } catch {}
+    // images are never embedded in a brief: only a note that they existed (the new session cannot see them)
+    const note = imgs ? `[${imgs} image${imgs === 1 ? "" : "s"} omitted]` : "";
+    return { who: e.kind === "user_msg" ? (e.trigger && e.trigger !== "user" ? `user (${e.trigger})` : "user") : "assistant", text: [note, flat(t)].filter(Boolean).join(" ") };
   });
   const lines: string[] = [];
   for (const p of o.pending ?? []) {

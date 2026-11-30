@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import readline from "node:readline";
+import fs from "node:fs";
 import type { WorkerRole } from "./db.ts";
+import type { AgentImage } from "./attachments.ts";
 
 /**
  * Built-in tool sets per permission profile (design §6, §6.1, §6.3).
@@ -258,8 +260,15 @@ export class ClaudeRunner extends EventEmitter {
     this.child!.stdin!.write(JSON.stringify(obj) + "\n");
   }
 
-  sendUserMessage(text: string) {
-    this.write({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "" });
+  /**
+   * One user turn. With images the content becomes an array: image blocks (base64 read from the stored attachment files right
+   * here, so nothing is kept in memory or in any log) first, then the text (OBSERVED, m0-results R.1). Throws before anything is written.
+   */
+  sendUserMessage(text: string, images?: AgentImage[]) {
+    if (!images?.length) { this.write({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, session_id: "" }); return; }
+    const content: unknown[] = images.map((i) => ({ type: "image", source: { type: "base64", media_type: i.mime, data: fs.readFileSync(i.path).toString("base64") } }));
+    if (text) content.push({ type: "text", text });
+    this.write({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" });
   }
 
   private ctlSeq = 0;

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { MCP_SERVER_NAME } from "../config.ts";
+import type { AgentImage } from "../attachments.ts";
 import { CodexAppServer, type ThreadHandler } from "./codex-appserver.ts";
 import { chatHomeDir, cleanupStaleCodexHomes, realCodexHome, resolveCodexPackageDir } from "./codex-home.ts";
 import type {
@@ -90,6 +91,16 @@ export function normalizeCodexQuota(raw: any): Quota | null {
     }
   }
   return { agent: "codex", windows, status: rl.rateLimitReachedType ? "rejected" : "allowed", reached: rl.rateLimitReachedType ?? null };
+}
+
+/**
+ * turn/start input items. Images go first as `localImage{path}` (the app-server reads the file itself, outside the thread sandbox, so it
+ * works for the chat profile too, and no base64 passes through the JSON-RPC stream or raw.jsonl; m0-results R.2); text follows when present.
+ */
+export function codexInput(text: string, images?: AgentImage[]) {
+  const input: unknown[] = (images ?? []).map((i) => ({ type: "localImage", path: i.path }));
+  if (text || !input.length) input.push({ type: "text", text, text_elements: [] });
+  return input;
 }
 
 interface PendingReq { rpcId: number | string; method: string; params: any; generation: number }
@@ -187,12 +198,12 @@ class CodexSession implements AgentSession, ThreadHandler {
     this.adapter.forget(this);
   }
 
-  send(text: string) {
+  send(text: string, images?: AgentImage[]) {
     if (!this.alive) throw new Error("codex thread is not loaded");
     this.turnActive = true;
     this.totalAtTurnStart = this.lastTokenUsage?.total ?? null;
     this.adapter.noteActive(this);
-    const turn: Record<string, unknown> = { threadId: this.threadId, input: [{ type: "text", text, text_elements: [] }] };
+    const turn: Record<string, unknown> = { threadId: this.threadId, input: codexInput(text, images) };
     if (this.effort) turn.effort = this.effort;
     // plan collaboration mode (K.4): settings.model is required; switching back needs an explicit default turn
     if ((this.planMode || this.planSent) && this.model) {
@@ -488,6 +499,7 @@ export class CodexAdapter implements AgentAdapter {
     supportsMcp: true,
     supportsHardToolBlock: CODEX_HARD_TOOL_BLOCK_VERIFIED,
     supportsPlanMode: true, // experimental plan collaboration mode, per turn (m0-results K.4, P)
+    supportsImages: true, // turn/start localImage{path}, read by the app-server itself, also for the chat_min sandbox (m0-results R.2)
   };
   readonly server: CodexAppServer;
   /** Separate app-server for chat/maestro roles; its CODEX_HOME is an isolated temp copy (S5c). */

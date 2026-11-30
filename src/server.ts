@@ -11,6 +11,7 @@ import { buildBrief } from "./handoff.ts";
 import { canonicalRulePattern, isPermissionMode, PERMISSION_MODES } from "./policy.ts";
 import type { Store } from "./db.ts";
 import { StateError, type LiveMessage, type SessionManager } from "./session-manager.ts";
+import { ATTACHMENT_ID, ATTACH_LIMITS, AttachmentError, EXT_MIME } from "./attachments.ts";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
 const STATIC: Record<string, [string, string]> = {
@@ -66,6 +67,23 @@ async function readJson(req: http.IncomingMessage): Promise<any> {
   catch { throw new HttpError(400, "invalid JSON"); }
 }
 
+/**
+ * Raw request body up to `max` bytes. Over the limit the rest is read and discarded (so the client gets the 413 instead of a reset),
+ * up to a hard cap after which the socket is cut.
+ */
+async function readBody(req: http.IncomingMessage, max: number): Promise<Buffer> {
+  const hard = max + 64 * 1024 * 1024;
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size <= max) chunks.push(c as Buffer);
+    else if (size > hard) { req.destroy(); throw new HttpError(413, "upload too large"); }
+  }
+  if (size > max) throw new HttpError(413, `the upload is ${(size / 1048576).toFixed(1)} MB; the limit is ${max / 1048576} MB per image`);
+  return Buffer.concat(chunks);
+}
+
 export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[]; models?: ModelCatalog }) {
   const { store, manager, token } = deps;
   const models = deps.models ?? new ModelCatalog({ adapters: manager.adapters });
@@ -116,7 +134,8 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       if (req.method === "GET" && STATIC[p]) {
         const [file, type] = STATIC[p];
         res.writeHead(200, { "content-type": type, "cache-control": "no-cache",
-          "content-security-policy": "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'" });
+          // img-src blob: = the composer's thumbnails of images that have not been uploaded yet
+          "content-security-policy": "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' blob:" });
         fs.createReadStream(path.join(PUBLIC_DIR, file)).pipe(res);
         return;
       }
@@ -262,10 +281,37 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         }
         if (req.method === "POST" && sub === "/messages") {
           const b = await readJson(req);
-          if (typeof b.text !== "string" || !b.text.trim()) throw new HttpError(400, "text required");
-          try { manager.sendMessage(id, b.text); }
+          if (b.text != null && typeof b.text !== "string") throw new HttpError(400, "text must be a string");
+          const text: string = b.text ?? "";
+          let images;
+          try { images = manager.resolveImages(id, b.attachments); }
+          catch (e: any) { throw new HttpError(e instanceof AttachmentError ? e.status : 400, e.message); }
+          if (!text.trim() && !images.length) throw new HttpError(400, "text or an image required");
+          try { manager.sendMessage(id, text, "user", images); }
           catch (e: any) { throw new HttpError(409, e.message); }
           return send(res, 202, { ok: true });
+        }
+        // Image upload: raw bytes, one image per request. The type is decided from the magic bytes, never from the declared one.
+        // UI token only (MCP session tokens never reach /api). Returns the reference to put in the message's `attachments`.
+        if (req.method === "POST" && sub === "/attachments") {
+          const declared = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+          const bytes = await readBody(req, ATTACH_LIMITS.maxImageBytes);
+          if (declared !== "application/octet-stream" && !declared.startsWith("image/")) throw new HttpError(415, "send the image as its own request body (Content-Type image/* or application/octet-stream)");
+          if (declared === "image/svg+xml") throw new HttpError(415, "SVG images are not accepted (they can carry scripts); use PNG, JPEG, WebP or GIF");
+          try { return send(res, 201, manager.addAttachment(id, bytes)); }
+          catch (e: any) { throw new HttpError(e instanceof AttachmentError ? e.status : e instanceof StateError ? 409 : 400, e.message); }
+        }
+        // Serving an image back to the UI: UI token / cookie only, never sniffed (type from our own extension), never rendered as a document.
+        const am = /^\/attachments\/([^/]+)$/.exec(sub);
+        if (req.method === "GET" && am) {
+          if (!ATTACHMENT_ID.test(am[1])) throw new HttpError(404, "no such attachment");
+          let st: fs.Stats;
+          const file = manager.attachmentFile(id, am[1]);
+          try { st = fs.statSync(file); } catch { throw new HttpError(404, "no such attachment"); }
+          res.writeHead(200, { "content-type": EXT_MIME[am[1].split(".")[1]], "content-length": st.size, "content-disposition": "inline",
+            "content-security-policy": "sandbox", "x-content-type-options": "nosniff", "cache-control": "private, max-age=86400, immutable" });
+          fs.createReadStream(file).pipe(res);
+          return;
         }
         const pm = /^\/permissions\/([^/]+)$/.exec(sub);
         if (req.method === "POST" && pm) {

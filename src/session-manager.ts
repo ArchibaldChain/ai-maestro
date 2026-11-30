@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { MCP_SERVER_NAME } from "./config.ts";
 import { createAdapterRegistry } from "./agents/registry.ts";
+import { attachmentPath, removeAttachments, resolveImages, scrubRaw, storeImage, toRef, type AgentImage, type ImageRef } from "./attachments.ts";
 import { toolsForRole } from "./mcp.ts";
 import { checkWorktree, createWorktree, gitToplevel, removeWorktree, SUBSESSION_NAME, type WorktreeCheck } from "./worktree.ts";
 import { decide, effectiveTier, isPermissionMode, PERMISSION_MODES, type Decision, type PermissionMode, type PolicyContext } from "./policy.ts";
@@ -37,7 +38,7 @@ export type LiveMessage =
   | { kind: "approvals"; approvals: PendingApproval[] }
   | { kind: "session_deleted"; ids: string[] };
 
-interface Queued { text: string; trigger: string }
+interface Queued { text: string; trigger: string; images?: AgentImage[] }
 
 /** A request that is valid but not possible in the session's current state (running, already archived...): HTTP 409. */
 export class StateError extends Error {}
@@ -447,17 +448,43 @@ export class SessionManager extends EventEmitter {
         this.parentApproveTimeoutMs / 1000) };
   }
 
-  sendMessage(id: string, text: string, trigger = "user") {
+  /** Why this session cannot take images (null = it can). Images never reach an agent that has not been verified to read them. */
+  imageRefusal(id: string): string | null {
+    const s = this.o.store.getSession(id);
+    if (!s) return "no such session";
+    const a = this.adapters.get(s.agent);
+    return a?.capabilities.supportsImages ? null : `${s.agent} sessions cannot take images: this agent has no verified image input`;
+  }
+
+  /** Validate and store one uploaded image for a session (UI upload endpoint). Throws AttachmentError / StateError. */
+  addAttachment(id: string, bytes: Buffer): ImageRef {
+    const s = this.o.store.getSession(id);
+    if (!s) throw new Error("no such session");
+    if (s.archived_at) throw new StateError("session archived (unarchive it first)");
+    const why = this.imageRefusal(id);
+    if (why) throw new StateError(why);
+    return storeImage(this.o.dataDir, id, bytes);
+  }
+
+  /** Stored images of a message from their ids (400 / 413 AttachmentError when unknown or over the limits). */
+  resolveImages(id: string, ids: unknown): AgentImage[] { return resolveImages(this.o.dataDir, id, ids); }
+  attachmentFile(id: string, file: string): string { return attachmentPath(this.o.dataDir, id, file); }
+
+  sendMessage(id: string, text: string, trigger = "user", images: AgentImage[] = []) {
     const s = this.o.store.getSession(id);
     if (!s) throw new Error("no such session");
     if (s.archived_at) throw new Error("session archived (unarchive it first)");
+    if (images.length) {
+      const why = this.imageRefusal(id);
+      if (why) throw new Error(why);
+    }
     let live = this.live.get(id);
     if (!live) {
       live = { adapter: this.adapterFor(s.agent), handle: null, starting: false, queue: [], notified: false, turnActive: false, turnTrigger: "user", reported: false, raw: null,
         idleTimer: null, lastActive: Date.now(), stopReason: null };
       this.live.set(id, live);
     }
-    live.queue.push({ text, trigger });
+    live.queue.push({ text, trigger, ...(images.length ? { images } : {}) });
     live.lastActive = Date.now();
     this.clearIdle(live);
     if (live.handle?.alive) { this.pump(id, live); return; }
@@ -552,15 +579,16 @@ export class SessionManager extends EventEmitter {
 
   private pump(id: string, live: Live) {
     if (live.turnActive || !live.queue.length || !live.handle?.alive) return;
-    const { text, trigger } = live.queue.shift()!;
+    const { text, trigger, images } = live.queue.shift()!;
     live.turnActive = true;
     live.notified = false;
     live.turnTrigger = trigger;
     live.reported = false;
     live.lastActive = Date.now();
     this.clearIdle(live);
-    this.record(id, { kind: "user_msg", trigger, payload: { text }, text });
-    try { live.handle.send(text); }
+    // events keep only a reference per image (id, mime, size, sha256, dimensions); the bytes stay in the attachments dir
+    this.record(id, { kind: "user_msg", trigger, payload: images?.length ? { text, images: images.map(toRef) } : { text }, text });
+    try { live.handle.send(text, images); }
     catch (e: any) {
       live.turnActive = false;
       this.record(id, { kind: "error", payload: { send_failed: e.message } });
@@ -958,6 +986,7 @@ export class SessionManager extends EventEmitter {
     const ids = set.map((s) => s.id);
     const backup = this.o.store.backupBeforeDelete();
     const events = this.o.store.deleteSessions(ids);
+    const attachmentDirs = removeAttachments(this.o.dataDir, ids); // only <data dir>/sessions/<id>/attachments of these sessions
     for (const i of ids) { this.revokeToken(i); this.live.delete(i); }
     this.publish({ kind: "session_deleted", ids });
     if (this.listApprovals().some((a) => ids.includes(a.sessionId))) {
@@ -973,7 +1002,7 @@ export class SessionManager extends EventEmitter {
       }
     }
     console.log(`[maestro] deleted ${ids.length} session(s), ${events} event(s)${o.removeWorktrees ? `, ${removed} worktree(s) removed` : ""}`);
-    return { deleted: ids, events, backup, worktrees_removed: removed, worktree_errors: errors };
+    return { deleted: ids, events, backup, worktrees_removed: removed, worktree_errors: errors, attachment_dirs_removed: attachmentDirs };
   }
 
   async shutdown() {
@@ -989,7 +1018,7 @@ export class SessionManager extends EventEmitter {
   private onAdapterEvent(id: string, live: Live, e: AdapterEvent) {
     switch (e.type) {
       case "raw":
-        live.raw?.write(e.line + "\n");
+        live.raw?.write(scrubRaw(e.line) + "\n");
         return;
       case "event":
         this.record(id, { kind: e.kind, payload: e.payload, text: e.text ?? null, parent_tool_use_id: e.parentToolUseId ?? null, agent_id: e.agentId ?? null });
