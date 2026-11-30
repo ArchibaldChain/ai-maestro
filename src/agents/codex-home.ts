@@ -14,6 +14,10 @@ export const ISOLATED_CONFIG_TOML = "[features]\napps = false\nplugins = false\n
 
 export interface IsolatedHome { dir: string; cleanup(): void }
 
+/** Stable chat home (design §6.2, change log 二十六): lives under the data dir, survives daemon restarts so rollouts (thread/resume) survive. */
+export const CHAT_HOME_DIRNAME = "codex-chat-home";
+export const chatHomeDir = (dataDir: string) => path.join(dataDir, CHAT_HOME_DIRNAME);
+
 export function realCodexHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.CODEX_HOME || path.join(os.homedir(), ".codex");
 }
@@ -33,6 +37,53 @@ export function createIsolatedCodexHome(root: string, realHome: string): Isolate
     fs.writeFileSync(path.join(dir, "config.toml"), ISOLATED_CONFIG_TOML, { mode: 0o600 });
   } catch (e) { cleanup(); throw e; }
   return { dir, cleanup };
+}
+
+function readAuthStamp(file: string): number {
+  try { const t = Date.parse(JSON.parse(fs.readFileSync(file, "utf8"))?.last_refresh); return Number.isFinite(t) ? t : 0; } catch { return 0; }
+}
+
+function atomicWrite(file: string, data: Buffer | string) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, data, { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+}
+
+/** In-process owners of stable homes (dir -> owner token); a second CodexAppServer in this process may not share one. */
+const heldHere = new Map<string, object>();
+
+/**
+ * Stable isolated CODEX_HOME. Only one chat app-server may use it at a time: a `<dir>.lock` file holds the owner pid
+ * (a live foreign pid, or another server in this process, makes the start fail with a clear error; a dead pid's lock is
+ * taken over). At each start auth.json is refreshed from the real home (0600, atomic) unless the copy in the stable home
+ * carries a strictly newer `last_refresh` (Codex rotated the token there), and config.toml is rewritten. Everything
+ * else in the dir is Codex's own state (rollouts, sqlite). cleanup() only releases the lock; the dir is kept.
+ */
+export function prepareStableCodexHome(dir: string, realHome: string, owner: object = {}): IsolatedHome {
+  const authSrc = path.join(realHome, "auth.json");
+  let auth: Buffer;
+  try { auth = fs.readFileSync(authSrc); }
+  catch (e: any) { throw new Error(`cannot copy Codex credentials from ${authSrc} (${e.code ?? e.message}); run 'codex login' first`); }
+  fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+  const lock = `${dir}.lock`;
+  const holder = heldHere.get(dir);
+  if (holder && holder !== owner) throw new Error(`the Codex chat home ${dir} is already used by another Codex chat server in this process`);
+  let prev = 0;
+  try { prev = Number(fs.readFileSync(lock, "utf8").trim()); } catch {}
+  if (prev && prev !== process.pid && pidAlive(prev)) throw new Error(`the Codex chat home ${dir} is in use by another Maestro process (pid ${prev}); only one daemon per data directory can run Codex chat sessions`);
+  fs.writeFileSync(lock, String(process.pid), { mode: 0o600 });
+  heldHere.set(dir, owner);
+  const release = () => { if (heldHere.get(dir) !== owner) return; heldHere.delete(dir); try { fs.rmSync(lock, { force: true }); } catch {} };
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
+    const dest = path.join(dir, "auth.json");
+    if (!(fs.existsSync(dest) && readAuthStamp(dest) > readAuthStamp(authSrc))) atomicWrite(dest, auth);
+    else fs.chmodSync(dest, 0o600);
+    atomicWrite(path.join(dir, "config.toml"), ISOLATED_CONFIG_TOML);
+  } catch (e) { release(); throw e; }
+  return { dir, cleanup: release };
 }
 
 function pidAlive(pid: number): boolean {

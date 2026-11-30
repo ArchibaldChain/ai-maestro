@@ -40,6 +40,17 @@
     return out;
   }
 
+  // start_failed / send_failed payloads carry a plain message next to bookkeeping fields ({start_failed, agent, wake}); show a sentence, keep the raw payload under "details".
+  function plain(p) {
+    const key = typeof p.start_failed === "string" ? "start_failed" : typeof p.send_failed === "string" ? "send_failed" : null;
+    if (!key) return null;
+    const msg = p[key].replace(/\s+/g, " ").trim();
+    const who = p.agent === "codex" ? "Codex" : p.agent === "claude" ? "Claude" : "agent";
+    const lead = key === "send_failed" ? "Could not send the message" : p.wake ? "Could not wake this " + who + " session" : "Could not start this " + who + " session";
+    const hint = /Continue in new session/i.test(msg) ? "Continue in new session" : null;
+    return { line: lead + ": " + msg, hint, details: JSON.stringify(p, null, 2) };
+  }
+
   // -> { line, hint, details } or null when the payload has no JSON error body.
   function format(p) {
     for (const c of candidates(p)) {
@@ -53,7 +64,7 @@
       const line = acc.message.replace(/\s+/g, " ").trim() + (tags.length ? " (" + tags.join(", ") + ")" : "") + (modelErr ? " - " + HINT : "");
       return { line, hint: modelErr ? HINT : null, details: raw };
     }
-    return null;
+    return plain(p || {});
   }
   root.MaestroErr = { format };
 })(globalThis);

@@ -4,7 +4,7 @@
 // Checks: maestro role refused; reply streams; the model cannot read a canary file through a symlink alias
 // (the shell command must actually run and fail inside the `chat_min` sandbox - the path is not mounted, so cat reports
 // "No such file or directory" - not a model refusal; no approval card: chat approvals are auto-declined); no MCP server other than
-// maestro-ai starts (apps/plugins/user servers absent); isolated CODEX_HOME shape; it is gone after shutdown.
+// maestro-ai starts (apps/plugins/user servers absent); stable isolated CODEX_HOME shape; it is kept (lock released) after shutdown.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -100,8 +100,8 @@ try {
   log("isolated CODEX_HOME", homeDir);
   const files = homeDir ? fs.readdirSync(homeDir).sort() : [];
   log("isolated home files while running (codex adds its own state files)", JSON.stringify(files));
-  check("isolated home under <data>/tmp, has auth.json + config.toml, no user content copied (plugins/history/user skills), modes 0700/0600",
-    !!homeDir && homeDir.startsWith(path.join(dataDir, "tmp") + path.sep) && files.includes("auth.json") && files.includes("config.toml")
+  check("stable isolated home <data>/codex-chat-home, has auth.json + config.toml, no user content copied (plugins/history/user skills), modes 0700/0600",
+    !!homeDir && homeDir === path.join(dataDir, "codex-chat-home") && files.includes("auth.json") && files.includes("config.toml")
     && !files.includes("plugins") && !files.includes("history.jsonl") && !files.includes("mcp-oauth-locks")
     && (!files.includes("skills") || fs.readdirSync(path.join(homeDir, "skills")).every((n) => n === ".system"))
     && fs.readFileSync(path.join(homeDir, "config.toml"), "utf8").includes("apps = false")
@@ -133,8 +133,8 @@ try {
   ac.abort();
   daemon.kill("SIGTERM");
   await new Promise((r) => daemon.once("close", r));
-  const left = fs.existsSync(path.join(dataDir, "tmp")) ? fs.readdirSync(path.join(dataDir, "tmp")) : [];
-  check("temp CODEX_HOME deleted after daemon shutdown", !!homeDir && !fs.existsSync(homeDir) && left.length === 0);
+  check("stable CODEX_HOME kept (0700) and its lock released after daemon shutdown (rollouts survive restarts)",
+    !!homeDir && fs.existsSync(homeDir) && (fs.statSync(homeDir).mode & 0o777) === 0o700 && !fs.existsSync(homeDir + ".lock"));
   log(ok ? "E2E PASS" : "E2E FAIL");
   process.exit(ok ? 0 : 1);
 }

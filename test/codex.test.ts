@@ -27,7 +27,7 @@ function setup(o: { idleMs?: number; maxRunning?: number; mcpUrl?: string } = {}
   fs.writeFileSync(path.join(realHome, "config.toml"), '[mcp_servers.notion]\ncommand = "x"\n');
   const baseEnv = { ...process.env, CODEX_HOME: realHome, FAKE_CODEX_LOG: codexLog, FAKE_CODEX_STATE: path.join(dir, "codex-state.json"),
     FAKE_CLAUDE_LOG: claudeLog, ANTHROPIC_API_KEY: "leak", OPENAI_API_KEY: "leak",
-    MAESTRO_CHILD_ENV_PASSTHROUGH: "FAKE_CODEX_LOG,FAKE_CODEX_STATE,FAKE_CLAUDE_LOG,FAKE_CODEX_STARTUP_MCP,FAKE_CODEX_MODEL_LIST_FAIL,FAKE_CODEX_MODEL_PAGE,FAKE_CODEX_USED,FAKE_UTIL" };
+    MAESTRO_CHILD_ENV_PASSTHROUGH: "FAKE_CODEX_LOG,FAKE_CODEX_STATE,FAKE_CLAUDE_LOG,FAKE_CODEX_STARTUP_MCP,FAKE_CODEX_MODEL_LIST_FAIL,FAKE_CODEX_MODEL_PAGE,FAKE_CODEX_HOME_STATE,FAKE_CODEX_USED,FAKE_UTIL" };
   const codexPkg = path.join(dir, "codex-pkg"); // stands in for the @openai/codex npm package dir
   const store = new Store(path.join(dir, "t.db"));
   const mk = () => new SessionManager({ store, dataDir: dir, claudeBin: FAKE_CLAUDE, idleMs: o.idleMs, maxRunning: o.maxRunning, mcpUrl: o.mcpUrl,
@@ -279,7 +279,7 @@ const spawnsOf = (calls: any[]) => calls.filter((c) => c.spawn);
 const homes = (dir: string) => { try { return fs.readdirSync(path.join(dir, "tmp")); } catch { return []; } };
 const lastErr = (t: ReturnType<typeof setup>, id: string) => t.store.eventsAfter(0, id).filter((e) => e.kind === "error").map((e) => e.text ?? e.payload).join("\n");
 
-test("codex chat: isolated app-server (own CODEX_HOME, no API key), chat_min allow-list profile + features, worker stays on shared server, home deleted on stop", async () => {
+test("codex chat: isolated app-server (own CODEX_HOME, no API key), chat_min allow-list profile + features, worker stays on shared server, stable home kept on stop", async () => {
   const t = setup();
   try {
     const w = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "worker" });
@@ -297,7 +297,7 @@ test("codex chat: isolated app-server (own CODEX_HOME, no API key), chat_min all
     const [shared, iso] = spawns;
     assert.equal(shared.codexHome, t.realHome);
     assert.notEqual(iso.pid, shared.pid);
-    assert.ok(iso.codexHome.startsWith(path.join(t.dir, "tmp", "codex-home-")) && iso.codexHome !== t.realHome);
+    assert.ok(iso.codexHome === path.join(t.dir, "codex-chat-home") && iso.codexHome !== t.realHome);
     assert.deepEqual(iso.home.files, ["auth.json", "config.toml"]); // ONLY these two
     assert.equal(iso.home.auth, '{"tokens":"fake-credential"}');
     assert.equal(iso.home.authMode, "600"); assert.equal(iso.home.dirMode, "700");
@@ -325,8 +325,9 @@ test("codex chat: isolated app-server (own CODEX_HOME, no API key), chat_min all
     assert.equal(t.store.search("hello chat")[0].session_id, c.id);
 
     await t.manager.shutdown();
-    assert.equal(fs.existsSync(dir), false, "temp CODEX_HOME removed on shutdown");
-    assert.deepEqual(homes(t.dir), []);
+    assert.ok(fs.existsSync(dir), "stable CODEX_HOME kept on shutdown (rollouts must survive a restart)");
+    assert.equal(fs.existsSync(dir + ".lock"), false, "lock released on shutdown");
+    assert.deepEqual(homes(t.dir), []); // no per-pid temp homes any more
     assert.ok(fs.existsSync(t.realHome));
   } finally { await t.manager.shutdown(); t.store.close(); }
 });
@@ -413,7 +414,7 @@ test("codex chat: server announcing an unexpected MCP server right at thread sta
   } finally { await t.manager.shutdown(); t.store.close(); }
 });
 
-test("codex isolated home: stale homes of dead daemons removed at startup, live ones kept; restart gets a fresh home", async () => {
+test("codex isolated home: legacy per-pid homes of dead daemons swept at startup, live ones kept; app-server restart reuses the stable home with a refreshed credential", async () => {
   const t = setup();
   const root = path.join(t.dir, "tmp");
   const deadPid = spawnSync(process.execPath, ["-e", "console.log(process.pid)"]).stdout.toString().trim(); // a pid that has exited
@@ -429,16 +430,91 @@ test("codex isolated home: stale homes of dead daemons removed at startup, live 
     t.manager.sendMessage(c.id, "one");
     await t.reply(c.id, "echo: one");
     const first = spawnsOf(t.codexCalls()).at(-1).codexHome;
-    // credential rotated on disk; the app-server dies; the restart copies the fresh credential into a NEW home
+    // credential rotated on disk; the app-server dies; the restart refreshes the credential in the SAME stable home
     fs.writeFileSync(path.join(t.realHome, "auth.json"), '{"tokens":"rotated"}');
     t.manager.sendMessage(c.id, "DIE now");
     await t.status(c.id, "error");
     await t.status(c.id, "idle", 8000).catch(() => {});
     const spawns = spawnsOf(t.codexCalls());
     const last = spawns.at(-1);
-    assert.ok(spawns.length >= 2 && last.codexHome !== first);
+    assert.ok(spawns.length >= 2 && last.codexHome === first && first === path.join(t.dir, "codex-chat-home"));
     assert.equal(last.home.auth, '{"tokens":"rotated"}');
-    assert.equal(fs.existsSync(first), false, "dead process's home removed");
+    assert.equal(last.home.authMode, "600"); assert.equal(last.home.dirMode, "700");
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+const spawnDeadPid = () => Number(spawnSync(process.execPath, ["-e", "console.log(process.pid)"]).stdout.toString().trim());
+
+test("codex chat home: rollouts survive a daemon restart (same data dir): wake resumes with context; auth refreshed, config rewritten, nothing else copied", async () => {
+  const t = setup();
+  (t.baseEnv as any).FAKE_CODEX_HOME_STATE = "1"; // thread history lives in the home, like real rollouts
+  let t2: SessionManager | null = null;
+  try {
+    const c = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(c.id, "remember pineapple");
+    await t.reply(c.id, "echo: remember pineapple");
+    await t.status(c.id, "idle");
+    const home = path.join(t.dir, "codex-chat-home");
+    assert.ok(fs.existsSync(path.join(home, "fake-rollouts.json")));
+    await t.manager.shutdown();
+    fs.writeFileSync(path.join(home, "stray.txt"), "x"); // codex-owned state stays; the credential is replaced
+    fs.writeFileSync(path.join(t.realHome, "auth.json"), '{"tokens":"after-restart"}');
+    t2 = t.mk(); // "new daemon" on the same data dir (markAllDormant)
+    assert.equal(t.store.getSession(c.id)!.status, "dormant");
+    t.attach(t2);
+    t2.sendMessage(c.id, "RECALL");
+    await t.reply(c.id, "first: remember pineapple"); // RECALL = the thread's first message: the old thread was resumed
+    const resumes = t.codexCalls().filter((x) => x.method === "thread/resume");
+    assert.equal(resumes.length, 1);
+    const last = spawnsOf(t.codexCalls()).at(-1);
+    assert.equal(last.codexHome, home);
+    assert.equal(last.home.auth, '{"tokens":"after-restart"}');
+    assert.match(last.home.config, /\[features\]\s+apps = false\s+plugins = false/);
+    assert.ok(!last.home.config.includes("notion"));
+    assert.equal(last.home.authMode, "600"); assert.equal(last.home.dirMode, "700");
+    assert.equal(t.store.getSession(c.id)!.status === "error", false);
+  } finally { await t2?.shutdown(); await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex chat home: a missing rollout gives a clear 'Continue in new session' message, not a raw JSON-RPC error", async () => {
+  const t = setup();
+  (t.baseEnv as any).FAKE_CODEX_HOME_STATE = "1";
+  try {
+    const c = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(c.id, "hi");
+    await t.reply(c.id, "echo: hi");
+    await t.status(c.id, "idle");
+    await t.manager.shutdown();
+    fs.rmSync(path.join(t.dir, "codex-chat-home", "fake-rollouts.json")); // rollout deleted / old-style temp home
+    const m2 = t.mk(); t.attach(m2);
+    m2.sendMessage(c.id, "again");
+    await t.status(c.id, "error");
+    const e = t.store.eventsAfter(0, c.id).filter((x) => x.kind === "error").map((x) => JSON.parse(x.payload as any)).find((p) => p.start_failed);
+    assert.ok(e, "start_failed event recorded");
+    assert.match(e.start_failed, /Continue in new session/);
+    assert.ok(!e.start_failed.includes("-32600") && !e.start_failed.startsWith("{"));
+    await m2.shutdown();
+  } finally { await t.manager.shutdown(); t.store.close(); }
+});
+
+test("codex chat home: a live foreign owner blocks a second chat server; a dead owner's lock is taken over; one server per process", async () => {
+  const t = setup();
+  const home = path.join(t.dir, "codex-chat-home");
+  try {
+    fs.writeFileSync(home + ".lock", String(process.ppid)); // a live pid that is not us
+    const a = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(a.id, "x");
+    await t.status(a.id, "error");
+    assert.match(lastErr(t, a.id), /in use by another Maestro process/);
+    fs.writeFileSync(home + ".lock", String(spawnDeadPid())); // crashed daemon's lock
+    const b = t.manager.createSession({ cwd: t.proj, agent: "codex", role: "chat" });
+    t.manager.sendMessage(b.id, "y");
+    await t.reply(b.id, "echo: y");
+    assert.equal(fs.readFileSync(home + ".lock", "utf8"), String(process.pid));
+    // a second adapter in this process must not share the dir while the first server runs
+    const other = createAdapterRegistry({ dataDir: t.dir, claudeBin: FAKE_CLAUDE, codexBin: FAKE_CODEX, baseEnv: t.baseEnv, codexPackageDir: t.codexPkg }).get("codex") as any;
+    await assert.rejects(other.isolatedServer.ensure(), /already used by another Codex chat server/);
+    await other.shutdown();
   } finally { await t.manager.shutdown(); t.store.close(); }
 });
 

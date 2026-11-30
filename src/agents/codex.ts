@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { MCP_SERVER_NAME } from "../config.ts";
 import { CodexAppServer, type ThreadHandler } from "./codex-appserver.ts";
-import { cleanupStaleCodexHomes, realCodexHome, resolveCodexPackageDir } from "./codex-home.ts";
+import { chatHomeDir, cleanupStaleCodexHomes, realCodexHome, resolveCodexPackageDir } from "./codex-home.ts";
 import type {
   AdapterEvent, AgentAdapter, AgentSession, ApprovalDecision, Capabilities, Quota, SessionSpec, Sink, ToolsetInfo,
 } from "./types.ts";
@@ -132,7 +132,12 @@ class CodexSession implements AgentSession, ThreadHandler {
     const params = resumeId ? { ...this.settings, threadId: resumeId } : { ...this.settings };
     assertSafeCodexParams(params);
     const method = resumeId ? "thread/resume" : "thread/start";
-    const r = await this.server.request(method, params);
+    let r: any;
+    try { r = await this.server.request(method, params); }
+    catch (e: any) {
+      if (resumeId && /no rollout found/i.test(String(e?.message))) throw new Error(rolloutGoneMessage(resumeId, this.isolated));
+      throw e;
+    }
     this.threadId = r?.thread?.id ?? resumeId;
     if (!this.threadId) throw new Error(`${method}: no thread id in response`);
     this.server.register(this.threadId, this);
@@ -411,6 +416,11 @@ class CodexSession implements AgentSession, ThreadHandler {
   pushQuota(q: Quota, raw: unknown) { this.sink({ type: "quota", quota: q, raw }); }
 }
 
+/** thread/resume failed because Codex has no saved conversation for the thread (design §6.2, 二十六). */
+export const rolloutGoneMessage = (threadId: string, isolated: boolean) =>
+  `The saved Codex conversation for this session (thread ${threadId}) is gone${isolated ? ": chat sessions created before Maestro kept a stable Codex chat home lost it when the daemon restarted, or its data was removed" : ""}. `
+  + `It cannot be resumed; use "Continue in new session" from the session menu to carry on in a fresh session with a handoff brief.`;
+
 const violationMessage = (name: string) =>
   `Isolation violated: MCP server '${name}' started in an isolated Codex session (only '${MCP_SERVER_NAME}' is allowed); the thread was terminated`;
 
@@ -437,7 +447,7 @@ export interface CodexAdapterOptions {
   codexPackageDir?: string;
 }
 
-/** Temp CODEX_HOMEs of isolated app-servers live here (per data dir, so a second daemon never touches them). */
+/** Legacy per-process temp CODEX_HOMEs of isolated app-servers (before 二十六) lived here; only swept for dead pids now. */
 export const isolatedHomeRoot = (dataDir: string) => path.join(dataDir, "tmp");
 
 export class CodexAdapter implements AgentAdapter {
@@ -467,7 +477,7 @@ export class CodexAdapter implements AgentAdapter {
     cleanupStaleCodexHomes(isolatedHomeRoot(o.dataDir)); // crashed daemon left temp homes (credential copies) behind
     this.server = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs });
     this.isolatedServer = new CodexAppServer({ codexBin: o.codexBin, baseEnv: o.baseEnv, restartDelayMs: o.restartDelayMs,
-      isolatedHome: { root: isolatedHomeRoot(o.dataDir), realHome: realCodexHome(o.baseEnv ?? process.env) }, allowedMcpServers: [MCP_SERVER_NAME] });
+      isolatedHome: { root: isolatedHomeRoot(o.dataDir), stableDir: chatHomeDir(o.dataDir), realHome: realCodexHome(o.baseEnv ?? process.env) }, allowedMcpServers: [MCP_SERVER_NAME] });
     for (const [srv, name] of [[this.server, "codex-app-server.err"], [this.isolatedServer, "codex-app-server-isolated.err"]] as const) {
       const errLog = path.join(o.dataDir, name);
       srv.on("stderr", (d: string) => { try { fs.mkdirSync(o.dataDir, { recursive: true }); fs.appendFileSync(errLog, d); } catch {} });

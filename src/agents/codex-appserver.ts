@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import readline from "node:readline";
 import { assertSafeArgs, buildChildEnv } from "../claude-runner.ts";
-import { createIsolatedCodexHome, realCodexHome, type IsolatedHome } from "./codex-home.ts";
+import { createIsolatedCodexHome, prepareStableCodexHome, realCodexHome, type IsolatedHome } from "./codex-home.ts";
 
 /**
  * One shared `codex app-server` process (stdio, newline-delimited JSON-RPC; m0-results C.6).
@@ -31,7 +31,7 @@ export interface AppServerOptions {
   restartWindowMs?: number;
   clientVersion?: string;
   /** Run with CODEX_HOME = a fresh per-process temp copy (auth.json + apps/plugins off) under `root`; deleted when the process stops. */
-  isolatedHome?: { root: string; realHome: string };
+  isolatedHome?: { root: string; realHome: string; /** Use this stable dir (kept across restarts, lock-protected) instead of a per-process temp copy. */ stableDir?: string };
   /** When set, any mcpServer/startupStatus/updated for another server name is a violation (emits "violation"). */
   allowedMcpServers?: string[];
 }
@@ -87,7 +87,8 @@ export class CodexAppServer extends EventEmitter {
     const env = buildChildEnv(base); // whitelist: no host CODEX, OPENAI, CLAUDE, ANTHROPIC variables (design §6.7)
     let home: IsolatedHome | null = null;
     if (this.o.isolatedHome) {
-      home = createIsolatedCodexHome(this.o.isolatedHome.root, this.o.isolatedHome.realHome); // credential copy refreshed per start
+      const ih = this.o.isolatedHome;
+      home = ih.stableDir ? prepareStableCodexHome(ih.stableDir, ih.realHome, this) : createIsolatedCodexHome(ih.root, ih.realHome); // credential copy refreshed per start
       env.CODEX_HOME = home.dir;
     } else {
       env.CODEX_HOME = realCodexHome(base); // set explicitly (the whitelist drops the host's CODEX_HOME)

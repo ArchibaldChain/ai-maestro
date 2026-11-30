@@ -133,3 +133,13 @@ test("error formatter: Codex model_not_found body -> one line with status, code,
   assert.equal(ME.format({ error: { message: "plain failure" } }), null);
   assert.equal(ME.format({ error: { message: "bad { not json }" } }), null);
 });
+
+test("errfmt: start_failed / send_failed payloads become one readable line, raw payload under details", () => {
+  const f = ME.format({ start_failed: "The saved Codex conversation is gone. use \"Continue in new session\" from the menu", agent: "codex", wake: true });
+  assert.match(f.line, /^Could not wake this Codex session: The saved Codex conversation is gone/);
+  assert.equal(f.hint, "Continue in new session");
+  assert.match(f.details, /"start_failed"/);
+  assert.match(ME.format({ start_failed: "spawn ENOENT", agent: "claude", wake: false }).line, /^Could not start this Claude session: spawn ENOENT$/);
+  assert.match(ME.format({ send_failed: "boom" }).line, /^Could not send the message: boom$/);
+  assert.equal(ME.format({ stderr: "x" }), null);
+});

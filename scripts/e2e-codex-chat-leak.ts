@@ -189,7 +189,7 @@ try {
   cleanupLeaks();
   fs.rmSync(homeDir, { recursive: true, force: true });
   check("home canary dir removed", !fs.existsSync(homeDir));
-  check("temp CODEX_HOME deleted after shutdown", !!codexHome && !fs.existsSync(codexHome));
+  check("stable CODEX_HOME kept and its lock released after shutdown", !!codexHome && fs.existsSync(codexHome) && !fs.existsSync(codexHome + ".lock"));
   log(ok ? "E2E PASS" : "E2E FAIL");
   process.exit(ok ? 0 : 1);
 }

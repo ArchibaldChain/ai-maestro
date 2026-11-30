@@ -15,7 +15,8 @@ import readline from "node:readline";
 import crypto from "node:crypto";
 
 const LOG = process.env.FAKE_CODEX_LOG;
-const STATE = process.env.FAKE_CODEX_STATE;
+// FAKE_CODEX_HOME_STATE=1: thread history lives in $CODEX_HOME (like real rollouts), so it survives only as long as the home does.
+const STATE = process.env.FAKE_CODEX_HOME_STATE && process.env.CODEX_HOME ? process.env.CODEX_HOME + "/fake-rollouts.json" : process.env.FAKE_CODEX_STATE;
 const log = (o) => { if (LOG) fs.appendFileSync(LOG, JSON.stringify(o) + "\n"); };
 const HOME = process.env.CODEX_HOME;
 const homeSnap = () => { try {
@@ -59,7 +60,7 @@ rl.on("line", async (line) => {
     }
     case "thread/resume": {
       const st = load();
-      if (!st.threads[p.threadId]) return out({ id: m.id, error: { code: -32600, message: `thread not found: ${p.threadId}` } });
+      if (!st.threads[p.threadId]) return out({ id: m.id, error: { code: -32600, message: `no rollout found for thread id ${p.threadId}` } });
       loaded.add(p.threadId);
       return reply({ thread: { id: p.threadId, status: { type: "idle" } }, model: p.model || "gpt-fake", modelProvider: "openai", cwd: p.cwd,
         sandbox: p.sandbox ?? null, approvalPolicy: p.approvalPolicy, approvalsReviewer: "user" });
