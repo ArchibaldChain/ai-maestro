@@ -104,3 +104,36 @@ test("permission modes UI logic: auto only for workers, no bypass-like mode exis
   assert.deepEqual(L.effortChoices(codex, "b"), ["low", "max"]);
   assert.deepEqual(L.effortChoices({ models: [] }, ""), []);
 });
+
+test("archived sessions: partition, activeTree / archivedTree, counts and unarchived-child-of-archived-parent", () => {
+  const all = [S("a"), S("b", { parent_session_id: "a" }), S("c", { parent_session_id: "b", archived_at: "2026-02-01" }),
+    S("d", { archived_at: "2026-02-01" }), S("e", { parent_session_id: "d" }), S("f", { project_id: "p2", project_name: "other", archived_at: "x" })];
+  const { active, archived } = L.partition(all);
+  assert.deepEqual(active.map((s: any) => s.id), ["a", "b", "e"]);
+  assert.deepEqual(archived.map((s: any) => s.id), ["c", "d", "f"]);
+  const t = L.activeTree(all, new Set());
+  assert.equal(t.reduce((n: number, g: any) => n + g.count, 0), 3);
+  assert.deepEqual(t.length, 1);
+  const a = t[0].roots.find((r: any) => r.s.id === "a");
+  assert.equal(a.desc, 1); // c is archived, not counted under b
+  assert.ok(t[0].roots.some((r: any) => r.s.id === "e")); // its parent d is archived: e is a root
+  const at = L.archivedTree(all);
+  assert.equal(at.reduce((n: number, g: any) => n + g.count, 0), 3);
+  assert.ok(!JSON.stringify(at).includes('"id":"a"'));
+  // archived sessions never feed Needs input rollups of the active tree
+  const w = L.activeTree([S("p"), S("q", { parent_session_id: "p", archived_at: "x", status: "awaiting_input" })], new Set(["q"]));
+  assert.equal(w[0].wait, 0);
+  assert.deepEqual(L.partition(null), { active: [], archived: [] });
+});
+
+test("menuStep: arrow keys skip separators and disabled items and wrap", () => {
+  const items = [{ id: "a" }, { sep: true }, { id: "b", disabled: true }, { id: "c" }, { header: true }, { id: "d" }];
+  assert.equal(L.menuStep(items, -1, 1), 0);
+  assert.equal(L.menuStep(items, -1, -1), 5);
+  assert.equal(L.menuStep(items, 0, 1), 3);
+  assert.equal(L.menuStep(items, 3, 1), 5);
+  assert.equal(L.menuStep(items, 5, 1), 0);
+  assert.equal(L.menuStep(items, 0, -1), 5);
+  assert.equal(L.menuStep([{ sep: true }, { disabled: true }], -1, 1), -1);
+  assert.equal(L.menuStep([], 0, 1), -1);
+});

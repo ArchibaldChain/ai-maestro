@@ -676,6 +676,9 @@ function createConversation(root, opts) {
     }
     if (p.thread) return { q: `Codex thread ${p.thread}${p.reason ? " · " + p.reason : ""}` };
     if (p.appserver) return { q: `Codex app-server ${p.appserver}${p.thread ? " · thread " + p.thread : ""}` };
+    if (p.archived) return { l: "Archived" + (p.archived.with_sub_sessions ? ` with ${p.archived.with_sub_sessions} sub-session${p.archived.with_sub_sessions === 1 ? "" : "s"}` : p.archived.with_parent ? ` with parent ${p.archived.with_parent}` : "") };
+    if (p.unarchived) return { l: "Unarchived" };
+    if (p.renamed) return { l: `Renamed: ${p.renamed.from} \u2192 ${p.renamed.to}` };
     if (p.dev_mode != null) return { l: `Dev mode ${p.dev_mode ? "on" : "off"} · ${p.note}` };
     if (p.spawned) return { l: `Started sub-session ${p.spawned.name} (${p.spawned.agent}${p.spawned.worker_role && p.spawned.worker_role !== "worker" ? " · " + p.spawned.worker_role : ""}${p.spawned.branch ? " · " + p.spawned.branch : ""}${p.spawned.interactive ? " · interactive" : ""}${p.spawned.wake_when_done ? " · wakes this session when done" : ""})` };
     if (p.interactive_start) return { l: "Interactive sub-session: no first turn, send it a message to start the conversation" };
@@ -857,9 +860,10 @@ $("panel-close").onclick = () => setPanel(false);
 window.addEventListener("resize", syncBackdrop);
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  if (!$("dlg").hidden) return closeDlg();
   if (!$("ho").hidden) return closeHandoff();
   if (!$("fsb").hidden) return closeFsb();
-  closeMenu(); closePops(); $("quota-pop").hidden = true; setDrawer(false);
+  closeMenu(true); closePops(); $("quota-pop").hidden = true; setDrawer(false);
 });
 
 // Keep the app exactly as tall as the visual viewport so the composer stays above the on-screen keyboard.
@@ -869,24 +873,86 @@ if (window.visualViewport) {
   vv.addEventListener("resize", fit); fit();
 }
 
-// ---- floating menu (title chevron, composer "+", row "...") ----
-function openMenu(anchor, items) {
-  const m = $("menu"); m.textContent = "";
-  for (const it of items) {
-    if (!it) continue;
-    const b = el("button", it.danger ? "danger" : "", it.label); b.type = "button"; b.setAttribute("role", "menuitem");
-    b.onclick = (ev) => { ev.stopPropagation(); closeMenu(); it.run(); };
-    m.append(b);
-  }
-  m.hidden = false;
-  const r = anchor.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
-  const left = Math.max(8, Math.min(r.left, window.innerWidth - mw - 8));
-  const below = r.bottom + 6 + mh < window.innerHeight;
-  m.style.left = left + "px";
-  m.style.top = (below ? r.bottom + 6 : Math.max(8, r.top - mh - 6)) + "px";
-  m._anchor = anchor;
+// ---- popover menu: one component for the composer chips and the session action menus ----
+// items: { title|label, desc?, hint?, checked?, disabled?, danger?, run } | { sep: true } | { header: "text" }.
+// o: { onPick(item), title, radio } . Closes on pick, Esc, Tab, outside click, scroll, resize; arrow keys / Home / End / Enter / Space work.
+const pmState = { items: [], idx: -1 };
+function pmSetIdx(i, scroll) {
+  const m = $("menu"), rows = m.querySelectorAll(".pm-item");
+  pmState.idx = i;
+  for (const r of rows) r.classList.toggle("hi", Number(r.dataset.i) === i);
+  const cur = m.querySelector(".pm-item.hi");
+  if (cur) { m.setAttribute("aria-activedescendant", cur.id); if (scroll) cur.scrollIntoView({ block: "nearest" }); } else m.removeAttribute("aria-activedescendant");
 }
-function closeMenu() { $("menu").hidden = true; }
+function pmPick(i) {
+  const it = pmState.items[i]; if (!it || it.sep || it.header || it.disabled) return;
+  const m = $("menu"), pick = m._onPick;
+  closeMenu(true);
+  if (it.run) it.run(); else if (pick) pick(it);
+}
+function popMenu(anchor, items, o = {}) {
+  const m = $("menu");
+  if (!m.hidden && m._anchor === anchor) { closeMenu(true); return; } // second click on the same trigger toggles
+  closeMenu();
+  items = items.filter(Boolean).map((it) => ({ ...it, title: it.title ?? it.label }));
+  pmState.items = items;
+  m.textContent = ""; m.className = "menu"; m._onPick = o.onPick || null;
+  const radio = !!o.radio || items.some((it) => it.checked);
+  m.classList.toggle("has-check", radio);
+  m.setAttribute("aria-label", o.title || "Menu");
+  if (o.title) m.append(el("div", "pm-head", o.title));
+  items.forEach((it, i) => {
+    if (it.sep) { const d = el("div", "pm-sep"); d.setAttribute("role", "separator"); m.append(d); return; }
+    if (it.header) { m.append(el("div", "pm-head", it.header)); return; }
+    const b = el("button", "pm-item" + (it.danger ? " danger" : "")); b.type = "button"; b.id = "pm-" + i; b.dataset.i = String(i);
+    b.setAttribute("role", radio ? "menuitemradio" : "menuitem"); b.tabIndex = -1;
+    if (radio) b.setAttribute("aria-checked", String(!!it.checked));
+    if (it.disabled) b.setAttribute("aria-disabled", "true");
+    const ck = el("span", "pm-ck"); if (it.checked) ck.append(icon("check"));
+    const tx = el("span", "pm-tx"); tx.append(el("span", "pm-t", it.title));
+    if (it.desc) { tx.append(el("span", "pm-d", it.desc)); b.title = it.desc; }
+    b.append(ck, tx);
+    if (it.hint) b.append(el("span", "pm-hint", it.hint));
+    b.onclick = (ev) => { ev.stopPropagation(); pmPick(i); };
+    b.onmouseenter = () => { if (!it.disabled) pmSetIdx(i); };
+    m.append(b);
+  });
+  m._anchor = anchor; m.hidden = false;
+  anchor.setAttribute("aria-expanded", "true");
+  placeMenu(m, anchor);
+  // initial highlight: the current choice, else the first enabled entry
+  const cur = items.findIndex((it) => it.checked && !it.disabled);
+  pmSetIdx(cur >= 0 ? cur : MaestroLogic.menuStep(items, -1, 1), true);
+  m.focus({ preventScroll: true });
+}
+function placeMenu(m, anchor) {
+  const vv = window.visualViewport, vw = window.innerWidth, vh = vv ? vv.height : window.innerHeight;
+  m.style.maxHeight = ""; m.classList.remove("up");
+  const r = anchor.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
+  const below = vh - r.bottom - 12, above = r.top - 12;
+  const up = mh > below && above > below;           // open upward when it does not fit below (composer at the bottom of the screen)
+  const room = Math.max(120, up ? above : below), h = Math.min(mh, room);
+  if (h < mh) m.style.maxHeight = h + "px";
+  m.classList.toggle("up", up);
+  m.style.left = Math.max(8, Math.min(r.left, vw - mw - 8)) + "px";
+  m.style.top = Math.max(8, up ? r.top - 6 - h : r.bottom + 6) + "px";
+}
+function closeMenu(refocus) {
+  const m = $("menu");
+  if (m.hidden) return;
+  m.hidden = true; m.textContent = "";
+  const a = m._anchor; m._anchor = null;
+  if (a) { a.setAttribute("aria-expanded", "false"); if (refocus && document.contains(a) && !a.disabled && a.offsetParent !== null) a.focus({ preventScroll: true }); }
+}
+$("menu").addEventListener("keydown", (e) => {
+  const L = MaestroLogic, items = pmState.items;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); pmSetIdx(L.menuStep(items, pmState.idx, e.key === "ArrowDown" ? 1 : -1), true); }
+  else if (e.key === "Home" || e.key === "End") { e.preventDefault(); pmSetIdx(L.menuStep(items, e.key === "Home" ? items.length : -1, e.key === "Home" ? 1 : -1), true); }
+  else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pmPick(pmState.idx); }
+  else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeMenu(true); }
+  else if (e.key === "Tab") closeMenu();
+});
+const openMenu = popMenu;
 document.addEventListener("click", (ev) => {
   const m = $("menu");
   if (!m.hidden && !m.contains(ev.target) && !(m._anchor && m._anchor.contains(ev.target))) closeMenu();
@@ -897,20 +963,144 @@ document.addEventListener("click", (ev) => {
     if (!p.hidden && !p.contains(ev.target) && !ev.target.closest("#chip-cwd, #chip-name") && $("fsb").hidden) p.hidden = true;
   }
 });
+window.addEventListener("resize", () => closeMenu());
+document.addEventListener("scroll", (ev) => { if (!$("menu").hidden && !$("menu").contains(ev.target)) closeMenu(); }, true);
 
-function sessionActions(s) {
-  const live = tree.desc(s.id).filter((x) => LIVE_ST.includes(x.status)).length;
-  const parent = s.parent_session_id && state.sessions.get(s.parent_session_id);
-  return [
-    s.role === "chat" && s.agent !== "codex" && { label: s.dev_mode ? "Disable dev mode" : "Enable dev mode", run: () => toggleDev(s.id) },
-    { label: live ? "Stop process (sub-sessions keep running)" : "Stop process", run: () => stopSession(s.id) },
-    live && { label: `Stop with ${live} sub-session${live === 1 ? "" : "s"}`, danger: true, run: () => stopSession(s.id, true) },
-    parent && { label: `Open parent: ${parent.name}`, run: () => { location.hash = "s=" + parent.id; } },
-    { label: "Continue in new session…", run: () => openHandoff(s.id) },
-    s.id === state.current && { label: "Session info", run: () => setPanel(true) },
-    { label: "Copy session id", run: () => copyText(s.id).then((ok) => toast(ok ? "Session id copied" : "Copy failed")) },
-  ];
+/** Chip + hidden <select> pair: the select keeps the value (every existing handler reads it), the chip opens the popover and writes the choice back. */
+const EFFORT_DESC = { default: "The model's own default effort", minimal: "Almost no reasoning, fastest", low: "Quick answers, little reasoning", medium: "Balanced speed and depth",
+  high: "Thorough reasoning for harder tasks", xhigh: "Very deep reasoning, slower and costlier", max: "Deepest reasoning, slowest and costliest" };
+function bindChoice(chipId, selId, title) {
+  const chip = $(chipId), sel = $(selId);
+  chip.onclick = () => {
+    if (chip.disabled) return;
+    const items = [...sel.options].map((o) => ({ value: o.value, title: o.dataset.title || o.dataset.short || o.textContent, desc: o.dataset.desc || "", checked: o.value === sel.value, disabled: o.disabled }));
+    popMenu(chip, items, { title, radio: true, onPick: (it) => { if (sel.value !== it.value) { sel.value = it.value; sel.dispatchEvent(new Event("change")); } } });
+  };
 }
+
+// A real process (or a queue slot) behind the session; "idle" alone just means "nothing happening".
+const hasProc = (x) => !x.archived_at && (x.status === "queued" || !!(x.runtime && (x.runtime.live || x.runtime.starting)));
+function sessionActions(s) {
+  const live = tree.desc(s.id).filter(hasProc).length;
+  const selfLive = hasProc(s);
+  const parent = s.parent_session_id && state.sessions.get(s.parent_session_id);
+  const arch = !!s.archived_at;
+  const groups = [
+    [{ label: "Rename", run: () => renameDialog(s.id) }],
+    [{ label: "Continue in new session…", run: () => openHandoff(s.id) },
+      parent && { label: `Open parent: ${parent.name}`, run: () => { location.hash = "s=" + parent.id; } },
+      s.id === state.current && { label: "Session info", run: () => setPanel(true) },
+      { label: "Copy session id", run: () => copyText(s.id).then((ok) => toast(ok ? "Session id copied" : "Copy failed")) }],
+    arch ? [] : [s.role === "chat" && s.agent !== "codex" && { label: s.dev_mode ? "Disable dev mode" : "Enable dev mode", run: () => toggleDev(s.id) },
+      { label: live ? "Stop process (sub-sessions keep running)" : "Stop process", run: () => stopSession(s.id) },
+      live && { label: `Stop with ${live} sub-session${live === 1 ? "" : "s"}`, danger: true, run: () => stopSession(s.id, true) }],
+    [arch ? { label: "Unarchive", run: () => unarchiveSession(s.id) } : { label: "Archive", run: () => archiveDialog(s.id) },
+      { label: "Delete", danger: true, disabled: selfLive || live > 0, desc: selfLive || live > 0 ? "Stop it first (it or a sub-session is running)" : "", run: () => deleteDialog(s.id) }],
+  ];
+  const out = [];
+  for (const g of groups) { const items = g.filter(Boolean); if (!items.length) continue; if (out.length) out.push({ sep: true }); out.push(...items); }
+  return out;
+}
+
+// ---- modal dialog (rename, archive and delete confirmations) ----
+let dlgState = null;
+function openDlg(o) {
+  // o: { title, body(node), ok, danger, focusCancel, onOk(): Promise, okDisabled }
+  dlgState = o;
+  $("dlg-title").textContent = o.title;
+  const b = $("dlg-body"); b.textContent = ""; b.append(o.body);
+  $("dlg-err").textContent = "";
+  const ok = $("dlg-ok"); ok.textContent = o.ok || "OK"; ok.className = "btn " + (o.danger ? "danger" : "primary"); ok.disabled = !!o.okDisabled;
+  $("dlg").hidden = false; document.body.classList.add("modal");
+  setTimeout(() => { const f = o.focus || (o.focusCancel ? $("dlg-cancel") : ok); if (f && !f.disabled) f.focus(); }, 0);
+}
+function closeDlg() { $("dlg").hidden = true; dlgState = null; document.body.classList.remove("modal"); }
+$("dlg-x").onclick = closeDlg; $("dlg-cancel").onclick = closeDlg;
+$("dlg").addEventListener("click", (e) => { if (e.target === $("dlg")) closeDlg(); });
+$("dlg-ok").onclick = async () => {
+  const o = dlgState; if (!o) return;
+  $("dlg-ok").disabled = true; $("dlg-err").textContent = "";
+  try { await o.onOk(); if (dlgState === o) closeDlg(); }
+  catch (e) { $("dlg-err").textContent = e.message; $("dlg-ok").disabled = false; }
+};
+const plural1 = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+function para(text, cls) { return el("p", cls, text); }
+
+function renameDialog(id) {
+  const s = state.sessions.get(id); if (!s) return;
+  const body = el("div"); const inp = el("input"); inp.type = "text"; inp.value = s.name; inp.maxLength = 100; inp.setAttribute("aria-label", "Session name");
+  inp.autocapitalize = "off"; body.append(inp);
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); $("dlg-ok").click(); } });
+  openDlg({ title: "Rename session", body, ok: "Rename", focus: inp,
+    onOk: async () => { const n = inp.value.trim(); if (!n) throw new Error("Enter a name"); if (n === s.name) return; const r = await api("PATCH", `/api/sessions/${id}`, { name: n }); state.sessions.set(id, { ...state.sessions.get(id), ...r }); renderSessions(); if (state.current === id) renderHead(); } });
+  setTimeout(() => inp.select(), 0);
+}
+
+function archiveDialog(id) {
+  const s = state.sessions.get(id); if (!s) return;
+  const kids = tree.desc(id).filter((x) => !x.archived_at);
+  const running = [s, ...kids].filter(hasProc);
+  const body = el("div");
+  body.append(para(`Archive "${s.name}"${kids.length ? ` and its ${plural1(kids.length, "sub-session", "sub-sessions")}` : ""}?`));
+  const ul = el("ul");
+  ul.append(el("li", null, "They leave the project list, Recents and Needs input and move to the Archived section at the bottom of the sidebar."));
+  ul.append(el("li", null, "Nothing is deleted: the history stays searchable and you can unarchive at any time."));
+  ul.append(el("li", null, "An archived session never wakes up and cannot receive messages."));
+  body.append(ul);
+  if (running.length) body.append(para(`${plural1(running.length, "session is", "sessions are")} still running or idle with a live process (${running.slice(0, 4).map((x) => x.name).join(", ")}${running.length > 4 ? ", …" : ""}); ${running.length === 1 ? "it" : "they"} will be stopped first.`, "warn"));
+  openDlg({ title: "Archive session", body, ok: "Archive",
+    onOk: async () => { await api("POST", `/api/sessions/${id}/archive`, { stop: true }); await refreshSessions(); toast(`Archived ${plural1(kids.length + 1, "session", "sessions")}`); } });
+}
+async function unarchiveSession(id) {
+  try { await api("POST", `/api/sessions/${id}/unarchive`, {}); await refreshSessions(); toast("Unarchived"); }
+  catch (e) { toast(e.message); }
+}
+
+async function deleteDialog(id) {
+  const s = state.sessions.get(id); if (!s) return;
+  const body = el("div"); body.append(el("p", "muted", "Checking what will be deleted…"));
+  let pv = null;
+  openDlg({ title: "Delete session permanently", body, ok: "Delete permanently", danger: true, okDisabled: true, focusCancel: true,
+    onOk: async () => {
+      const rm = !!(pv && pv.can_remove_worktrees && body.querySelector("#dlg-rmwt") && body.querySelector("#dlg-rmwt").checked);
+      const r = await api("DELETE", `/api/sessions/${id}${rm ? "?remove_worktree=1" : ""}`);
+      dropSessions(r.deleted || [id]);
+      toast(`Deleted ${plural1((r.deleted || [id]).length, "session", "sessions")}` + (rm ? `, ${r.worktrees_removed} worktree removed` : "") + (r.worktree_errors && r.worktree_errors.length ? `. Worktree problem: ${r.worktree_errors[0]}` : ""));
+    } });
+  try { pv = await api("GET", `/api/sessions/${id}/delete-preview`); }
+  catch (e) { body.textContent = ""; body.append(para(e.message, "warn")); return; }
+  if (!dlgState) return;
+  body.textContent = "";
+  body.append(para(`This permanently deletes, and cannot be undone:`));
+  const ul = el("ul");
+  ul.append(el("li", null, `the session "${pv.name}"`));
+  ul.append(el("li", null, `its event log and approvals: ${pv.events} stored event${pv.events === 1 ? "" : "s"} (messages, tool calls, approval requests and answers) of it${pv.sub_sessions ? " and its sub-sessions" : ""}`));
+  if (pv.sub_sessions) ul.append(el("li", null, `${plural1(pv.sub_sessions, "sub-session", "sub-sessions")} with it${pv.sub_session_names.length ? ": " + pv.sub_session_names.join(", ") + (pv.sub_sessions > pv.sub_session_names.length ? ", …" : "") : ""}`));
+  body.append(ul);
+  body.append(para("Not deleted: your project files" + (pv.worktrees.length ? ", and by default the worktree and branch" : "") + ".", "keep"));
+  if (pv.continued_by) body.append(para(`${plural1(pv.continued_by, "session was", "sessions were")} continued from this one; ${pv.continued_by === 1 ? "it keeps" : "they keep"} working but lose the "continued from" link.`, "keep"));
+  if (pv.worktrees.length) {
+    if (pv.can_remove_worktrees) {
+      const lab = el("label", "opt"); const cb = el("input"); cb.type = "checkbox"; cb.id = "dlg-rmwt";
+      const tx = el("span"); tx.append("Also remove the worktree and branch");
+      for (const w of pv.worktrees) tx.append(el("small", null, `${w.path} · ${w.branch}: clean, fully merged`));
+      lab.append(cb, tx); body.append(lab);
+    } else {
+      body.append(para("The worktree and branch will be kept: " + pv.worktrees.filter((w) => !w.removable).map((w) => `${w.session} (${w.branch}): ${w.reason}`).join("; ") + ".", "warn"));
+    }
+  }
+  body.append(para("A copy of the database is saved first (once per daemon run).", "keep"));
+  if (pv.running.length) { body.append(para(`Stop ${pv.running.join(", ")} first: ${pv.running.length === 1 ? "it is" : "they are"} still running.`, "warn")); $("dlg-ok").disabled = true; }
+  else $("dlg-ok").disabled = false;
+}
+/** Remove deleted sessions from the client state; leave a deleted session that is open. */
+function dropSessions(ids) {
+  for (const i of ids) state.sessions.delete(i);
+  state.approvals = state.approvals.filter((a) => !ids.includes(a.sessionId));
+  renderAwaiting(); renderSessions();
+  if (ids.includes(state.current)) { state.current = null; location.hash = "new"; route(); }
+}
+
 async function toggleDev(id) {
   const s = state.sessions.get(id);
   if (!confirm(`${s.dev_mode ? "Disable" : "Enable"} dev mode? The process restarts and resumes on the next message.`)) return;
@@ -1022,7 +1212,7 @@ const tree = {
 const isWaiting = (s, waiting, pw) => waiting.has(s.id) || (s.status === "awaiting_input" && !(pw && pw.has(s.id)));
 const LIVE_ST = ["running", "waking", "queued", "awaiting_input", "idle"];
 function sessionRow(s, waiting, o = {}) {
-  const li = el("li", "sb-row" + (s.id === state.current ? " active" : "") + (waiting ? " awaiting" : "") + (o.depth ? " child" : ""));
+  const li = el("li", "sb-row" + (s.archived_at ? " archived" : "") + (s.id === state.current ? " active" : "") + (waiting ? " awaiting" : "") + (o.depth ? " child" : ""));
   if (o.depth) li.style.setProperty("--depth", String(o.depth));
   if (o.kids && o.kids.length) {
     const tw = el("button", "sb-twist" + (o.collapsed ? "" : " open")); tw.type = "button";
@@ -1057,18 +1247,9 @@ function sessionRow(s, waiting, o = {}) {
 }
 function workerRole(s) { return s.worker_role || (s.toolset && s.toolset.worker_role) || "worker"; }
 function roleLabel(s) { return s.role === "worker" ? workerRole(s) + (s.interactive ? " · interactive" : "") : s.role === "maestro" ? "maestro" : s.dev_mode ? "chat · dev" : "chat"; }
-function renderSessions() {
-  const { waiting, pwaiting } = waitSets();
-  const all = [...state.sessions.values()];
-  const byRecent = (a, b) => (b.updated_at > a.updated_at ? 1 : -1);
-  const aw = all.filter((s) => isWaiting(s, waiting, pwaiting)).sort(byRecent);
-  const ulA = $("sessions-await");
-  ulA.textContent = ""; $("sessions").textContent = "";
-  for (const s of aw) ulA.append(sessionRow(s, true));
-  $("grp-await").hidden = aw.length === 0; $("await-n").textContent = String(aw.length);
-  const host = $("sessions");
-  for (const g of MaestroLogic.buildTree(all, waiting, pwaiting)) {
-    const pc = tree.pcollapsed(g.id);
+function renderTree(host, groups, waiting, pwaiting, pfx) {
+  for (const g of groups) {
+    const pk = pfx + g.id, pc = tree.pcollapsed(pk);
     const sec = el("section", "sb-proj");
     const h = el("button", "sb-ph" + (pc ? "" : " open")); h.type = "button"; h.setAttribute("aria-expanded", String(!pc));
     h.title = g.name;
@@ -1077,7 +1258,7 @@ function renderSessions() {
     else if (pc && g.pwait) h.append(el("span", "sb-roll busy", `${g.pwait} waiting for parent`));
     else if (pc && g.busy) h.append(el("span", "sb-roll busy", `${g.busy} running`));
     h.append(el("span", "ph-count", String(g.count)));
-    h.onclick = () => tree.ptoggle(g.id);
+    h.onclick = () => tree.ptoggle(pk);
     sec.append(h);
     if (!pc) {
       const list = el("ul", "sb-list in-proj");
@@ -1092,7 +1273,22 @@ function renderSessions() {
     }
     host.append(sec);
   }
-  if (!all.length) host.append(el("div", "sb-empty", "No sessions yet."));
+}
+function renderSessions() {
+  const { waiting, pwaiting } = waitSets();
+  const all = [...state.sessions.values()];
+  const { active, archived } = MaestroLogic.partition(all);
+  const byRecent = (a, b) => (b.updated_at > a.updated_at ? 1 : -1);
+  const aw = active.filter((s) => isWaiting(s, waiting, pwaiting)).sort(byRecent);
+  const ulA = $("sessions-await");
+  ulA.textContent = ""; $("sessions").textContent = "";
+  for (const s of aw) ulA.append(sessionRow(s, true));
+  $("grp-await").hidden = aw.length === 0; $("await-n").textContent = String(aw.length);
+  renderTree($("sessions"), MaestroLogic.activeTree(all, waiting, pwaiting), waiting, pwaiting, "");
+  if (!active.length) $("sessions").append(el("div", "sb-empty", archived.length ? "No active sessions." : "No sessions yet."));
+  $("grp-archived").hidden = archived.length === 0; $("arch-n").textContent = String(archived.length);
+  const ah = $("sessions-archived"); ah.textContent = "";
+  if (archived.length) renderTree(ah, MaestroLogic.archivedTree(all), new Set(), new Set(), "a:");
 }
 for (const gh of document.querySelectorAll(".sb-gh")) gh.onclick = () => {
   const open = gh.getAttribute("aria-expanded") !== "true";
@@ -1171,8 +1367,13 @@ function syncNewForm() {
 // New-session mode / effort chips. Effort choices follow the agent (and, for Codex, the chosen model).
 function initNewModes() {
   const sel = $("new-mode"); if (sel.options.length) return;
-  for (const m of globalThis.MaestroLogic.MODES.filter((x) => !x.workerOnly)) { const o = new Option(m.label + " - " + m.desc, m.id); o.dataset.short = m.label; sel.append(o); }
+  for (const m of globalThis.MaestroLogic.MODES.filter((x) => !x.workerOnly)) { const o = new Option(m.label, m.id); o.dataset.short = m.label; o.dataset.desc = m.desc; sel.append(o); }
   sel.value = "default";
+}
+function effortOption(value, title) {
+  const o = new Option("Effort: " + (value || "default"), value);
+  o.dataset.title = title.charAt(0).toUpperCase() + title.slice(1); o.dataset.desc = EFFORT_DESC[value || "default"] || "";
+  return o;
 }
 let newEffortReq = 0;
 async function loadNewEffort() {
@@ -1181,8 +1382,8 @@ async function loadNewEffort() {
   if (mine !== newEffortReq) return;
   const choices = globalThis.MaestroLogic.effortChoices(list, modelValue());
   const es = $("new-effort"), keep = es.value;
-  es.textContent = ""; es.append(new Option("Effort: default", ""));
-  for (const e of choices) es.append(new Option("Effort: " + e, e));
+  es.textContent = ""; es.append(effortOption("", "Default"));
+  for (const e of choices) es.append(effortOption(e, e));
   es.value = choices.includes(keep) ? keep : "";
   $("new-effort-chip").hidden = !choices.length;
   syncChips();
@@ -1196,11 +1397,11 @@ async function loadModels(agent) {
   try { list = await api("GET", "/api/models?agent=" + agent); } catch (e) { list = { models: [], error: e.message }; }
   if (mine !== modelsReq) return; // agent changed meanwhile
   sel.textContent = "";
-  const opt = (text, value, short) => { const o = new Option(text, value); o.dataset.short = short; return o; };
+  const opt = (text, value, short, desc) => { const o = new Option(text, value); o.dataset.short = short; o.dataset.title = text; if (desc) o.dataset.desc = desc; return o; };
   const def = list.models.find((m) => m.isDefault);
-  if (!list.models.some((m) => m.id === "")) sel.append(opt("Default" + (def ? " (" + def.label + ")" : ""), "", "Default"));
-  for (const m of list.models) sel.append(opt(m.label + (m.isDefault ? " (default)" : "") + (m.id && m.id !== m.label ? " - " + m.id : ""), m.id, m.label));
-  sel.append(opt("Other… (custom id)", OTHER, "Other…"));
+  if (!list.models.some((m) => m.id === "")) sel.append(opt("Default", "", "Default", def ? `The agent's default model (${def.label})` : "The agent's default model"));
+  for (const m of list.models) sel.append(opt(m.label + (m.isDefault ? " (default)" : ""), m.id, m.label, m.id && m.id !== m.label ? m.id : ""));
+  sel.append(opt("Other…", OTHER, "Other…", "Type an exact model id"));
   note.hidden = !list.error; note.textContent = list.error ? list.error + " Use Default or Other…." : "";
   const known = [...sel.options].some((o) => o.value === saved);
   sel.value = known ? saved : "";
@@ -1213,6 +1414,8 @@ $("new-agent").onchange = syncNewForm;
 $("new-dev").onchange = syncChips;
 $("new-mode").onchange = syncChips; $("new-effort").onchange = syncChips;
 initNewModes();
+bindChoice("new-agent-chip", "new-agent", "Agent"); bindChoice("new-model-chip", "new-model", "Model");
+bindChoice("new-mode-chip", "new-mode", "Permission mode"); bindChoice("new-effort-chip", "new-effort", "Reasoning effort");
 $("new-name").addEventListener("input", syncChips);
 $("new-cwd").addEventListener("input", syncChips);
 function closePops() { $("pop-cwd").hidden = true; $("pop-name").hidden = true; }
@@ -1401,6 +1604,7 @@ function renderHead() {
   if ((t.role || s.role) === "chat") kv(env, "Dev mode", t.dev_mode ? "on" : "off");
   if (t.sandbox) { kv(env, "Sandbox", t.sandbox); kv(env, "Approvals", t.approval_policy || "?"); }
   kv(env, "Status", statusLabel(s));
+  if (s.archived_at) kv(env, "Archived", new Date(s.archived_at).toLocaleString());
   const par = s.parent_session_id && state.sessions.get(s.parent_session_id);
   if (s.continued_from) { const src = state.sessions.get(s.continued_from); kv(env, "Continued from", src ? src.name : s.continued_from); }
   if (s.parent_session_id) kv(env, "Parent", par ? par.name : s.parent_session_id);
@@ -1417,6 +1621,7 @@ function renderHead() {
   if ((t.mcp_tools || []).length) pt.append(el("div", "muted small", "Maestro tools: " + t.mcp_tools.map((x) => x.split(".").pop()).join(", ")));
   renderTreeBar(s);
   renderModeControls(s);
+  renderArchBar(s);
   const u = s.total_usage;
   $("usage").textContent = u ? `in ${u.input_tokens} / out ${u.output_tokens} / cache read ${u.cache_read_input_tokens} / cache write ${u.cache_creation_input_tokens} · ${u.turns} turns · list-price est $${(u.est_cost_usd_list || 0).toFixed(4)}` : "No usage yet.";
   $("dev-toggle").textContent = s.dev_mode ? "Disable dev mode" : "Enable dev mode";
@@ -1444,7 +1649,7 @@ function renderModeControls(s) {
   const key = s.id + "|" + s.role + "|" + s.agent;
   if (modeCtlFor !== key) {
     modeCtlFor = key; sel.textContent = "";
-    for (const m of ms) { const o = new Option(m.label + " - " + m.desc, m.id); o.dataset.short = m.label; sel.append(o); }
+    for (const m of ms) { const o = new Option(m.label, m.id); o.dataset.short = m.label; o.dataset.desc = m.desc; sel.append(o); }
   }
   sel.value = s.permission_mode || "default";
   $("mode-val").textContent = L.modeLabel(s.permission_mode);
@@ -1459,9 +1664,9 @@ function renderModeControls(s) {
     if (state.current !== s.id) return;
     const cur = (state.sessions.get(s.id) || s).effort || "";
     es.textContent = "";
-    es.append(new Option("Effort: default", ""));
-    for (const e of choices) es.append(new Option("Effort: " + e, e));
-    if (cur && !choices.includes(cur)) es.append(new Option("Effort: " + cur, cur));
+    es.append(effortOption("", "Default"));
+    for (const e of choices) es.append(effortOption(e, e));
+    if (cur && !choices.includes(cur)) es.append(effortOption(cur, cur));
     es.value = cur;
     $("effort-val").textContent = cur ? cur : "Effort";
     $("effort-chip").hidden = !choices.length && !cur;
@@ -1474,8 +1679,20 @@ async function setSessionPatch(patch) {
   try { const n = await api("PATCH", `/api/sessions/${id}`, patch); state.sessions.set(id, { ...state.sessions.get(id), ...n }); renderHead(); renderSessions(); }
   catch (e) { toast(e.message); renderHead(); }
 }
+bindChoice("mode-chip", "mode-sel", "Permission mode"); bindChoice("effort-chip", "effort-sel", "Reasoning effort");
 $("mode-sel").onchange = () => setSessionPatch({ permission_mode: $("mode-sel").value });
 $("effort-sel").onchange = () => setSessionPatch({ effort: $("effort-sel").value || null });
+// Archived session: read-only banner with Unarchive; composer and chips disabled.
+function renderArchBar(s) {
+  const bar = $("arch-bar"), arch = !!s.archived_at;
+  bar.textContent = ""; bar.hidden = !arch;
+  $("msg").disabled = arch; $("mode-chip").disabled = arch; $("effort-chip").disabled = arch; $("plus").disabled = false;
+  $("msg").placeholder = arch ? "Archived: unarchive to continue" : "Message";
+  $("dev-toggle").disabled = arch; $("stop").disabled = arch;
+  if (!arch) return;
+  const b = el("button", "btn", "Unarchive"); b.type = "button"; b.onclick = () => unarchiveSession(s.id);
+  bar.append(el("span", "arch-text", `Archived ${new Date(s.archived_at).toLocaleDateString()}. This session is read-only and never wakes up until you unarchive it.`), b);
+}
 // Child view: link back to the parent. Parent view: compact strip of child cards (name, agent, status, last report line).
 function renderTreeBar(s) {
   const bar = $("tree-bar"); bar.textContent = "";
@@ -1512,7 +1729,7 @@ function syncSend() {
   const stop = !has && busy(s);
   const b = $("send");
   b.classList.toggle("stop", stop); b.classList.toggle("ready", has);
-  b.disabled = !has && !stop;
+  b.disabled = (!has && !stop) || !!(s && s.archived_at);
   b.setAttribute("aria-label", stop ? "Stop process" : "Send"); b.title = stop ? "Stop process" : "Send";
 }
 
@@ -1576,8 +1793,9 @@ function showUpdateBar() {
 async function refreshSessions() {
   try {
     const st = await api("GET", "/api/state");
-    state.sessions = new Map(st.sessions.map((s) => [s.id, { ...(state.sessions.get(s.id) || {}), ...s }]));
+    state.sessions = new Map([...st.sessions, ...(st.archived || [])].map((s) => [s.id, { ...(state.sessions.get(s.id) || {}), ...s }]));
     renderSessions(); renderHead();
+    if (state.current && !state.sessions.has(state.current)) { state.current = null; location.hash = "new"; route(); }
   } catch {}
 }
 function connect() {
@@ -1614,6 +1832,7 @@ function connect() {
       renderSessions();
     }).catch(() => {});
   });
+  es.addEventListener("session_deleted", (m) => { dropSessions(JSON.parse(m.data).ids || []); });
   es.addEventListener("approvals", (m) => {
     state.approvals = JSON.parse(m.data).approvals; renderAwaiting(); renderSessions();
     conv.syncApprovals(state.current);
@@ -1624,7 +1843,7 @@ function connect() {
 
 async function boot() {
   const st = await api("GET", "/api/state");
-  state.sessions = new Map(st.sessions.map((s) => [s.id, s]));
+  state.sessions = new Map([...st.sessions, ...(st.archived || [])].map((s) => [s.id, s]));
   state.approvals = st.approvals; state.quota = st.quota || {};
   const c = store.get("lastCwd"); if (c && !$("new-cwd").value) $("new-cwd").value = c;
   state.view = null;

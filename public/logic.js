@@ -142,6 +142,35 @@
     return out.sort((a, b) => (b.recent > a.recent ? 1 : -1));
   }
 
+  // ---- archive ----
+  // An archived session (archived_at set) leaves the project tree, Recents and Needs input and is listed under "Archived".
+  /** { active, archived } split of a session list; tolerates unknown shapes. */
+  function partition(sessions) {
+    const active = [], archived = [];
+    for (const s of Array.isArray(sessions) ? sessions : []) if (isObj(s)) (s.archived_at ? archived : active).push(s);
+    return { active, archived };
+  }
+  /** Project tree of the sessions that are not archived. A child whose parent is archived (unarchived alone) is a root. */
+  const activeTree = (sessions, waiting, pwaiting) => buildTree(partition(sessions).active, waiting, pwaiting);
+  /** Project tree of the archived sessions only (an archived parent keeps its archived children nested under it). */
+  const archivedTree = (sessions) => buildTree(partition(sessions).archived, null, null);
+
+  /**
+   * Next enabled entry of a popover menu in direction dir (+1 / -1), wrapping around; separators and disabled items are skipped.
+   * `from` is the current index (-1 = none). Returns -1 when nothing is selectable.
+   */
+  function menuStep(items, from, dir) {
+    const n = (items || []).length;
+    if (!n) return -1;
+    let i = from;
+    for (let k = 0; k < n; k++) {
+      i = i < 0 ? (dir > 0 ? 0 : n - 1) : (i + dir + n) % n;
+      const it = items[i];
+      if (it && !it.sep && !it.disabled && !it.header) return i;
+    }
+    return -1;
+  }
+
   // ---- usage-limit hint (design §7.4): only from quota windows the CLIs really reported (0..1 fraction used) ----
   const QWARN = 0.8, QCRIT = 0.95;
   /**
@@ -187,5 +216,5 @@
     return [...new Set(ms.flatMap((x) => x.efforts || []))];
   }
 
-  root.MaestroLogic = { MODES, modeLabel, modesFor, effortChoices, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree };
+  root.MaestroLogic = { MODES, modeLabel, modesFor, effortChoices, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);

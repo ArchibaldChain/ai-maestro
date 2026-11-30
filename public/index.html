@@ -37,6 +37,10 @@
           <button type="button" class="sb-gh" aria-expanded="true"><span>Recents</span><i data-icon="chevDown" class="gh-chev"></i></button>
           <div id="sessions"></div>
         </section>
+        <section class="sb-group" id="grp-archived" hidden>
+          <button type="button" class="sb-gh" aria-expanded="false"><span>Archived</span><span class="sb-count quiet" id="arch-n"></span><i data-icon="chevDown" class="gh-chev"></i></button>
+          <div id="sessions-archived" hidden></div>
+        </section>
       </div>
     </div>
     <div class="sb-foot">
@@ -76,14 +80,14 @@
           <div class="comp-bar">
             <div class="chips">
               <button type="button" class="chip" id="chip-cwd" aria-haspopup="dialog"><i data-icon="folder"></i><span id="chip-cwd-val">Choose folder</span></button>
-              <label class="chip sel" title="Agent (fixed after creation)"><span class="chip-val" id="agent-val">Claude</span><i data-icon="chevDown" class="chip-chev"></i>
-                <select id="new-agent" aria-label="Agent"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
-              <label class="chip sel" title="Model"><span class="chip-val" id="model-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
-                <select id="new-model" aria-label="Model"><option value="">Default</option></select></label>
-              <label class="chip sel" title="Permission mode (can be changed later)"><i data-icon="shield"></i><span class="chip-val" id="new-mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
-                <select id="new-mode" aria-label="Permission mode"></select></label>
-              <label class="chip sel" id="new-effort-chip" title="Reasoning effort"><span class="chip-val" id="new-effort-val">Effort</span><i data-icon="chevDown" class="chip-chev"></i>
-                <select id="new-effort" aria-label="Reasoning effort"></select></label>
+              <button type="button" class="chip sel" id="new-agent-chip" title="Agent (fixed after creation)" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="agent-val">Claude</span><i data-icon="chevDown" class="chip-chev"></i></button>
+              <select id="new-agent" class="state" aria-label="Agent" hidden><option value="claude" data-desc="Claude Code CLI">Claude</option><option value="codex" data-desc="OpenAI Codex CLI">Codex</option></select>
+              <button type="button" class="chip sel" id="new-model-chip" title="Model" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="model-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
+              <select id="new-model" class="state" aria-label="Model" hidden><option value="">Default</option></select>
+              <button type="button" class="chip sel" id="new-mode-chip" title="Permission mode (can be changed later)" aria-haspopup="menu" aria-expanded="false"><i data-icon="shield"></i><span class="chip-val" id="new-mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
+              <select id="new-mode" class="state" aria-label="Permission mode" hidden></select>
+              <button type="button" class="chip sel" id="new-effort-chip" title="Reasoning effort" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="new-effort-val">Effort</span><i data-icon="chevDown" class="chip-chev"></i></button>
+              <select id="new-effort" class="state" aria-label="Reasoning effort" hidden></select>
               <label class="chip toggle" id="new-dev-row" title="Dev mode: Read/Edit/Write/Bash; writes inside the project and read-only commands run, risky ones need your approval"><input id="new-dev" type="checkbox"><span class="tg"></span><span>Dev mode</span></label>
               <button type="button" class="chip" id="chip-name" aria-haspopup="dialog"><span id="chip-name-val">Name</span></button>
             </div>
@@ -112,6 +116,7 @@
     </section>
 
     <section id="chat" class="view chat" hidden>
+      <div id="arch-bar" class="arch-bar" role="status" hidden></div>
       <nav id="tree-bar" class="tree-bar col" aria-label="Session tree" hidden></nav>
       <div id="log" class="log"><div id="log-inner" class="col conv"></div></div>
       <div class="composer-wrap">
@@ -120,10 +125,10 @@
           <div class="comp-bar">
             <button type="button" class="ibtn round" id="plus" aria-label="Session actions" title="Session actions"><i data-icon="plus"></i></button>
             <div class="chips sess-chips">
-              <label class="chip sel" id="mode-chip" title="Permission mode"><i data-icon="shield"></i><span class="chip-val" id="mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i>
-                <select id="mode-sel" aria-label="Permission mode"></select></label>
-              <label class="chip sel" id="effort-chip" title="Reasoning effort"><span class="chip-val" id="effort-val">Effort</span><i data-icon="chevDown" class="chip-chev"></i>
-                <select id="effort-sel" aria-label="Reasoning effort"></select></label>
+              <button type="button" class="chip sel" id="mode-chip" title="Permission mode" aria-haspopup="menu" aria-expanded="false"><i data-icon="shield"></i><span class="chip-val" id="mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
+              <select id="mode-sel" class="state" aria-label="Permission mode" hidden></select>
+              <button type="button" class="chip sel" id="effort-chip" title="Reasoning effort" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="effort-val">Effort</span><i data-icon="chevDown" class="chip-chev"></i></button>
+              <select id="effort-sel" class="state" aria-label="Reasoning effort" hidden></select>
             </div>
             <span class="spacer"></span>
             <button type="submit" class="send" id="send" aria-label="Send" title="Send" disabled><i data-icon="arrowUp" class="ic-send"></i><i data-icon="stop" class="ic-stop"></i></button>
@@ -150,7 +155,7 @@
   </aside>
 </div>
 
-<div id="menu" class="menu" role="menu" hidden></div>
+<div id="menu" class="menu" role="menu" tabindex="-1" hidden></div>
 <div id="quota-pop" class="pop" hidden></div>
 <div id="toast" class="toast" hidden></div>
 
@@ -185,6 +190,14 @@
       <p id="ho-err" class="err"></p>
     </div>
     <div class="fsb-foot"><button type="button" id="ho-cancel" class="btn">Cancel</button><button type="button" id="ho-go" class="btn primary">Start new session</button></div>
+  </div>
+</div>
+<div id="dlg" class="fsb dlg" hidden role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+  <div class="dlg-card">
+    <div class="fsb-bar"><span id="dlg-title" class="fsb-title"></span><button type="button" id="dlg-x" class="ibtn" aria-label="Close"><i data-icon="x"></i></button></div>
+    <div id="dlg-body" class="dlg-body"></div>
+    <p id="dlg-err" class="err" style="padding:0 16px"></p>
+    <div class="fsb-foot"><button type="button" id="dlg-cancel" class="btn">Cancel</button><button type="button" id="dlg-ok" class="btn primary">OK</button></div>
   </div>
 </div>
 <script src="/errfmt.js"></script>
