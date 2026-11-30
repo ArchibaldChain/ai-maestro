@@ -6,7 +6,7 @@ import path from "node:path";
 import { MCP_SERVER_NAME } from "./config.ts";
 import { createAdapterRegistry } from "./agents/registry.ts";
 import { toolsForRole } from "./mcp.ts";
-import { createWorktree, gitToplevel, SUBSESSION_NAME } from "./worktree.ts";
+import { checkWorktree, createWorktree, gitToplevel, removeWorktree, SUBSESSION_NAME, type WorktreeCheck } from "./worktree.ts";
 import { decide, effectiveTier, isPermissionMode, PERMISSION_MODES, type Decision, type PermissionMode, type PolicyContext } from "./policy.ts";
 import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, ApprovalRequest, QuestionItem, Quota, SessionSpec } from "./agents/types.ts";
 import { WORKER_ROLES, type AgentKind, type EventRow, type PermissionProfile, type Role, type SessionRow, type SessionStatus, type Store, type WorkerRole } from "./db.ts";
@@ -34,9 +34,13 @@ export type LiveMessage =
   | { kind: "delta"; sessionId: string; text: string; parentToolUseId: string | null }
   | { kind: "session"; session: SessionRow }
   | { kind: "rate_limit"; info: any; agent: AgentKind; quota: Quota }
-  | { kind: "approvals"; approvals: PendingApproval[] };
+  | { kind: "approvals"; approvals: PendingApproval[] }
+  | { kind: "session_deleted"; ids: string[] };
 
 interface Queued { text: string; trigger: string }
+
+/** A request that is valid but not possible in the session's current state (running, already archived...): HTTP 409. */
+export class StateError extends Error {}
 
 /** Why a handle is being stopped. parent/cascade = stop_session or a cascading stop: no wake_when_done notice. */
 export type StopReason = "user" | "idle" | "evicted" | "parent" | "cascade" | "dev-mode" | "settings";
@@ -277,9 +281,9 @@ export class SessionManager extends EventEmitter {
     return s;
   }
 
-  /** Live children = not dormant / error / archived (finished ones can be stopped to free the slot). */
+  /** Live children = not dormant / error (archived ones are not listed by children()); finished ones can be stopped to free the slot. */
   private liveChildren(id: string) {
-    return this.o.store.children(id).filter((c) => !["dormant", "error", "archived"].includes(c.status));
+    return this.o.store.children(id).filter((c) => !["dormant", "error"].includes(c.status));
   }
 
   /**
@@ -368,7 +372,7 @@ export class SessionManager extends EventEmitter {
     const c = this.o.store.getSession(childId);
     if (!c?.parent_session_id || !c.wake_when_done) return;
     const parent = this.o.store.getSession(c.parent_session_id);
-    if (!parent || parent.status === "archived") return;
+    if (!parent || parent.archived_at) return;
     let rep: any = null;
     try { rep = c.report ? JSON.parse(c.report) : null; } catch {}
     const last = this.o.store.lastEventOf(c.id, ["assistant_msg"])?.text ?? "";
@@ -446,7 +450,7 @@ export class SessionManager extends EventEmitter {
   sendMessage(id: string, text: string, trigger = "user") {
     const s = this.o.store.getSession(id);
     if (!s) throw new Error("no such session");
-    if (s.status === "archived") throw new Error("session archived");
+    if (s.archived_at) throw new Error("session archived (unarchive it first)");
     let live = this.live.get(id);
     if (!live) {
       live = { adapter: this.adapterFor(s.agent), handle: null, starting: false, queue: [], notified: false, turnActive: false, turnTrigger: "user", reported: false, raw: null,
@@ -614,7 +618,7 @@ export class SessionManager extends EventEmitter {
   private canRouteTo(s: SessionRow): SessionRow | null {
     if (s.role !== "worker" || !s.parent_session_id) return null;
     const p = this.o.store.getSession(s.parent_session_id);
-    return p && p.role === "chat" && p.status !== "archived" ? p : null;
+    return p && p.role === "chat" && !p.archived_at ? p : null;
   }
 
   private dropApproval(key: string): PendingApproval | undefined {
@@ -785,7 +789,7 @@ export class SessionManager extends EventEmitter {
     const s = this.o.store.getSession(id);
     if (!s) throw new Error("no such session");
     if (!isPermissionMode(mode)) throw new Error(`invalid permission mode '${String(mode)}' (use ${PERMISSION_MODES.join(", ")})`);
-    if (s.status === "archived") throw new Error("session archived");
+    if (s.archived_at) throw new Error("session archived (unarchive it first)");
     if (mode === "auto" && s.role !== "worker") throw new Error("auto mode sends a worker's medium-risk requests to its chat parent; only worker sessions (started by a chat session) can use it");
     if (s.permission_mode === mode) return s;
     this.o.store.updateSession(id, { permission_mode: mode });
@@ -802,7 +806,7 @@ export class SessionManager extends EventEmitter {
       text: `permission mode ${s.permission_mode} -> ${mode} (${by})` });
     this.publish({ kind: "session", session: this.o.store.getSession(id)! });
     if (mode === "manual") {
-      for (const d of this.o.store.descendants(id)) if (d.permission_mode !== "manual" && d.status !== "archived") await this.setPermissionMode(d.id, "manual", `inherited from ${s.name}`);
+      for (const d of this.o.store.descendants(id)) if (d.permission_mode !== "manual") await this.setPermissionMode(d.id, "manual", `inherited from ${s.name}`);
     }
     return this.o.store.getSession(id)!;
   }
@@ -811,7 +815,7 @@ export class SessionManager extends EventEmitter {
   async setEffort(id: string, effort: string | null): Promise<SessionRow> {
     const s = this.o.store.getSession(id);
     if (!s) throw new Error("no such session");
-    if (s.status === "archived") throw new Error("session archived");
+    if (s.archived_at) throw new Error("session archived (unarchive it first)");
     if ((s.effort ?? null) === (effort || null)) return s;
     this.o.store.updateSession(id, { effort: effort || null });
     let note = "applies from the next turn";
@@ -851,6 +855,125 @@ export class SessionManager extends EventEmitter {
       this.clearIdle(live);
       await live.handle.stop();
     }
+  }
+
+  // ---- archive / unarchive / delete / rename (UI only; the HTTP handler is the sole caller, MCP tokens cannot reach them) ----
+
+  private isBusy(id: string): boolean {
+    const l = this.live.get(id);
+    return !!(l && (l.starting || l.handle?.alive)) || this.waitlist.includes(id);
+  }
+
+  /**
+   * Archive a session and every active descendant. A running one must be stopped first: with `stop` it is stopped here (the
+   * caller asked for it after a confirm), without it a StateError lists what is running. Archived sessions never wake.
+   */
+  async archiveSession(id: string, o: { stop?: boolean } = {}): Promise<{ archived: string[]; stopped: string[] }> {
+    const root = this.o.store.getSession(id);
+    if (!root) throw new Error("no such session");
+    if (root.archived_at) throw new StateError("session is already archived");
+    const set = [root, ...this.o.store.descendants(id)];
+    const busy = set.filter((s) => this.isBusy(s.id));
+    if (busy.length && !o.stop) throw new StateError(`stop first: ${busy.map((s) => s.name).join(", ")} ${busy.length === 1 ? "is" : "are"} running`);
+    const stopped = busy.length ? (await this.stopTree(id, "cascade")).map((s) => s.id) : [];
+    const still = set.filter((s) => this.isBusy(s.id));
+    if (still.length) throw new StateError(`could not stop ${still.map((s) => s.name).join(", ")} yet (still starting); try again`);
+    const at = new Date().toISOString();
+    for (const s of set) {
+      for (const k of [...this.approvals.keys()].filter((k) => k.startsWith(`${s.id}/`))) this.dropApproval(k);
+      this.o.store.updateSession(s.id, { archived_at: at });
+      this.record(s.id, { kind: "status", trigger: "user", payload: { archived: { by: "user", ...(s.id === id ? { with_sub_sessions: set.length - 1 } : { with_parent: root.name }) } } });
+      this.publish({ kind: "session", session: this.o.store.getSession(s.id)! });
+    }
+    this.publish({ kind: "approvals", approvals: this.listApprovals() });
+    return { archived: set.map((s) => s.id), stopped };
+  }
+
+  /** Unarchive a session and the descendants that are archived (they went away with it). Status stays dormant/idle: it wakes on the next message. */
+  unarchiveSession(id: string): { unarchived: string[] } {
+    const root = this.o.store.getSession(id);
+    if (!root) throw new Error("no such session");
+    if (!root.archived_at) throw new StateError("session is not archived");
+    const set = [root, ...this.o.store.descendants(id, true).filter((s) => s.archived_at)];
+    for (const s of set) {
+      this.o.store.updateSession(s.id, { archived_at: null });
+      this.record(s.id, { kind: "status", trigger: "user", payload: { unarchived: { by: "user" } } });
+      this.publish({ kind: "session", session: this.o.store.getSession(s.id)! });
+    }
+    return { unarchived: set.map((s) => s.id) };
+  }
+
+  renameSession(id: string, name: unknown): SessionRow {
+    const s = this.o.store.getSession(id);
+    if (!s) throw new Error("no such session");
+    const n = typeof name === "string" ? name.trim() : "";
+    if (!n || n.length > 100 || /[\r\n]/.test(n)) throw new Error("name must be 1-100 characters on one line");
+    if (n === s.name) return s;
+    const clash = this.o.store.sessionByName(s.project_id, n);
+    if (clash && clash.id !== id) throw new StateError(`name '${n}' is already used by another session in this project`);
+    this.o.store.updateSession(id, { name: n });
+    this.record(id, { kind: "status", trigger: "user", payload: { renamed: { from: s.name, to: n } } });
+    this.publish({ kind: "session", session: this.o.store.getSession(id)! });
+    return this.o.store.getSession(id)!;
+  }
+
+  /** What deleting a session removes: itself + every sub-session (archived too), their events, and the state of their worktrees. */
+  deletePreview(id: string) {
+    const root = this.o.store.getSession(id);
+    if (!root) throw new Error("no such session");
+    const set = [root, ...this.o.store.descendants(id, true)];
+    const worktrees = set.filter((s) => s.worktree && s.branch).map((s) => {
+      const project = this.o.store.getProject(s.project_id);
+      const c: WorktreeCheck = project ? checkWorktree(project.path, s.worktree!, s.branch!) : { exists: false, removable: false, reason: "project unknown" };
+      return { session: s.name, path: s.worktree!, branch: s.branch!, exists: c.exists, removable: c.removable, ...(c.reason ? { reason: c.reason } : {}) };
+    });
+    return { id: root.id, name: root.name, sub_sessions: set.length - 1, sub_session_names: set.slice(1, 11).map((s) => s.name), events: this.o.store.countEvents(set.map((s) => s.id)),
+      running: set.filter((s) => this.isBusy(s.id)).map((s) => s.name), continued_by: this.continuedBy(set.map((s) => s.id)), worktrees, can_remove_worktrees: worktrees.length > 0 && worktrees.every((w) => w.removable) };
+  }
+
+  private continuedBy(ids: string[]): number {
+    const gone = new Set(ids);
+    return Number((this.o.store.db.prepare(`SELECT COUNT(*) AS n FROM session WHERE continued_from IN (${ids.map(() => "?").join(",")})`).get(...ids) as any).n) -
+      Number((this.o.store.db.prepare(`SELECT COUNT(*) AS n FROM session WHERE continued_from IN (${ids.map(() => "?").join(",")}) AND id IN (${[...gone].map(() => "?").join(",")})`).get(...ids, ...gone) as any).n);
+  }
+
+  /**
+   * PERMANENT delete of a session, its sub-sessions and all their events. Nothing may be running. Only the DB is touched, plus (when
+   * `removeWorktrees` and every worktree passes checkWorktree) those sessions' own Maestro worktrees and branches via git. The daemon
+   * log gets counts only. A DB copy is taken before the first delete of a daemon run.
+   */
+  deleteSession(id: string, o: { removeWorktrees?: boolean } = {}) {
+    const root = this.o.store.getSession(id);
+    if (!root) throw new Error("no such session");
+    const set = [root, ...this.o.store.descendants(id, true)];
+    const busy = set.filter((s) => this.isBusy(s.id));
+    if (busy.length) throw new StateError(`stop first: ${busy.map((s) => s.name).join(", ")} ${busy.length === 1 ? "is" : "are"} running`);
+    const wts = set.filter((s) => s.worktree && s.branch).map((s) => ({ s, project: this.o.store.getProject(s.project_id) }));
+    if (o.removeWorktrees) {
+      for (const w of wts) {
+        const c = w.project ? checkWorktree(w.project.path, w.s.worktree!, w.s.branch!) : { removable: false, reason: "project unknown" } as WorktreeCheck;
+        if (!c.removable) throw new StateError(`the worktree of ${w.s.name} cannot be removed: ${c.reason}`);
+      }
+    }
+    const ids = set.map((s) => s.id);
+    const backup = this.o.store.backupBeforeDelete();
+    const events = this.o.store.deleteSessions(ids);
+    for (const i of ids) { this.revokeToken(i); this.live.delete(i); }
+    this.publish({ kind: "session_deleted", ids });
+    if (this.listApprovals().some((a) => ids.includes(a.sessionId))) {
+      for (const k of [...this.approvals.keys()].filter((k) => ids.some((i) => k.startsWith(`${i}/`)))) this.dropApproval(k);
+      this.publish({ kind: "approvals", approvals: this.listApprovals() });
+    }
+    const errors: string[] = [];
+    let removed = 0;
+    if (o.removeWorktrees) {
+      for (const w of wts) {
+        try { removeWorktree(w.project!.path, w.s.worktree!, w.s.branch!); removed++; }
+        catch (e: any) { errors.push(`${w.s.name}: ${String(e.stderr || e.message).trim().slice(0, 200)}`); }
+      }
+    }
+    console.log(`[maestro] deleted ${ids.length} session(s), ${events} event(s)${o.removeWorktrees ? `, ${removed} worktree(s) removed` : ""}`);
+    return { deleted: ids, events, backup, worktrees_removed: removed, worktree_errors: errors };
   }
 
   async shutdown() {

@@ -75,3 +75,39 @@ export function createWorktree(projectDir: string, name: string): CreatedWorktre
   const cwd = rel && !rel.startsWith("..") ? path.join(wt, rel) : wt;
   return { path: wt, branch, cwd, base };
 }
+
+export interface WorktreeCheck { exists: boolean; removable: boolean; reason?: string }
+
+/**
+ * Can this session's worktree + branch be removed without losing work? Only a Maestro-made worktree directly under
+ * `<project>/.maestro-ai/worktrees/<name>` on branch `maestro/<name>` qualifies, it must be registered with git, clean (no
+ * modified or untracked files) and its branch fully merged into the project's current HEAD. Read-only git queries.
+ */
+export function checkWorktree(projectDir: string, wtPath: string, branch: string): WorktreeCheck {
+  const name = path.basename(wtPath);
+  const root = path.resolve(projectDir, WORKTREE_DIR);
+  if (path.resolve(wtPath) !== path.join(root, name) || branch !== BRANCH_PREFIX + name) return { exists: fs.existsSync(wtPath), removable: false, reason: "not a Maestro worktree under .maestro-ai/worktrees" };
+  try {
+    const exists = fs.existsSync(wtPath);
+    if (exists) {
+      const listed = git(projectDir, ["worktree", "list", "--porcelain"]).split("\n").some((l) => l.startsWith("worktree ") && path.resolve(l.slice(9)) === path.resolve(wtPath));
+      if (!listed) return { exists, removable: false, reason: "the directory is not a registered git worktree" };
+      if (git(wtPath, ["status", "--porcelain"])) return { exists, removable: false, reason: "it has uncommitted or untracked files" };
+    }
+    try { git(projectDir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]); }
+    catch { return { exists, removable: true }; } // branch already gone
+    const ahead = Number(git(projectDir, ["rev-list", "--count", `HEAD..${branch}`]));
+    if (!Number.isFinite(ahead)) return { exists, removable: false, reason: "could not compare the branch with HEAD" };
+    if (ahead > 0) return { exists, removable: false, reason: `the branch has ${ahead} commit${ahead === 1 ? "" : "s"} not merged into the project's current branch` };
+    return { exists, removable: true };
+  } catch (e: any) {
+    return { exists: fs.existsSync(wtPath), removable: false, reason: `git check failed: ${String(e.stderr || e.message).trim().slice(0, 160)}` };
+  }
+}
+
+/** `git worktree remove` (no --force: git itself refuses a dirty one) then `git branch -d` (refuses an unmerged one). Call only after checkWorktree said removable. */
+export function removeWorktree(projectDir: string, wtPath: string, branch: string): void {
+  if (fs.existsSync(wtPath)) git(projectDir, ["worktree", "remove", wtPath]);
+  try { git(projectDir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]); } catch { return; }
+  git(projectDir, ["branch", "-d", branch]);
+}

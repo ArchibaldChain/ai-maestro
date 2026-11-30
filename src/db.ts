@@ -48,6 +48,7 @@ export interface SessionRow {
   worker_role: WorkerRole | null; // schema v5; NULL = plain worker (also every worker row from before v5)
   interactive: number; // schema v6; 1 = conversational sub-session (spawn_subsession interactive:true)
   permission_mode: PermissionMode; // schema v7; default 'default'
+  archived_at: string | null; // schema v8; ISO time = archived (hidden from lists, never wakes), NULL = active
 }
 
 export interface ProjectRow { id: string; name: string; path: string; trusted: number; created_at: string; node_id: string }
@@ -69,8 +70,11 @@ const now = () => new Date().toISOString();
 export class Store {
   readonly db: DatabaseSync;
   readonly migration: MigrateResult;
+  readonly dbPath: string;
+  private predeleteBackup: string | null = null;
 
   constructor(dbPath: string, opts: { backupDir?: string; log?: (s: string) => void } = {}) {
+    this.dbPath = dbPath;
     if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ":memory:") fs.chmodSync(dbPath, 0o600);
@@ -123,7 +127,7 @@ export class Store {
 
   /** The live (non-archived) Maestro role session, if any: one per daemon. */
   maestroSession(): SessionRow | undefined {
-    return this.db.prepare("SELECT * FROM session WHERE role = 'maestro' AND status != 'archived' ORDER BY created_at LIMIT 1").get() as SessionRow | undefined;
+    return this.db.prepare("SELECT * FROM session WHERE role = 'maestro' AND archived_at IS NULL ORDER BY created_at LIMIT 1").get() as SessionRow | undefined;
   }
 
   /** First user message of a session (its "goal" line in list_sessions). */
@@ -165,23 +169,23 @@ export class Store {
     return Number(this.db.prepare("DELETE FROM allow_rule WHERE project = ? AND id = ?").run(projectId, id).changes) > 0;
   }
 
-  /** Non-archived session of a project with this name (sub-session names must be unique per project). */
+  /** Session of a project with this name, archived ones included (names stay reserved: an archived worker still owns its worktree dir and branch). */
   sessionByName(projectId: string, name: string): SessionRow | undefined {
-    return this.db.prepare("SELECT * FROM session WHERE project_id = ? AND name = ? AND status != 'archived' LIMIT 1")
+    return this.db.prepare("SELECT * FROM session WHERE project_id = ? AND name = ? LIMIT 1")
       .get(projectId, name) as SessionRow | undefined;
   }
 
   children(id: string): SessionRow[] {
-    return this.db.prepare("SELECT * FROM session WHERE parent_session_id = ? AND status != 'archived' ORDER BY created_at")
+    return this.db.prepare("SELECT * FROM session WHERE parent_session_id = ? AND archived_at IS NULL ORDER BY created_at")
       .all(id) as unknown as SessionRow[];
   }
 
-  /** All descendants (any depth, archived excluded), breadth-first by creation. Cycle-safe via UNION. */
-  descendants(id: string): SessionRow[] {
+  /** All descendants (any depth; archived excluded unless `includeArchived`), breadth-first by creation. Cycle-safe via UNION. */
+  descendants(id: string, includeArchived = false): SessionRow[] {
     return this.db.prepare(`WITH RECURSIVE d(id, depth) AS (
         SELECT id, 1 FROM session WHERE parent_session_id = ?
         UNION SELECT s.id, d.depth + 1 FROM session s JOIN d ON s.parent_session_id = d.id WHERE d.depth < 64)
-      SELECT s.* FROM session s JOIN d ON d.id = s.id WHERE s.status != 'archived' ORDER BY d.depth, s.created_at`)
+      SELECT s.* FROM session s JOIN d ON d.id = s.id WHERE ${includeArchived ? "1" : "s.archived_at IS NULL"} ORDER BY d.depth, s.created_at`)
       .all(id) as unknown as SessionRow[];
   }
 
@@ -204,7 +208,7 @@ export class Store {
     let cur = this.getSession(id)?.continued_from ?? null;
     for (let i = 0; cur && !seen.has(cur) && i < 16; i++) {
       seen.add(cur); out.push(cur);
-      for (const d of this.descendants(cur)) if (!seen.has(d.id)) { seen.add(d.id); out.push(d.id); }
+      for (const d of this.descendants(cur, true)) if (!seen.has(d.id)) { seen.add(d.id); out.push(d.id); }
       cur = this.getSession(cur)?.continued_from ?? null;
     }
     return out;
@@ -223,9 +227,51 @@ export class Store {
       .get(sessionId, ...kinds) as EventRow | undefined;
   }
 
-  listSessions(): (SessionRow & { project_name: string })[] {
+  /** Active sessions (archived ones only with `archived: true`, which returns just those). */
+  listSessions(o: { archived?: boolean } = {}): (SessionRow & { project_name: string })[] {
     return this.db.prepare(`SELECT s.*, p.name AS project_name FROM session s JOIN project p ON p.id = s.project_id
-      WHERE s.status != 'archived' ORDER BY s.updated_at DESC`).all() as any;
+      WHERE s.archived_at IS ${o.archived ? "NOT " : ""}NULL ORDER BY s.updated_at DESC`).all() as any;
+  }
+
+  /** Number of events of the given sessions (delete preview). */
+  countEvents(ids: string[]): number {
+    if (!ids.length) return 0;
+    return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM event WHERE session_id IN (${ids.map(() => "?").join(",")})`).get(...ids) as any).n);
+  }
+
+  /**
+   * PERMANENT: remove sessions and their events. Sessions outside `ids` that were continued from one of them lose that link
+   * (continued_from -> NULL). One transaction; the event delete trigger (v8) only lets events go once their session row is gone,
+   * so the session rows are removed first with foreign keys deferred. Returns the number of events removed.
+   */
+  deleteSessions(ids: string[]): number {
+    if (!ids.length) return 0;
+    const ph = ids.map(() => "?").join(",");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec("PRAGMA defer_foreign_keys = ON");
+      this.db.prepare(`UPDATE session SET continued_from = NULL WHERE continued_from IN (${ph})`).run(...ids);
+      this.db.prepare(`UPDATE session SET parent_session_id = NULL WHERE parent_session_id IN (${ph}) AND id NOT IN (${ph})`).run(...ids, ...ids);
+      this.db.prepare(`DELETE FROM session WHERE id IN (${ph})`).run(...ids);
+      const n = Number(this.db.prepare(`DELETE FROM event WHERE session_id IN (${ph})`).run(...ids).changes);
+      this.db.exec("COMMIT");
+      return n;
+    } catch (e) {
+      try { this.db.exec("ROLLBACK"); } catch {}
+      throw e;
+    }
+  }
+
+  /** Copy of the DB file taken once, before the first delete of this daemon run (VACUUM INTO, like the migration backups). Null for :memory:. */
+  backupBeforeDelete(): string | null {
+    if (this.dbPath === ":memory:") return null;
+    if (this.predeleteBackup) return this.predeleteBackup;
+    const dir = path.join(path.dirname(this.dbPath), "backups");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `${path.basename(this.dbPath)}.predelete.${new Date().toISOString().replace(/[:.]/g, "-")}.bak`);
+    this.db.prepare("VACUUM INTO ?").run(file);
+    fs.chmodSync(file, 0o600);
+    return (this.predeleteBackup = file);
   }
 
   updateSession(id: string, patch: Partial<Omit<SessionRow, "id">>) {

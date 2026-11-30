@@ -180,8 +180,9 @@ export class McpTools {
   private target(caller: SessionRow, id: unknown): SessionRow {
     if (typeof id !== "string" || !id) throw new ToolError("session_id required");
     const t = this.store.getSession(id);
+    // archived descendants stay readable (read_session / search_history); send_to_session refuses them in the manager
     // same message for "missing" and "not yours": do not leak which ids exist
-    if (!t || t.status === "archived" || !this.store.isDescendant(t.id, caller.id)) throw new ToolError(`no sub-session ${id} under this session (you can only operate on your own descendants)`);
+    if (!t || !this.store.isDescendant(t.id, caller.id)) throw new ToolError(`no sub-session ${id} under this session (you can only operate on your own descendants)`);
     return t;
   }
 
@@ -263,7 +264,7 @@ export class McpTools {
         // own + descendants + (handoff) the sessions this one was continued from, and their descendants (design §7.3)
         const scope = this.store.historyScope(caller.id);
         const ids = args.session_id ? [args.session_id === caller.id ? caller.id : scope.includes(args.session_id) ? args.session_id : this.target(caller, args.session_id).id]
-          : [caller.id, ...this.store.descendants(caller.id).map((s) => s.id), ...scope];
+          : [caller.id, ...this.store.descendants(caller.id, true).map((s) => s.id), ...scope];
         const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 20);
         const hits = this.store.search(args.query, { sessionIds: ids, limit });
         const per = Math.max(60, Math.floor((MAX_RESULT - 80) / Math.max(1, hits.length)) - 90);

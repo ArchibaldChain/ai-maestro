@@ -10,7 +10,7 @@ import { ModelCatalog } from "./models.ts";
 import { buildBrief } from "./handoff.ts";
 import { canonicalRulePattern, isPermissionMode, PERMISSION_MODES } from "./policy.ts";
 import type { Store } from "./db.ts";
-import type { LiveMessage, SessionManager } from "./session-manager.ts";
+import { StateError, type LiveMessage, type SessionManager } from "./session-manager.ts";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
 const STATIC: Record<string, [string, string]> = {
@@ -139,6 +139,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       if (req.method === "GET" && p === "/api/state") {
         return send(res, 200, {
           sessions: store.listSessions().map((s) => ({ ...sessionView(s.id), project_name: s.project_name })),
+          archived: store.listSessions({ archived: true }).map((s) => ({ ...sessionView(s.id), project_name: s.project_name })),
           approvals: manager.listApprovals(), rateLimit: manager.rateLimit, quota: manager.quota,
           agents: Object.fromEntries([...manager.adapters].map(([k, a]) => [k, { capabilities: a.capabilities }])),
           limits: { max_running: manager.maxRunning, idle_minutes: manager.idleMs / 60_000 },
@@ -240,7 +241,10 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           const b = await readJson(req);
           const wantMode = sub === "/mode" ? b.mode : b.permission_mode;
           const wantEffort = sub === "/effort" ? b.effort : b.effort;
-          if (wantMode === undefined && wantEffort === undefined) throw new HttpError(400, "permission_mode or effort required");
+          if (req.method === "PATCH" && b.name !== undefined) {
+            try { manager.renameSession(id, b.name); } catch (e: any) { throw new HttpError(e instanceof StateError ? 409 : 400, e.message); }
+          }
+          if (wantMode === undefined && wantEffort === undefined && b.name === undefined) throw new HttpError(400, "permission_mode, effort or name required");
           if (wantMode !== undefined) {
             try { await manager.setPermissionMode(id, wantMode); } catch (e: any) { throw new HttpError(400, e.message); }
           }
@@ -299,6 +303,17 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           const b = await readJson(req);
           await manager.setDevMode(id, !!b.enabled);
           return send(res, 200, sessionView(id));
+        }
+        // Archive / unarchive / delete: user decisions, UI token only (an MCP session token is rejected by the /api auth above).
+        if (req.method === "POST" && (sub === "/archive" || sub === "/unarchive")) {
+          const b = String(req.headers["content-type"] ?? "").startsWith("application/json") ? await readJson(req) : {};
+          try { return send(res, 200, { ok: true, ...(sub === "/archive" ? await manager.archiveSession(id, { stop: b.stop === true }) : manager.unarchiveSession(id)) }); }
+          catch (e: any) { throw new HttpError(e instanceof StateError ? 409 : 400, e.message); }
+        }
+        if (req.method === "GET" && sub === "/delete-preview") return send(res, 200, manager.deletePreview(id));
+        if (req.method === "DELETE" && sub === "") {
+          try { return send(res, 200, { ok: true, ...manager.deleteSession(id, { removeWorktrees: url.searchParams.get("remove_worktree") === "1" }) }); }
+          catch (e: any) { throw new HttpError(e instanceof StateError ? 409 : 500, e.message); }
         }
         if (req.method === "POST" && sub === "/stop") {
           // {cascade:true}: also stop every descendant. Default: this session only (its children keep running, §4).

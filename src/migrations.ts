@@ -203,6 +203,24 @@ CREATE INDEX allow_rule_project ON allow_rule(project);`);
     name: "session.permission_mode (per-session permission modes)",
     up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'default';`); },
   },
+  {
+    // Archive + delete. archived_at (ISO time, NULL = active) hides a session from the tree / Recents / Needs input; its events stay
+    // (searchable, readable by an ancestor). Delete is permanent and needs the event table to allow DELETE, but only for events whose
+    // session row is already gone (the daemon deletes the session first inside one transaction with deferred FKs): the append-only
+    // guard stays for every other case. External-content FTS needs the old text fed back to drop the index rows (event_ad).
+    version: 8,
+    name: "session.archived_at; event delete allowed only for a removed session (archive + delete)",
+    up: (db) => {
+      db.exec(`ALTER TABLE session ADD COLUMN archived_at TEXT;
+DROP TRIGGER IF EXISTS event_no_delete;
+CREATE TRIGGER event_no_delete BEFORE DELETE ON event WHEN EXISTS (SELECT 1 FROM session WHERE id = old.session_id) BEGIN
+  SELECT RAISE(ABORT, 'event table is append-only');
+END;
+CREATE TRIGGER event_ad AFTER DELETE ON event WHEN old.text IS NOT NULL BEGIN
+  INSERT INTO event_fts(event_fts, rowid, text) VALUES ('delete', old.seq, old.text);
+END;`);
+    },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;
