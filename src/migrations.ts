@@ -242,6 +242,16 @@ END;`);
     name: "session.context_breakdown (Claude get_context_usage categories)",
     up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN context_breakdown TEXT;`); },
   },
+  {
+    // Slack notifications (design §8.6): per-session mute, the Slack thread of each session, and the event-kind toggles.
+    version: 12,
+    name: "notifications: session.notify_muted, notify_thread (Slack thread per session), notify_setting (kind toggles)",
+    up: (db) => {
+      db.exec(`ALTER TABLE session ADD COLUMN notify_muted INTEGER NOT NULL DEFAULT 0;`);
+      db.exec(`CREATE TABLE notify_thread (session_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, created_at TEXT NOT NULL);`);
+      db.exec(`CREATE TABLE notify_setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+    },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

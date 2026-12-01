@@ -51,6 +51,7 @@ export interface SessionRow {
   context_window: number | null; // schema v10; context window size the CLI reported at the last finished turn (NULL = unknown)
   context_breakdown: string | null; // schema v11; JSON {categories,total,max,at} from Claude get_context_usage (NULL = not reported)
   resolved_model: string | null; // schema v9; model id the CLI reported at its last start (NULL = never started / unknown)
+  notify_muted: number; // schema v12; 1 = no Slack notifications for this session
   archived_at: string | null; // schema v8; ISO time = archived (hidden from lists, never wakes), NULL = active
 }
 
@@ -261,6 +262,7 @@ export class Store {
       this.db.exec("PRAGMA defer_foreign_keys = ON");
       this.db.prepare(`UPDATE session SET continued_from = NULL WHERE continued_from IN (${ph})`).run(...ids);
       this.db.prepare(`UPDATE session SET parent_session_id = NULL WHERE parent_session_id IN (${ph}) AND id NOT IN (${ph})`).run(...ids, ...ids);
+      this.db.prepare(`DELETE FROM notify_thread WHERE session_id IN (${ph})`).run(...ids);
       this.db.prepare(`DELETE FROM session WHERE id IN (${ph})`).run(...ids);
       const n = Number(this.db.prepare(`DELETE FROM event WHERE session_id IN (${ph})`).run(...ids).changes);
       this.db.exec("COMMIT");
@@ -270,6 +272,24 @@ export class Store {
       throw e;
     }
   }
+
+  /** Notification settings (schema v12): stored kind toggles, the Slack thread of a session, per-session mute. */
+  notifySettings(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const r of this.db.prepare("SELECT key, value FROM notify_setting").all() as { key: string; value: string }[]) out[r.key] = r.value;
+    return out;
+  }
+  setNotifySetting(key: string, value: string) { this.db.prepare("INSERT INTO notify_setting (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value); }
+  notifyThread(sessionId: string): { channel: string; thread_ts: string } | undefined {
+    return this.db.prepare("SELECT channel, thread_ts FROM notify_thread WHERE session_id = ?").get(sessionId) as any;
+  }
+  setNotifyThread(sessionId: string, channel: string, ts: string) {
+    this.db.prepare("INSERT INTO notify_thread (session_id, channel, thread_ts, created_at) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET channel = excluded.channel, thread_ts = excluded.thread_ts")
+      .run(sessionId, channel, ts, now());
+  }
+  clearNotifyThread(sessionId: string) { this.db.prepare("DELETE FROM notify_thread WHERE session_id = ?").run(sessionId); }
+  /** Does not touch updated_at (the sidebar orders by it; muting is not session activity). */
+  setNotifyMuted(id: string, muted: boolean) { this.db.prepare("UPDATE session SET notify_muted = ? WHERE id = ?").run(muted ? 1 : 0, id); }
 
   /** Copy of the DB file taken once, before the first delete of this daemon run (VACUUM INTO, like the migration backups). Null for :memory:. */
   backupBeforeDelete(): string | null {

@@ -70,6 +70,25 @@ export interface Config {
    * (m0-results Q, design §6.7). MAESTRO_CLAUDE_SANDBOX_DENY_READ / _ALLOW_READ: extra comma-separated paths (`~/` allowed).
    */
   claudeSandbox: { enabled: boolean; denyRead: string[]; allowRead: string[] };
+  /** Slack notifications, outbound only (design §8.6). Credentials are read from files, never from env or the DB. */
+  slack: SlackConfig;
+}
+
+export interface SlackConfig {
+  /** MAESTRO_SLACK_CHANNEL: channel id (C...) for chat.postMessage. */
+  channel: string | undefined;
+  /** MAESTRO_SLACK_TOKEN_FILE (default <data dir>/slack-token = ~/.maestro-ai/slack-token): bot token xoxb-..., must be 0600. */
+  tokenFile: string;
+  /** MAESTRO_SLACK_WEBHOOK_FILE (default <data dir>/slack-webhook): incoming-webhook URL fallback (cannot thread). */
+  webhookFile: string;
+  /** MAESTRO_SLACK_API_BASE (tests): default https://slack.com/api; plain http only for loopback. */
+  apiBase: string | undefined;
+  /** MAESTRO_SLACK_DETAIL=1: approvals also carry a truncated (<=160 chars) command / path. Default off. */
+  detail: boolean;
+  /** MAESTRO_PUBLIC_URL: base of the links in messages; main.ts falls back to the Tailscale URL. */
+  publicUrl: string | undefined;
+  /** MAESTRO_SLACK_MAX_PER_MIN (default 20). */
+  maxPerMinute: number;
 }
 
 const truthy = (v: string | undefined) => /^(1|true|yes|on)$/i.test((v ?? "").trim());
@@ -101,5 +120,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     parentApprove: truthy(env.MAESTRO_PARENT_APPROVE),
     parentApproveTimeoutSec: num(env.MAESTRO_PARENT_APPROVE_TIMEOUT_SEC, 120, 0.05),
     claudeSandbox: { enabled: truthy(env.MAESTRO_CLAUDE_SANDBOX), denyRead: list(env.MAESTRO_CLAUDE_SANDBOX_DENY_READ), allowRead: list(env.MAESTRO_CLAUDE_SANDBOX_ALLOW_READ) },
+    slack: {
+      channel: env.MAESTRO_SLACK_CHANNEL?.trim() || undefined,
+      tokenFile: env.MAESTRO_SLACK_TOKEN_FILE || path.join(dataDir, "slack-token"),
+      webhookFile: env.MAESTRO_SLACK_WEBHOOK_FILE || path.join(dataDir, "slack-webhook"),
+      apiBase: env.MAESTRO_SLACK_API_BASE?.trim() || undefined,
+      detail: truthy(env.MAESTRO_SLACK_DETAIL),
+      publicUrl: env.MAESTRO_PUBLIC_URL?.trim() || undefined,
+      maxPerMinute: Math.floor(num(env.MAESTRO_SLACK_MAX_PER_MIN, 20, 1)),
+    },
   };
 }
