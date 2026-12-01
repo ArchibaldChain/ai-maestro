@@ -633,6 +633,17 @@ function createConversation(root, opts) {
     resolveCard(card, outcome ? outcome.behavior : null, null, outcome ? null : "No longer pending");
   }
 
+  /** answers = the given answers, or null when the question closed without one (session stopped, asker went away). */
+  function resolveQuestion(card, answers, why) {
+    card.classList.add("done");
+    for (const x of card.querySelectorAll(".ap-actions, .aq-choices")) x.remove();
+    for (const ta of card.querySelectorAll(".aq-ans")) {
+      if (answers) { const a = el("div", "aq-given", answers[[...card.querySelectorAll(".aq-ans")].indexOf(ta)] || ""); ta.replaceWith(a); } else ta.remove();
+    }
+    const head = card.querySelector(".ap-head");
+    if (!head.querySelector(".ap-state")) head.append(el("span", "ap-state " + (answers ? "allow" : "expired"), answers ? "Answered" : why === "cancelled" ? "Cancelled" : "Closed"));
+  }
+
   /** Medium-risk request routed to the parent session (step 2b): who may answer, until when; later "escalated to you". */
   function paintRoute(node, rt) {
     if (!rt) { node.textContent = ""; node.hidden = true; return; }
