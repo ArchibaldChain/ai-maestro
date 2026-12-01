@@ -34,6 +34,8 @@ class ClaudeSession implements AgentSession {
   private readonly runner: ClaudeRunner;
   private readonly sink: Sink;
   private turnActive = false;
+  private initModel: string | null = null;
+  private lastCall: any = null; // usage of the latest top-level assistant message (the last API call of the turn)
   private lastCost = 0; // result.total_cost_usd is cumulative per process
   private cliMode: string;
   private manual: boolean;
@@ -72,6 +74,7 @@ class ClaudeSession implements AgentSession {
   private onRunnerEvent(e: RunnerEvent) {
     switch (e.type) {
       case "init":
+        this.initModel = typeof e.model === "string" ? e.model : null;
         this.sink({ type: "native_id", nativeId: e.sessionId, tools: e.tools,
           info: { model: e.model, mcp_servers: e.raw.mcp_servers, permissionMode: e.raw.permissionMode, apiKeySource: e.raw.apiKeySource } });
         return;
@@ -80,6 +83,7 @@ class ClaudeSession implements AgentSession {
         return;
       case "assistant": {
         const m = e.raw;
+        if (!m.parent_tool_use_id && !m.agent_id && m.message?.usage) this.lastCall = m.message.usage;
         const common = { parentToolUseId: m.parent_tool_use_id ?? null, agentId: m.agent_id ?? null };
         for (const b of m.message?.content ?? []) {
           if (b.type === "text" && b.text) {
@@ -117,12 +121,21 @@ class ClaudeSession implements AgentSession {
       case "result": {
         const r = e.raw;
         const u = r.usage ?? {};
-        const context = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
+        // result.usage is the SUM over every API call of the turn (m0-results T.1), so cache reads are counted once per call. What
+        // fills the window is the prompt of the LAST call (+ its output, which becomes the next prompt): the CLI's own last
+        // `iterations` entry, else the last top-level assistant message usage, else (no better data) the summed usage.
+        const it = Array.isArray(u.iterations) && u.iterations.length ? u.iterations[u.iterations.length - 1] : null;
+        const lc = it ?? this.lastCall ?? u;
+        this.lastCall = null;
+        const context = (lc.input_tokens ?? 0) + (lc.cache_read_input_tokens ?? 0) + (lc.cache_creation_input_tokens ?? 0) + (lc.output_tokens ?? 0);
+        const mu = r.modelUsage && typeof r.modelUsage === "object" ? r.modelUsage : {};
+        const mine = this.initModel && typeof mu[this.initModel]?.contextWindow === "number" ? mu[this.initModel] : Object.values<any>(mu).find((x) => typeof x?.contextWindow === "number");
+        const contextWindow: number | null = mine ? mine.contextWindow : null;
         const cost = typeof r.total_cost_usd === "number" ? r.total_cost_usd : this.lastCost;
         const costDelta = Math.max(0, cost - this.lastCost);
         this.lastCost = cost;
         this.turnActive = false;
-        this.sink({ type: "turn_done", contextTokens: context, costDeltaUsd: costDelta, isError: !!r.is_error,
+        this.sink({ type: "turn_done", contextTokens: context, contextWindow, costDeltaUsd: costDelta, isError: !!r.is_error,
           usage: { input_tokens: u.input_tokens ?? 0, output_tokens: u.output_tokens ?? 0,
             cache_read_input_tokens: u.cache_read_input_tokens ?? 0, cache_creation_input_tokens: u.cache_creation_input_tokens ?? 0 },
           payload: { subtype: r.subtype, is_error: r.is_error, usage: u, modelUsage: r.modelUsage,

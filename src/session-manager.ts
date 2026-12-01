@@ -1080,7 +1080,7 @@ export class SessionManager extends EventEmitter {
       case "turn_done": {
         const s = this.o.store.getSession(id)!;
         const total = sumUsage(s.total_usage ? JSON.parse(s.total_usage) : null, e.usage, e.costDeltaUsd);
-        this.o.store.updateSession(id, { ...(e.contextTokens != null ? { context_tokens: e.contextTokens } : {}), total_usage: JSON.stringify(total) });
+        this.o.store.updateSession(id, { ...(e.contextTokens != null ? { context_tokens: e.contextTokens } : {}), ...(e.contextWindow != null ? { context_window: e.contextWindow } : {}), total_usage: JSON.stringify(total) });
         this.record(id, { kind: "usage", payload: e.payload });
         if (e.isError && e.error !== undefined) this.record(id, { kind: "error", payload: e.error });
         live.turnActive = false;

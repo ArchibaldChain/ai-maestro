@@ -248,6 +248,7 @@ class CodexSession implements AgentSession, ThreadHandler {
       cache_read_input_tokens: cached, cache_creation_input_tokens: d("cacheWriteInputTokens") };
     const last = this.lastTokenUsage?.last;
     this.sink({ type: "turn_done", usage, costDeltaUsd: 0, isError, contextTokens: last?.totalTokens ?? null,
+      contextWindow: typeof this.lastTokenUsage?.modelContextWindow === "number" ? this.lastTokenUsage.modelContextWindow : null,
       payload: { subtype: turn?.status ?? (isError ? "failed" : "completed"), is_error: isError, usage,
         codex_token_usage: this.lastTokenUsage, duration_ms: turn?.durationMs, turn_id: turn?.id },
       error: isError ? { turn_status: turn?.status, error: turn?.error ?? null } : undefined });

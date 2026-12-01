@@ -202,3 +202,34 @@ test("prettyModel / session model helpers: mechanical rewrite of Claude ids only
   assert.equal(L.sessionModelText({ model: "haiku", resolved_model: "claude-haiku-5-5" }), "claude-haiku-5-5 (requested: haiku)");
   assert.equal(L.modelEffortLabel({ agent: "Claude", model: L.sessionModelName({ resolved_model: "claude-sonnet-5-5" }), effort: "medium" }), "Claude \u00b7 Sonnet 5.5 \u00b7 Medium");
 });
+
+test("ctxRing / ctxText: fraction, levels, tooltip, never invents a window", () => {
+  const r = L.ctxRing(15532, 200000);
+  assert.equal(r.pct, 8); assert.equal(r.level, "ok"); assert.ok(Math.abs(r.frac! - 0.07766) < 1e-4);
+  assert.equal(L.ctxRing(160000, 200000).level, "warn");
+  assert.equal(L.ctxRing(159999, 200000).level, "ok");
+  assert.equal(L.ctxRing(190000, 200000).level, "bad");
+  assert.equal(L.ctxRing(189999, 200000).level, "warn");
+  const over = L.ctxRing(250000, 200000); assert.equal(over.frac, 1); assert.equal(over.pct, 125); assert.equal(over.level, "bad");
+  for (const w of [null, undefined, 0, -5, NaN, "200000"]) { const x = L.ctxRing(1000, w as any); assert.equal(x.frac, null); assert.equal(x.pct, null); assert.equal(x.level, "none"); assert.equal(x.tokens, 1000); }
+  assert.equal(L.ctxRing(null, 200000).tokens, null); assert.equal(L.ctxRing(null, 200000).frac, null);
+  assert.equal(L.ctxText(15532, 200000, "en-US"), "15,532 / 200,000 tokens (8%)");
+  assert.equal(L.ctxText(15532, 1000000, "en-US"), "15,532 / 1,000,000 tokens (2%)");
+  assert.equal(L.ctxText(3, 1000000, "en-US"), "3 / 1,000,000 tokens (<1%)");
+  assert.equal(L.ctxText(0, 1000000, "en-US"), "0 / 1,000,000 tokens (0%)");
+  assert.equal(L.ctxText(15274, null, "en-US"), "15,274 tokens in context (context window size not reported)");
+  assert.equal(L.ctxText(null, 200000, "en-US"), "Context size not reported yet");
+  assert.equal(L.ctxText(1234567, 2000000, "de-DE"), "1.234.567 / 2.000.000 tokens (62%)");
+});
+
+test("sessionNotice: only waking / queued / error / awaiting input produce a row", () => {
+  const n = (status: string, o?: any) => L.sessionNotice({ status }, o);
+  for (const st of ["idle", "dormant", "running", "archived", "", "nonsense"]) assert.equal(n(st), null, st);
+  assert.equal(L.sessionNotice(null), null);
+  assert.deepEqual(n("waking"), { text: "Waking…", level: "info" });
+  assert.deepEqual(n("queued"), { text: "Queued", level: "info" });
+  assert.deepEqual(n("queued", { queuePosition: 3 }), { text: "Queued #3", level: "info" });
+  assert.deepEqual(n("error"), { text: "Error", level: "bad" });
+  assert.deepEqual(n("awaiting_input"), { text: "Needs input", level: "warn" });
+  assert.deepEqual(n("awaiting_input", { waitingForParent: true }), { text: "Waiting for parent", level: "info" });
+});

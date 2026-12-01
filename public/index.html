@@ -55,6 +55,7 @@
       <button type="button" class="ibtn" id="open-sidebar" aria-label="Open sidebar" title="Open sidebar"><i data-icon="menu" class="only-narrow"></i><i data-icon="sidebar" class="only-wide"></i><span id="awaiting" class="badge" hidden>0</span></button>
       <button type="button" class="title-btn" id="title-btn" aria-haspopup="menu" aria-expanded="false"><span id="title">Maestro</span><i data-icon="chevDown" class="title-chev"></i></button>
       <span id="mode-badge" class="mode-badge" hidden title="Permission mode"></span>
+      <span id="role-tag" class="mode-badge role-tag" hidden title="Session role"></span>
       <span class="spacer"></span>
       <button type="button" id="quota-top" class="quota only-narrow" title="Usage limits">--</button>
       <button type="button" class="ibtn" id="panel-toggle" aria-label="Session info" title="Session info" aria-pressed="false"><i data-icon="panel"></i></button>
@@ -132,10 +133,11 @@
             <span class="spacer"></span>
             <button type="button" class="chip sel me-chip" id="effort-chip" title="Model and reasoning effort" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="effort-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
             <select id="effort-sel" class="state" aria-label="Reasoning effort" hidden></select>
+            <span class="ctx-wrap"><button type="button" class="ctx-ring" id="ctx-ring" aria-label="Context usage" aria-expanded="false" aria-describedby="ctx-pop" data-level="none"><svg viewBox="0 0 22 22" width="22" height="22" aria-hidden="true"><circle class="ctx-track" cx="11" cy="11" r="8"/><circle class="ctx-arc" id="ctx-arc" cx="11" cy="11" r="8" stroke-dasharray="0 51"/></svg></button><span id="ctx-pop" class="ctx-pop" role="tooltip" hidden></span></span>
             <button type="submit" class="send" id="send" aria-label="Send" title="Send" disabled><i data-icon="arrowUp" class="ic-send"></i><i data-icon="stop" class="ic-stop"></i></button>
           </div>
         </form>
-        <div id="status-row" class="status-row col"></div>
+        <div id="status-row" class="status-row col" role="status" hidden></div>
       </div>
     </section>
   </main>

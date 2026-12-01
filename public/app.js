@@ -1509,8 +1509,10 @@ function selText(sel) { const o = sel.options[sel.selectedIndex]; return o ? (o.
 // "model" bright, "effort" muted inside one chip (textContent stays the same combined label).
 function setMeLabel(el, parts) {
   const L = globalThis.MaestroLogic;
-  const m = document.createElement("span"); m.className = "me-m"; m.textContent = L.modelEffortLabel({ ...parts, effort: "" });
-  el.textContent = ""; el.append(m);
+  el.textContent = "";
+  if (parts.agent) { const a = document.createElement("span"); a.className = "me-a"; a.textContent = parts.agent + " \u00b7 "; el.append(a); }
+  const m = document.createElement("span"); m.className = "me-m"; m.textContent = L.modelEffortLabel({ model: parts.model });
+  el.append(m);
   if (parts.effort) { const e = document.createElement("span"); e.className = "me-e"; e.textContent = " " + L.capFirst(parts.effort); el.append(e); }
 }
 function syncChips() {
@@ -1782,13 +1784,10 @@ function renderHead() {
   const s = state.sessions.get(state.current); if (!s) return;
   $("title").textContent = s.name;
   const t = s.toolset || {};
-  // status row under the composer
-  const sr = $("status-row"); sr.textContent = "";
-  sr.append(el("span", "agent " + (s.agent || "claude"), AGENT_LABEL[s.agent] || "Claude"));
-  const part = (txt, cls) => { sr.append(el("span", "sep", "·"), el("span", cls || null, txt)); };
-  part(roleLabel(s)); // model / effort / permission mode live in the composer chips now
-  part(`ctx ${s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"} tok`);
-  part(statusLabel(s), "stt stt-" + s.status);
+  // header role tag (the old status row under the composer carried it) and the one-line notice under the composer
+  const rt = $("role-tag"); rt.textContent = roleLabel(s); rt.title = "Session role: " + roleLabel(s); rt.hidden = false;
+  renderNotice(s);
+  renderCtxRing(s);
   // right panel
   const env = $("pn-env"); env.textContent = "";
   kv(env, "Directory", s.cwd, true);
@@ -1812,7 +1811,8 @@ function renderHead() {
   if (s.report) kv(env, "Report", `${s.report.status}: ${s.report.summary}`);
   kv(env, "Session", s.id, true);
   const ctx = $("pn-ctx"); ctx.textContent = "";
-  ctx.append(el("div", "big-num", s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"), el("div", "muted small", "tokens in context (last turn)"));
+  ctx.append(el("div", "big-num", s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"), el("div", "muted small", "tokens in context (last turn)"),
+    ...(s.context_window ? [el("div", "muted small", globalThis.MaestroLogic.ctxText(s.context_tokens, s.context_window) + " of the context window")] : []));
   const tools = t.init_tools ? (t.init_tools.length ? t.init_tools.join(", ") : "none") : `${(t.configured_tools || []).join(", ") || "none"}${s.agent === "codex" ? "" : " (configured; not started yet)"}`;
   const pt = $("pn-tools"); pt.textContent = "";
   pt.append(el("div", null, tools), el("div", "muted small", "MCP: " + ((t.mcp_servers || []).join(", ") || "none")));
@@ -1866,7 +1866,7 @@ function renderModeControls(s) {
     for (const e of choices) es.append(effortOption(e, e));
     if (cur && !choices.includes(cur)) es.append(effortOption(cur, cur));
     es.value = cur;
-    setMeLabel($("effort-val"), { model: L.sessionModelName(s), effort: cur });
+    setMeLabel($("effort-val"), { agent: AGENT_LABEL[s.agent] || s.agent, model: L.sessionModelName(s), effort: cur });
     $("effort-chip").title = "Model: " + L.sessionModelText(s) + (cur ? " \u00b7 effort: " + cur : "");
   };
   render([]);
@@ -1927,6 +1927,33 @@ function renderTreeBar(s) {
   }
   bar.hidden = !bar.childElementCount;
 }
+// One muted line under the composer, only while something needs attention (waking, queued, error, awaiting input); empty and 0 height otherwise.
+function renderNotice(s) {
+  const sr = $("status-row"), n = globalThis.MaestroLogic.sessionNotice(s, { queuePosition: (s.runtime || {}).queue_position, waitingForParent: waitSets().pwaiting.has(s.id) });
+  sr.textContent = ""; sr.hidden = !n;
+  if (n) sr.append(el("span", "notice n-" + n.level, n.text));
+}
+// Context ring left of the send button: arc = last prompt tokens / model context window (both as the CLI reported them). No window -> no arc, tooltip only.
+const RING_R = 8, RING_C = 2 * Math.PI * RING_R;
+function renderCtxRing(s) {
+  const L = globalThis.MaestroLogic, c = L.ctxRing(s.context_tokens, s.context_window), b = $("ctx-ring");
+  const text = L.ctxText(s.context_tokens, s.context_window);
+  b.dataset.level = c.level; b.dataset.tip = text; b.setAttribute("aria-label", "Context: " + text); b.title = text;
+  b.classList.toggle("nofill", c.frac == null);
+  $("ctx-arc").setAttribute("stroke-dasharray", `${(c.frac || 0) * RING_C} ${RING_C}`);
+  if (!$("ctx-pop").hidden) $("ctx-pop").textContent = text;
+}
+(() => {
+  const b = $("ctx-ring"), pop = $("ctx-pop");
+  const hide = () => { pop.hidden = true; b.setAttribute("aria-expanded", "false"); };
+  const show = () => { pop.textContent = b.dataset.tip || ""; pop.hidden = false; b.setAttribute("aria-expanded", "true"); };
+  b.addEventListener("click", (ev) => { ev.stopPropagation(); pop.hidden ? show() : hide(); });
+  b.addEventListener("mouseenter", () => { if (window.matchMedia("(hover: hover)").matches) show(); });
+  b.addEventListener("mouseleave", () => { if (document.activeElement !== b) hide(); });
+  b.addEventListener("blur", hide);
+  document.addEventListener("click", (ev) => { if (!pop.hidden && !b.contains(ev.target)) hide(); });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") hide(); });
+})();
 function syncSend() {
   const s = state.sessions.get(state.current);
   const has = !!$("msg").value.trim() || att.chat.length > 0;

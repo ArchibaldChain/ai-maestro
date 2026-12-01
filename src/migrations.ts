@@ -228,6 +228,13 @@ END;`);
     name: "session.resolved_model (actual model reported by the CLI)",
     up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN resolved_model TEXT;`); },
   },
+  {
+    // Context window size (tokens) the CLI reported for the model (Claude result.modelUsage[model].contextWindow, Codex
+    // thread/tokenUsage/updated modelContextWindow; m0-results T). Updated every turn; NULL until a turn reported one. Never guessed.
+    version: 10,
+    name: "session.context_window (model context window reported by the CLI)",
+    up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN context_window INTEGER;`); },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

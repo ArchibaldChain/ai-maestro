@@ -107,7 +107,7 @@ export type AdapterEvent =
   /** The CLI changed its own permission mode (Claude: plan approved via ExitPlanMode switches back to default). */
   | { type: "cli_mode"; mode: string }
   /** One user turn finished. */
-  | { type: "turn_done"; usage: UsageDelta; costDeltaUsd: number; contextTokens: number | null; isError: boolean; payload: unknown; error?: unknown }
+  | { type: "turn_done"; usage: UsageDelta; costDeltaUsd: number; contextTokens: number | null; /** window size the CLI reported, null = not reported (never guessed) */ contextWindow?: number | null; isError: boolean; payload: unknown; error?: unknown }
   /** Session handle is gone (process exited / thread unloaded). crashed = died mid-turn unexpectedly. */
   | { type: "exit"; crashed: boolean; payload: unknown };
 

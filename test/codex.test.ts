@@ -90,6 +90,7 @@ test("codex worker: streams, approvals allow/deny, auto-accepts own MCP elicitat
     const v = t.store.getSession(s.id)!;
     assert.ok(v.native_id);
     assert.equal(v.context_tokens, 1050);
+    assert.equal(v.context_window, 258400); // tokenUsage.modelContextWindow
     assert.deepEqual(JSON.parse(v.total_usage!), { input_tokens: 200, output_tokens: 50, cache_read_input_tokens: 800, cache_creation_input_tokens: 0, turns: 1, est_cost_usd_list: 0 });
 
     // command approval: allow

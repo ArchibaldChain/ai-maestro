@@ -344,13 +344,30 @@ button.chip { background: none; }
 .composer-wrap::before { content: ""; position: absolute; left: 0; right: 0; top: -24px; height: 24px; pointer-events: none;
   background: linear-gradient(to bottom, transparent, var(--bg)); }
 .composer.col { width: calc(100% - 2 * var(--gut)); max-width: var(--col); padding: 16px 12px 10px 20px; }
-.status-row { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px 6px; padding-top: 7px; font-size: 12px; color: var(--faint); }
-.status-row .sep { opacity: .7; }
-.stt-running, .stt-waking { color: var(--accent); }
-.stt-awaiting_input { color: var(--warn); font-weight: 600; }
-.stt-error { color: var(--bad); font-weight: 600; }
-.agent { font-size: 11px; font-weight: 600; border-radius: 5px; padding: 1px 6px; background: var(--accent-soft); color: var(--accent); }
-.agent.codex { background: rgba(70,170,150,.16); color: #4fb3a0; }
+/* one-line notice under the composer: only rendered (not hidden) while waking / queued / error / awaiting input */
+.status-row { display: flex; justify-content: flex-end; padding-top: 7px; font-size: 12px; color: var(--faint); }
+.status-row[hidden] { display: none; }
+.status-row .n-warn { color: var(--warn); font-weight: 600; }
+.status-row .n-bad { color: var(--bad); font-weight: 600; }
+.role-tag { max-width: 30vw; overflow: hidden; text-overflow: ellipsis; }
+.role-tag[hidden] { display: none; }
+/* shield in front of the permission mode: quiet, no box */
+.comp-bar #mode-chip > .ic, .comp-bar #new-mode-chip > .ic { display: inline-block; width: 14px; height: 14px; color: var(--faint); }
+.chip .me-a { color: var(--muted); }
+/* context ring: arc = used share of the context window, no number inside */
+.ctx-wrap { position: relative; flex: none; display: inline-flex; }
+.ctx-ring { width: 34px; height: 34px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); }
+.ctx-ring:hover, .ctx-ring:focus-visible { background: var(--hover); outline: none; }
+.ctx-ring svg { transform: rotate(-90deg); }
+.ctx-ring circle { fill: none; stroke-width: 2.5; }
+.ctx-track { stroke: var(--line3); }
+.ctx-arc { stroke: currentColor; stroke-linecap: round; transition: stroke-dasharray .3s; }
+.ctx-ring[data-level=warn] { color: var(--warn); }
+.ctx-ring[data-level=bad] { color: var(--bad); }
+.ctx-ring.nofill .ctx-arc { display: none; }
+.ctx-pop { position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 30; white-space: nowrap; font-size: 12px; padding: 6px 10px; border-radius: 8px;
+  background: var(--bg); color: var(--fg2); border: 1px solid var(--line2); box-shadow: var(--shadow); pointer-events: none; }
+.ctx-pop[hidden] { display: none; }
 
 .msg-user { display: flex; justify-content: flex-end; margin: 22px 0 14px; }
 .bubble { background: var(--bubble); padding: 9px 16px; border-radius: 18px; max-width: 85%; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
@@ -576,6 +593,7 @@ body.modal { overflow: hidden; }
   .btn { min-height: 44px; }
   .ibtn.round { width: 44px; height: 44px; }
   .send { width: 44px; height: 44px; }
+  .ctx-ring { width: 44px; height: 44px; margin: 0 -9px; }
   .chip { height: 44px; }
   .comp-bar { margin-left: -8px; }
   .sess-chips .chip { max-width: 112px; padding: 0 6px; gap: 2px; }

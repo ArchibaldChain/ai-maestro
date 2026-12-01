@@ -239,6 +239,44 @@
   }
   const modelEffortLabel = (parts) => [parts.agent, parts.model || "Default", capFirst(parts.effort)].filter(Boolean).join(" \u00b7 ");
 
+  // ---- context ring (composer): tokens of the last turn's prompt vs the model's context window, both as reported by the CLI ----
+  const CTX_WARN = 0.8, CTX_CRIT = 0.95;
+  const num = (x) => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : null);
+  /**
+   * { tokens, window, frac, pct, level } for the ring. frac (0..1, clamped) / pct are null unless BOTH numbers are known
+   * (a missing window is never guessed); level is "ok" | "warn" (>= 80%) | "bad" (>= 95%) | "none" (no fraction).
+   */
+  function ctxRing(tokens, window) {
+    const t = num(tokens), w = num(window);
+    if (t == null || !w) return { tokens: t, window: w || null, frac: null, pct: null, level: "none" };
+    const r = t / w;
+    return { tokens: t, window: w, frac: Math.min(1, r), pct: Math.round(r * 100), level: r >= CTX_CRIT ? "bad" : r >= CTX_WARN ? "warn" : "ok" };
+  }
+  /** Tooltip text: "15,532 / 200,000 tokens (8%)"; without a window only the token count; without tokens a short note. `locale` is for tests. */
+  function ctxText(tokens, window, locale) {
+    const c = ctxRing(tokens, window), f = (n) => n.toLocaleString(locale);
+    if (c.tokens == null) return "Context size not reported yet";
+    if (c.frac == null) return `${f(c.tokens)} tokens in context (context window size not reported)`;
+    const pct = c.tokens > 0 && c.pct === 0 ? "<1%" : c.pct + "%";
+    return `${f(c.tokens)} / ${f(c.window)} tokens (${pct})`;
+  }
+
+  /**
+   * The one-line notice under the composer, or null (= no row). Only states the user must notice: waking, queued, error, awaiting input.
+   * Idle / dormant / running (the send button is a stop button then) / archived (own banner) show nothing. level: "info" | "warn" | "bad".
+   */
+  function sessionNotice(s, o) {
+    if (!isObj(s)) return null;
+    const opt = o || {};
+    switch (s.status) {
+      case "waking": return { text: "Waking\u2026", level: "info" };
+      case "queued": return { text: opt.queuePosition ? `Queued #${opt.queuePosition}` : "Queued", level: "info" };
+      case "error": return { text: "Error", level: "bad" };
+      case "awaiting_input": return opt.waitingForParent ? { text: "Waiting for parent", level: "info" } : { text: "Needs input", level: "warn" };
+      default: return null;
+    }
+  }
+
   // ---- image attachments (composer): which files are accepted, when and how to downscale / re-encode before upload ----
   // The server re-checks everything (magic bytes, 8 MB per image, 5 per message, 20 MB per message, 8000 px); these numbers only keep
   // phone photos small. Pure functions: the DOM / canvas part lives in app.js.
@@ -278,5 +316,5 @@
   }
   const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
 
-  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);

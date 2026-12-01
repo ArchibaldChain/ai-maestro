@@ -134,7 +134,8 @@ test("HTTP + SSE: auth, create session, stream, approval allow/deny, usage, rate
     assert.ok(view.native_id);
     assert.deepEqual(view.toolset.init_tools, ["Read", "Edit", "Write", "Bash"]);
     assert.equal(view.total_usage.turns, 3);
-    assert.equal(view.context_tokens, 1115);
+    assert.equal(view.context_tokens, 1115); // the LAST call (10+100+1000+5), not the per-turn sum (result.usage counts the call twice in the fake)
+    assert.equal(view.context_window, 200000); // result.modelUsage[model].contextWindow
 
     // event log: kinds and append-only
     const evs = await (await fetch(`${base}/api/sessions/${s.id}/events`, { headers: auth })).json();

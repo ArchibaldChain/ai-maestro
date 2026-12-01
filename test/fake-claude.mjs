@@ -161,9 +161,15 @@ async function turn(content) {
   for (const chunk of [reply.slice(0, 3), reply.slice(3)]) {
     out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: chunk } }, session_id: sessionId, parent_tool_use_id: null });
   }
-  out({ type: "assistant", message: { id: "msg_2", role: "assistant", content: [{ type: "text", text: reply }] }, parent_tool_use_id: null, session_id: sessionId });
+  // context size knobs: FAKE_CLAUDE_CTX = tokens of the last call's prompt (default 1110 = 10+100+1000), FAKE_CLAUDE_CTX_WINDOW = reported window (default 200000, "none" = not reported)
+  const ctxIn = Number(process.env.FAKE_CLAUDE_CTX || 1110);
+  const lastUsage = { input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: ctxIn - 110, output_tokens: 5 };
+  out({ type: "assistant", message: { id: "msg_2", role: "assistant", content: [{ type: "text", text: reply }], usage: lastUsage }, parent_tool_use_id: null, session_id: sessionId });
   out({ type: "rate_limit_event", rate_limit_info: { status: "allowed", rateLimitType: "five_hour", unifiedWindows: {
     five_hour: { utilization: util, status: "allowed" }, seven_day: { utilization: 0.2, status: "allowed" } } }, session_id: sessionId });
   out({ type: "result", subtype: "success", is_error: false, session_id: sessionId, num_turns: 1, result: reply, total_cost_usd: 0.001,
-    usage: { input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: 1000, output_tokens: 5 }, permission_denials: denials, terminal_reason: "completed" });
+    // like the real CLI (m0-results T.1): result.usage is summed over the turn's calls (here: the last call counted twice), iterations holds the last call
+    usage: { input_tokens: 12, cache_creation_input_tokens: 100, cache_read_input_tokens: 2 * (ctxIn - 110), output_tokens: 8, iterations: [{ ...lastUsage, type: "message" }] },
+    modelUsage: process.env.FAKE_CLAUDE_CTX_WINDOW === "none" ? {} : { [fakeModel()]: { inputTokens: 12, outputTokens: 8, contextWindow: Number(process.env.FAKE_CLAUDE_CTX_WINDOW || 200000), maxOutputTokens: 64000 } },
+    permission_denials: denials, terminal_reason: "completed" });
 }
