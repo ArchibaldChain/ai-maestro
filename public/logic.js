@@ -413,6 +413,107 @@
     if (msg.sessions && msg.sessions.length) { const rs = new Set(msg.sessions); out = out.filter((i) => !rs.has(i.session_id)); }
     return out.sort((a, b) => b.id - a.id);
   }
+  // ---- requests from sub-sessions (design §9 "From sub-sessions" dock) ----
+  // approvals = state.approvals (PendingApproval rows: sessionId, requestId, ts, question?, routing?, policy?). Pure: no DOM, no clock unless passed.
+  /** Descendants of rootId (any depth, oldest first per level). Archived sessions and everything below them are skipped; cycles cannot hang it. */
+  function descendantsOf(sessions, rootId) {
+    const list = (Array.isArray(sessions) ? sessions : []).filter((s) => isObj(s) && !s.archived_at);
+    const by = new Map(list.map((s) => [s.id, s]));
+    const kids = new Map();
+    for (const s of list) if (s.parent_session_id) { if (!kids.has(s.parent_session_id)) kids.set(s.parent_session_id, []); kids.get(s.parent_session_id).push(s); }
+    const out = [], seen = new Set([rootId]);
+    let level = [{ id: rootId, depth: 0 }];
+    while (level.length) {
+      const next = [];
+      for (const { id, depth } of level) {
+        for (const k of (kids.get(id) || []).sort(byCreated)) {
+          if (seen.has(k.id)) continue;
+          seen.add(k.id); out.push({ s: k, depth: depth + 1, via: depth >= 1 && by.get(id) ? by.get(id).name : null }); next.push({ id: k.id, depth: depth + 1 });
+        }
+      }
+      level = next;
+    }
+    return out;
+  }
+  const waitingForParent = (a) => !!(a && a.routing && a.routing.state === "waiting");
+  /**
+   * Pending requests (approvals and ask_user questions) of every descendant of rootId, oldest first (ts, then ids).
+   * Own requests of rootId are not included (they are cards in its transcript). Row: { key, sessionId, requestId, approval, session, depth, via,
+   * question, risk, waitingParent }. Requests of archived or unknown sessions are skipped.
+   */
+  function subRequests(sessions, approvals, rootId) {
+    const d = new Map(descendantsOf(sessions, rootId).map((x) => [x.s.id, x]));
+    const out = [];
+    for (const a of Array.isArray(approvals) ? approvals : []) {
+      const x = isObj(a) && d.get(a.sessionId);
+      if (!x) continue;
+      out.push({ key: a.sessionId + "/" + a.requestId, sessionId: a.sessionId, requestId: a.requestId, approval: a, session: x.s, depth: x.depth, via: x.via,
+        question: !!a.question, risk: (a.policy && a.policy.risk) || null, waitingParent: waitingForParent(a) });
+    }
+    return out.sort((p, q) => (str(p.approval.ts) > str(q.approval.ts) ? 1 : str(p.approval.ts) < str(q.approval.ts) ? -1 : p.key > q.key ? 1 : p.key < q.key ? -1 : 0));
+  }
+  /** Which requests the dock lists: the oldest `max` (default 5), or all when `expanded`. */
+  function dockWindow(reqs, max, expanded) {
+    const list = Array.isArray(reqs) ? reqs : [], n = max == null ? 5 : max;
+    const shown = expanded || list.length <= n ? list : list.slice(0, n);
+    return { shown, hidden: list.length - shown.length, total: list.length };
+  }
+  /** Counts: needs = waiting for the user, parent = only waiting for the parent session (may still escalate), high = high-risk ones for the user. */
+  function dockCounts(reqs) {
+    const list = Array.isArray(reqs) ? reqs : [];
+    const parent = list.filter((r) => r.waitingParent).length;
+    return { total: list.length, needs: list.length - parent, parent, high: list.filter((r) => !r.waitingParent && r.risk === "high").length };
+  }
+  /** Bar text: "3 requests from sub-sessions" (+ " · 1 waiting for parent"). */
+  function dockSummary(reqs) {
+    const c = dockCounts(reqs);
+    return `${c.total} request${c.total === 1 ? "" : "s"} from sub-sessions` + (c.parent ? ` \u00b7 ${c.parent} waiting for parent` : "");
+  }
+  /** Seconds until the routed request's parent window ends (0 when over or unknown). */
+  function routeLeft(routing, nowMs) {
+    const t = routing ? Date.parse(str(routing.deadline)) : NaN;
+    return Number.isFinite(t) ? Math.max(0, Math.ceil((t - (nowMs == null ? Date.now() : nowMs)) / 1000)) : 0;
+  }
+  /** Muted line of a request routed to the parent. `pageId` = the session whose page shows it ("this session" when it is the parent). */
+  function routeLine(routing, pageId, nowMs) {
+    if (!routing) return "";
+    const self = !!routing.parentId && routing.parentId === pageId, name = str(routing.parentName) || "the parent session";
+    if (routing.state === "waiting") return `Waiting for ${self ? "this session" : name}\u2019s decision (${routeLeft(routing, nowMs)}s left) \u2013 you can decide now`;
+    return `${self ? "This session" : name} did not answer${routing.reason ? " (" + routing.reason + ")" : ""}: your decision is needed`;
+  }
+  /** Origin of a request for its header: { name, agent, label } where label is role / interactive / branch ("worker", "reviewer \u00b7 fix-x"). */
+  function requestOrigin(s) {
+    const o = isObj(s) ? s : {};
+    const wr = o.worker_role || (isObj(o.toolset) && o.toolset.worker_role) || "worker";
+    const parts = o.role === "worker" ? [wr, o.interactive ? "interactive" : "", str(o.branch).replace(/^maestro\//, "")] : [o.role === "maestro" ? "maestro" : "chat"];
+    return { name: str(o.name), agent: o.agent === "codex" ? "codex" : "claude", label: parts.filter(Boolean).join(" \u00b7 ") };
+  }
+  /** Nearest ancestor of `id` that is still listed and not archived (null for a root). */
+  function nearestAncestor(sessions, id) {
+    const by = new Map((Array.isArray(sessions) ? sessions : []).filter(isObj).map((s) => [s.id, s]));
+    const seen = new Set([id]);
+    let cur = by.get(id);
+    while (cur && cur.parent_session_id && !seen.has(cur.parent_session_id)) {
+      seen.add(cur.parent_session_id);
+      cur = by.get(cur.parent_session_id);
+      if (cur && !cur.archived_at) return cur;
+    }
+    return null;
+  }
+  /** Page that shows an open inbox item: the nearest ancestor's (its dock holds the card) for an open request of a sub-session, else the item's own session. */
+  function inboxPage(sessions, it) {
+    if (!isObj(it) || !it.session_id) return null;
+    const open = it.status === "open" && it.request_id && (it.kind === "approvals" || it.kind === "questions");
+    const anc = open ? nearestAncestor(sessions, it.session_id) : null;
+    return { page: anc ? anc.id : it.session_id, owner: it.session_id, inDock: !!anc };
+  }
+  /** Number of requests that wait for the user (each pending request once; routed-to-parent ones do not count). Basis of the tab title and the "Needs input" badge. */
+  function needsCount(approvals) {
+    const seen = new Set();
+    for (const a of Array.isArray(approvals) ? approvals : []) if (isObj(a) && !waitingForParent(a)) seen.add(a.sessionId + "/" + a.requestId);
+    return seen.size;
+  }
+
   /** The browser notification (Web Notification API) is for things that need the user: approvals, questions and failures. */
   const inboxWantsPopup = (it) => !!it && (it.kind === "approvals" || it.kind === "questions" || it.kind === "failed");
   /** Compact "Needs you" list for the home page overview. */
@@ -429,5 +530,5 @@
     return new Date(t).toISOString().slice(0, 10);
   }
 
-  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime };
+  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime, descendantsOf, subRequests, dockWindow, dockCounts, dockSummary, routeLeft, routeLine, requestOrigin, nearestAncestor, inboxPage, needsCount };
 })(globalThis);

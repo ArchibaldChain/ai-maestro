@@ -344,3 +344,103 @@ test("inbox: browser popups only for things that need the user; relative time", 
   assert.equal(L.relTime("2026-10-01T12:00:00Z", now), "2026-10-01");
   assert.equal(L.relTime("garbage", now), "");
 });
+
+// ---- requests from sub-sessions (dock) ----
+const AP = (sessionId: string, requestId: string, ts: string, o: any = {}) => ({ sessionId, requestId, toolName: "Bash", input: {}, ts, ...o });
+const FAM = [S("root", { created_at: "1" }), S("a", { parent_session_id: "root", created_at: "2" }), S("b", { parent_session_id: "root", created_at: "3" }),
+  S("a1", { parent_session_id: "a", created_at: "4" }), S("other", { created_at: "5" }), S("gone", { parent_session_id: "root", created_at: "6", archived_at: "x" }),
+  S("gone1", { parent_session_id: "gone", created_at: "7" })];
+
+test("descendantsOf: any depth, archived subtrees and cycles excluded", () => {
+  const d = L.descendantsOf(FAM, "root");
+  assert.deepEqual(d.map((x: any) => x.s.id), ["a", "b", "a1"]);
+  assert.equal(d.find((x: any) => x.s.id === "a1").depth, 2);
+  assert.equal(d.find((x: any) => x.s.id === "a1").via, "a");
+  assert.equal(d.find((x: any) => x.s.id === "a").via, null);
+  const cyc = [S("x", { parent_session_id: "y" }), S("y", { parent_session_id: "x" })];
+  assert.deepEqual(L.descendantsOf(cyc, "x").map((q: any) => q.s.id), ["y"]);
+  assert.deepEqual(L.descendantsOf(null, "x"), []);
+});
+
+test("subRequests: descendants only, oldest first, own and archived requests skipped", () => {
+  const ap = [AP("a1", "r3", "2026-01-01T00:00:03Z"), AP("root", "own", "2026-01-01T00:00:00Z"), AP("b", "r1", "2026-01-01T00:00:01Z", { policy: { risk: "high" } }),
+    AP("other", "x", "2026-01-01T00:00:00Z"), AP("gone1", "g", "2026-01-01T00:00:00Z"), AP("a", "r2", "2026-01-01T00:00:02Z", { question: { items: [] }, routing: { state: "waiting" } }),
+    AP("unknown", "u", "2026-01-01T00:00:00Z")];
+  const r = L.subRequests(FAM, ap, "root");
+  assert.deepEqual(r.map((x: any) => x.key), ["b/r1", "a/r2", "a1/r3"]);
+  assert.equal(r[0].risk, "high");
+  assert.equal(r[1].question, true);
+  assert.equal(r[1].waitingParent, true);
+  assert.equal(r[2].depth, 2);
+  assert.deepEqual(L.subRequests(FAM, ap, "a").map((x: any) => x.key), ["a1/r3"]);
+  assert.deepEqual(L.subRequests(FAM, ap, "b"), []);
+  assert.deepEqual(L.subRequests(FAM, null, "root"), []);
+});
+
+test("subRequests: same timestamp falls back to a stable id order", () => {
+  const ap = [AP("b", "z", "t"), AP("a", "y", "t"), AP("a", "x", "t")];
+  assert.deepEqual(L.subRequests(FAM, ap, "root").map((x: any) => x.key), ["a/x", "a/y", "b/z"]);
+});
+
+test("dockWindow shows the oldest N and counts the rest", () => {
+  const reqs = Array.from({ length: 8 }, (_, i) => ({ key: "k" + i }));
+  assert.equal(L.dockWindow(reqs, 5, false).shown.length, 5);
+  assert.equal(L.dockWindow(reqs, 5, false).hidden, 3);
+  assert.equal(L.dockWindow(reqs, 5, false).shown[0].key, "k0");
+  assert.equal(L.dockWindow(reqs, 5, true).hidden, 0);
+  assert.equal(L.dockWindow(reqs.slice(0, 5), 5, false).hidden, 0);
+  assert.equal(L.dockWindow(undefined).total, 0);
+});
+
+test("dockCounts and dockSummary separate user decisions from waiting-for-parent", () => {
+  const r = [{ waitingParent: false, risk: "high" }, { waitingParent: true, risk: "medium" }, { waitingParent: false, risk: null }];
+  assert.deepEqual(L.dockCounts(r), { total: 3, needs: 2, parent: 1, high: 1 });
+  assert.equal(L.dockSummary(r), "3 requests from sub-sessions · 1 waiting for parent");
+  assert.equal(L.dockSummary([r[0]]), "1 request from sub-sessions");
+});
+
+test("routeLeft / routeLine", () => {
+  const rt = { parentId: "p", parentName: "Boss", state: "waiting", deadline: new Date(10_000).toISOString() };
+  assert.equal(L.routeLeft(rt, 2500), 8);
+  assert.equal(L.routeLeft(rt, 20_000), 0);
+  assert.equal(L.routeLeft(null), 0);
+  assert.equal(L.routeLine(rt, "other", 2500), "Waiting for Boss’s decision (8s left) – you can decide now");
+  assert.match(L.routeLine(rt, "p", 2500), /^Waiting for this session’s decision/);
+  assert.equal(L.routeLine({ ...rt, state: "escalated", reason: "timed out" }, "x"), "Boss did not answer (timed out): your decision is needed");
+  assert.equal(L.routeLine(null, "x"), "");
+});
+
+test("requestOrigin: name, agent tag and role / branch", () => {
+  assert.deepEqual(L.requestOrigin(S("w", { role: "worker", agent: "codex", worker_role: "reviewer", branch: "maestro/fix-x", interactive: 1 })), { name: "w", agent: "codex", label: "reviewer · interactive · fix-x" });
+  assert.equal(L.requestOrigin(S("w", { role: "worker", toolset: { worker_role: "tester" } })).label, "tester");
+  assert.equal(L.requestOrigin(S("c", { role: "chat" })).label, "chat");
+  assert.equal(L.requestOrigin(null).agent, "claude");
+});
+
+test("nearestAncestor skips archived ancestors; roots have none", () => {
+  assert.equal(L.nearestAncestor(FAM, "a1").id, "a");
+  assert.equal(L.nearestAncestor(FAM, "a").id, "root");
+  assert.equal(L.nearestAncestor(FAM, "root"), null);
+  assert.equal(L.nearestAncestor(FAM, "gone1").id, "root");
+  assert.equal(L.nearestAncestor([S("x", { parent_session_id: "y" }), S("y", { parent_session_id: "x" })], "x").id, "y");
+});
+
+test("inboxPage: open request of a sub-session goes to the parent, everything else to its own session", () => {
+  const it = { kind: "approvals", status: "open", request_id: "r", session_id: "a1" };
+  assert.deepEqual(L.inboxPage(FAM, it), { page: "a", owner: "a1", inDock: true });
+  assert.deepEqual(L.inboxPage(FAM, { ...it, kind: "questions" }), { page: "a", owner: "a1", inDock: true });
+  assert.equal(L.inboxPage(FAM, { ...it, session_id: "root" }).inDock, false);
+  assert.equal(L.inboxPage(FAM, { ...it, status: "resolved" }).page, "a1");
+  assert.equal(L.inboxPage(FAM, { ...it, kind: "finished" }).page, "a1");
+  assert.equal(L.inboxPage(FAM, { ...it, request_id: null }).page, "a1");
+  assert.equal(L.inboxPage(FAM, {}), null);
+});
+
+test("needsCount counts every pending request once and ignores those only waiting for the parent (no dock double count)", () => {
+  const ap = [AP("a", "1", "t"), AP("a", "1", "t"), AP("a1", "2", "t"), AP("b", "3", "t", { routing: { state: "waiting" } }), AP("b", "4", "t", { routing: { state: "escalated" } })];
+  assert.equal(L.needsCount(ap), 3);
+  // the same requests show in the dock of every ancestor, but the tab title stays based on needsCount
+  assert.equal(L.subRequests(FAM, ap, "root").length + L.subRequests(FAM, ap, "a").length > L.needsCount(ap), true);
+  assert.equal(L.inboxTitleCount(L.needsCount(ap), []), 3);
+  assert.equal(L.needsCount(null), 0);
+});
