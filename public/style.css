@@ -66,7 +66,8 @@ a { color: inherit; }
   border-radius: 8px; color: var(--muted); transition: background .15s, color .15s; }
 .ibtn:hover { background: var(--hover); color: var(--fg); }
 .ibtn[aria-pressed=true] { color: var(--fg); background: var(--active); }
-.ibtn.round { border: 1px solid var(--line2); border-radius: 50%; width: 32px; height: 32px; }
+.ibtn.round { border: 0; background: none; border-radius: 50%; width: 32px; height: 32px; }
+.ibtn.round:hover, .ibtn.round:focus-visible { background: var(--hover); }
 
 /* ---- app shell ---- */
 .app { display: flex; height: 100%; }
