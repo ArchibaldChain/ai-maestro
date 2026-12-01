@@ -293,3 +293,54 @@ test("Maestro session is not a project group; its children stay roots in their o
   assert.deepEqual(L.archivedTree([{ ...m, archived_at: "2026-01-02" }, { ...c1, archived_at: "2026-01-02" }]).map((x: any) => x.name), ["real"]);
   assert.equal(L.buildTree(list, new Set(), new Set()).some((x: any) => x.name === "_maestro"), true); // buildTree itself is unfiltered
 });
+
+// ---- in-app inbox helpers ----
+const IT = (id: number, o: any = {}) => ({ id, created_at: "2026-12-01T10:00:00Z", kind: "approvals", session_id: "s" + id, status: "open", read_at: null, ...o });
+
+test("inbox: unread badge counts unread open + unread informational, never resolved or read items", () => {
+  const items = [IT(1), IT(2, { kind: "questions" }), IT(3, { kind: "finished", status: "info" }), IT(4, { status: "resolved" }), IT(5, { kind: "finished", status: "info", read_at: "x" }), IT(6, { read_at: "x" })];
+  assert.equal(L.inboxBadge(items), 3);
+  assert.equal(L.inboxBadge(null), 0);
+});
+
+test("inbox: groups put open approvals/questions under 'Needs you', the rest as recent activity, newest first; kind filter", () => {
+  const items = [IT(1), IT(5, { kind: "finished", status: "info" }), IT(3, { kind: "questions" }), IT(4, { status: "resolved" }), IT(2, { kind: "failed", status: "info" })];
+  const g = L.inboxGroups(items);
+  assert.deepEqual(g.needs.map((i: any) => i.id), [3, 1]);
+  assert.deepEqual(g.recent.map((i: any) => i.id), [5, 4, 2]);
+  const f = L.inboxGroups(items, new Set(["failed", "questions"]));
+  assert.deepEqual(f.needs.map((i: any) => i.id), [3]);
+  assert.deepEqual(f.recent.map((i: any) => i.id), [2]);
+  assert.deepEqual(L.inboxGroups(items, []).needs.length, 2);
+  assert.deepEqual(L.inboxOverview([IT(1), IT(2), IT(3), IT(4), IT(5), IT(6), IT(7, { status: "resolved" })], 5).map((i: any) => i.id), [6, 5, 4, 3, 2]);
+});
+
+test("inbox: tab title count = waiting approvals + unread failed items", () => {
+  const items = [IT(1, { kind: "failed", status: "info" }), IT(2, { kind: "failed", status: "info", read_at: "x" }), IT(3, { kind: "finished", status: "info" }), IT(4)];
+  assert.equal(L.inboxTitleCount(2, items), 3);
+  assert.equal(L.inboxTitleCount(0, []), 0);
+});
+
+test("inbox: SSE messages upsert, resolve, remove by id and by deleted session", () => {
+  let items = [IT(1), IT(2)];
+  items = L.inboxApply(items, { type: "new", items: [IT(3)] });
+  assert.deepEqual(items.map((i: any) => i.id), [3, 2, 1]);
+  items = L.inboxApply(items, { type: "resolved", items: [IT(1, { status: "resolved" })] });
+  assert.equal(items.find((i: any) => i.id === 1).status, "resolved");
+  items = L.inboxApply(items, { type: "removed", removed: [2] });
+  assert.deepEqual(items.map((i: any) => i.id), [3, 1]);
+  items = L.inboxApply(items, { type: "removed", sessions: ["s3"] });
+  assert.deepEqual(items.map((i: any) => i.id), [1]);
+});
+
+test("inbox: browser popups only for things that need the user; relative time", () => {
+  assert.ok(L.inboxWantsPopup(IT(1)) && L.inboxWantsPopup(IT(1, { kind: "questions" })) && L.inboxWantsPopup(IT(1, { kind: "failed" })));
+  assert.ok(!L.inboxWantsPopup(IT(1, { kind: "finished" })) && !L.inboxWantsPopup(IT(1, { kind: "quota" })));
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  assert.equal(L.relTime("2026-12-01T11:59:50Z", now), "now");
+  assert.equal(L.relTime("2026-12-01T11:55:00Z", now), "5m");
+  assert.equal(L.relTime("2026-12-01T09:00:00Z", now), "3h");
+  assert.equal(L.relTime("2026-11-29T12:00:00Z", now), "2d");
+  assert.equal(L.relTime("2026-10-01T12:00:00Z", now), "2026-10-01");
+  assert.equal(L.relTime("garbage", now), "");
+});

@@ -371,5 +371,63 @@
   }
   const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
 
-  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+
+  // ---- in-app inbox (design §8.6): items are rows of GET /api/inbox { id, created_at, kind, session_id, session_name, project, agent, summary,
+  // risk, category, request_id, status: open|resolved|info, resolved_at, read_at, count }, newest first ----
+  const INBOX_KINDS = [
+    { id: "approvals", label: "Approvals", icon: "shield" },
+    { id: "questions", label: "Questions", icon: "info" },
+    { id: "finished", label: "Finished", icon: "check" },
+    { id: "failed", label: "Failed", icon: "bolt" },
+    { id: "quota", label: "Usage", icon: "bell" },
+  ];
+  const inboxKind = (k) => INBOX_KINDS.find((x) => x.id === k) || { id: str(k), label: str(k) || "Other", icon: "bell" };
+  /** Approvals and questions that still wait for the user. */
+  const inboxNeedsYou = (it) => !!it && it.status === "open" && (it.kind === "approvals" || it.kind === "questions");
+  /** Unread = not read and not resolved (open or informational). */
+  const inboxUnread = (it) => !!it && !it.read_at && it.status !== "resolved";
+  /** Sidebar badge: unread open + unread informational. */
+  const inboxBadge = (items) => (Array.isArray(items) ? items.filter(inboxUnread).length : 0);
+  /**
+   * Browser tab count: sessions waiting for an approval/answer are already in `approvalsWaiting` (state.approvals, the same requests
+   * as the open inbox items); on top come unread failed/blocked/errored items, which also need the user.
+   */
+  const inboxTitleCount = (approvalsWaiting, items) => Math.max(0, approvalsWaiting | 0) + (Array.isArray(items) ? items.filter((i) => i.kind === "failed" && inboxUnread(i)).length : 0);
+  /** { needs, recent }: "Needs you" (open approvals/questions) first, everything else as recent activity; both newest first. `kinds` = set/array of kind ids to keep (empty = all). */
+  function inboxGroups(items, kinds) {
+    const want = kinds && (kinds.size != null ? kinds.size : kinds.length) ? new Set(kinds) : null;
+    const list = (Array.isArray(items) ? items : []).filter((i) => !want || want.has(i.kind)).sort((a, b) => b.id - a.id);
+    return { needs: list.filter(inboxNeedsYou), recent: list.filter((i) => !inboxNeedsYou(i)) };
+  }
+  /** Apply one SSE "inbox" message ({ type, items, removed, sessions }) to the item list; returns a new array, newest first. */
+  function inboxApply(items, msg) {
+    let out = Array.isArray(items) ? items.slice() : [];
+    if (!msg) return out;
+    const up = new Map((msg.items || []).map((i) => [i.id, i]));
+    if (up.size) {
+      out = out.map((i) => (up.has(i.id) ? up.get(i.id) : i));
+      const have = new Set(out.map((i) => i.id));
+      for (const [id, i] of up) if (!have.has(id)) out.push(i);
+    }
+    if (msg.removed && msg.removed.length) { const rm = new Set(msg.removed); out = out.filter((i) => !rm.has(i.id)); }
+    if (msg.sessions && msg.sessions.length) { const rs = new Set(msg.sessions); out = out.filter((i) => !rs.has(i.session_id)); }
+    return out.sort((a, b) => b.id - a.id);
+  }
+  /** The browser notification (Web Notification API) is for things that need the user: approvals, questions and failures. */
+  const inboxWantsPopup = (it) => !!it && (it.kind === "approvals" || it.kind === "questions" || it.kind === "failed");
+  /** Compact "Needs you" list for the home page overview. */
+  const inboxOverview = (items, max) => inboxGroups(items).needs.slice(0, max == null ? 5 : max);
+  /** "now", "5m", "3h", "2d", else a short date. */
+  function relTime(iso, nowMs) {
+    const t = Date.parse(str(iso));
+    if (!Number.isFinite(t)) return "";
+    const d = Math.max(0, ((nowMs == null ? Date.now() : nowMs) - t) / 1000);
+    if (d < 45) return "now";
+    if (d < 3600) return Math.round(d / 60) + "m";
+    if (d < 86400) return Math.round(d / 3600) + "h";
+    if (d < 7 * 86400) return Math.round(d / 86400) + "d";
+    return new Date(t).toISOString().slice(0, 10);
+  }
+
+  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime };
 })(globalThis);

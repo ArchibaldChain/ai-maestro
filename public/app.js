@@ -809,7 +809,8 @@ function createConversation(root, opts) {
 
 // ==== 4. App ====
 
-const state = { sessions: new Map(), agents: {}, approvals: [], quota: {}, current: null, lastSeq: 0, es: null, loading: false, buf: [], view: null };
+const state = { sessions: new Map(), agents: {}, approvals: [], quota: {}, current: null, lastSeq: 0, es: null, loading: false, buf: [], view: null,
+  inbox: [], inboxCounts: { unread: 0, needs: 0, total: 0 }, inboxKinds: new Set(), focusReq: null };
 const AGENT_LABEL = { claude: "Claude", codex: "Codex" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", waking: "Waking", idle: "Idle", awaiting_input: "Needs input", dormant: "Dormant", error: "Error", archived: "Archived" };
 const store = {
@@ -985,10 +986,10 @@ document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !$("lb
 function show(view) {
   state.view = view;
   setTimeout(() => { try { renderQuotaBanner(); } catch {} }, 0);
-  for (const v of ["login", "home", "chat"]) $(v).hidden = v !== view;
+  for (const v of ["login", "home", "chat", "inbox"]) $(v).hidden = v !== view;
   document.body.classList.toggle("anon", view === "login");
   document.body.classList.toggle("in-chat", view === "chat");
-  if (view !== "chat") { $("title").textContent = view === "home" ? "New session" : "Maestro"; setPanel(false, true); }
+  if (view !== "chat") { $("title").textContent = view === "home" ? "New session" : view === "inbox" ? "Inbox" : "Maestro"; setPanel(false, true); }
   $("panel-toggle").hidden = view !== "chat";
   $("title-btn").classList.toggle("static", view !== "chat");
 }
@@ -1164,7 +1165,7 @@ function sessionActions(s) {
     arch ? [] : [s.role === "chat" && s.agent !== "codex" && { label: s.dev_mode ? "Disable dev mode" : "Enable dev mode", run: () => toggleDev(s.id) },
       { label: live ? "Stop process (sub-sessions keep running)" : "Stop process", run: () => stopSession(s.id) },
       live && { label: `Stop with ${live} sub-session${live === 1 ? "" : "s"}`, danger: true, run: () => stopSession(s.id, true) }],
-    [{ label: s.notify_muted ? "Unmute Slack notifications" : "Mute Slack notifications", desc: "Per session; the Notifications dialog in the sidebar sets the rest", run: () => muteSession(s.id, !s.notify_muted) }],
+    [{ label: s.notify_muted ? "Unmute Slack notifications" : "Mute Slack notifications", desc: "Slack only: this session still shows up in the Inbox", run: () => muteSession(s.id, !s.notify_muted) }],
     [arch ? { label: "Unarchive", run: () => unarchiveSession(s.id) } : { label: "Archive", run: () => archiveDialog(s.id) },
       { label: "Delete", danger: true, disabled: selfLive || live > 0, desc: selfLive || live > 0 ? "Stop it first (it or a sub-session is running)" : "", run: () => deleteDialog(s.id) }],
   ];
@@ -1181,35 +1182,187 @@ async function muteSession(id, muted) {
   } catch (e) { toast(e.message); }
 }
 
-// ---- Notifications (Slack, outbound only): status, event kinds, test message ----
-async function notifyDialog() {
-  let info;
-  try { info = await api("GET", "/api/notify"); } catch (e) { toast(e.message); return; }
-  const body = el("div");
-  const on = info.configured;
-  body.append(para(on ? `Slack is on: ${info.mode === "webhook" ? "incoming webhook (one post per event, no threads)" : `channel ${info.channel}, one thread per session`}. ${info.link ? "Messages link back to the session." : "No links (set MAESTRO_PUBLIC_URL)."} ${info.detail ? "Command/path detail is ON." : "Summaries only, no commands or file content."}` : `Slack is off: ${info.status}. See docs/slack-setup.md.`));
-  if (info.problem) body.append(para(info.problem, "warn"));
-  const boxes = {};
-  const list = el("div");
-  for (const k of Object.keys(info.labels || {})) {
-    const lab = el("label", "fld"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !!info.kinds[k]; cb.disabled = !on;
-    cb.style.cssText = "width:auto;margin:0 8px 0 0"; boxes[k] = cb; lab.append(cb, document.createTextNode(info.labels[k])); list.append(lab);
+// ---- Inbox (in-app notifications, design §8.6): approvals, questions, reports, errors, usage limits; Slack is an optional extra ----
+const IB = MaestroLogic;
+async function loadInbox() {
+  try {
+    const r = await api("GET", "/api/inbox?limit=200");
+    state.inbox = r.items; state.inboxCounts = r.counts;
+    renderInboxAll();
+  } catch {}
+}
+function onInboxMessage(msg) {
+  state.inbox = IB.inboxApply(state.inbox, msg);
+  if (msg.counts) state.inboxCounts = msg.counts;
+  if (msg.type === "new") for (const it of msg.items || []) browserPopup(it);
+  renderInboxAll();
+}
+function renderInboxAll() {
+  renderInboxBadge(); renderAwaiting();
+  if (state.view === "inbox") renderInbox();
+  if (state.view === "home") renderHomeNeeds();
+}
+function renderInboxBadge() {
+  const b = $("inbox-badge"), n = state.inboxCounts.unread;
+  b.textContent = ""; b.hidden = n <= 0;
+  if (n > 0) { b.append(el("span", "sb-count nav-badge", n > 99 ? "99+" : String(n))); }
+  $("nav-notify").title = n > 0 ? `Inbox: ${n} unread` : "Inbox: approvals, questions and results that need you";
+  if (state.view === "inbox") $("nav-notify").setAttribute("aria-current", "page"); else $("nav-notify").removeAttribute("aria-current");
+}
+async function inboxMarkRead(ids) {
+  const fresh = state.inbox.filter((x) => ids.includes(x.id) && !x.read_at);
+  if (!fresh.length) return;
+  const now = new Date().toISOString(), set = new Set(fresh.map((x) => x.id));
+  state.inboxCounts = { ...state.inboxCounts, unread: Math.max(0, state.inboxCounts.unread - fresh.filter(IB.inboxUnread).length) };
+  state.inbox = state.inbox.map((x) => (set.has(x.id) ? { ...x, read_at: now } : x));
+  renderInboxAll();
+  try { const r = await api("POST", "/api/inbox/read", { ids: [...set] }); state.inboxCounts = r.counts; renderInboxAll(); } catch (e) { toast(e.message); loadInbox(); }
+}
+/** Open the session of an item; for an open approval/question the card is scrolled into view once the session is shown. */
+function openInboxItem(it) {
+  inboxMarkRead([it.id]);
+  if (!it.session_id) return;
+  if (!state.sessions.has(it.session_id)) { toast("That session no longer exists"); return; }
+  state.focusReq = it.status === "open" && it.request_id ? { sid: it.session_id, req: it.request_id, tries: 0 } : null;
+  if (isNarrow()) setDrawer(false);
+  if (location.hash === "#s=" + it.session_id && state.view === "chat") focusRequest();
+  else location.hash = "s=" + it.session_id;
+}
+function focusRequest() {
+  const f = state.focusReq;
+  if (!f || state.current !== f.sid || state.view !== "chat") return;
+  const card = [...document.querySelectorAll(".approval")].find((c) => c.dataset.req === f.req);
+  if (card) { state.focusReq = null; card.scrollIntoView({ block: "center", behavior: "smooth" }); card.classList.add("ib-flash"); setTimeout(() => card.classList.remove("ib-flash"), 2200); return; }
+  if (++f.tries < 12) setTimeout(focusRequest, 150); else state.focusReq = null;
+}
+
+function inboxRow(it) {
+  const k = IB.inboxKind(it.kind), resolved = it.status === "resolved";
+  const row = el("button", "ib-row" + (resolved ? " resolved" : "") + (IB.inboxUnread(it) ? " unread" : "") + (IB.inboxNeedsYou(it) ? " needs" : "")); row.type = "button";
+  row.dataset.id = String(it.id); row.dataset.kind = it.kind;
+  const ic = el("span", "ib-ic k-" + it.kind); ic.append(icon(k.icon));
+  const main = el("span", "ib-main");
+  const top = el("span", "ib-top");
+  top.append(el("span", "ib-sess", it.session_name || (it.kind === "quota" ? "Usage limits" : "Maestro")));
+  if (it.project) top.append(el("span", "ib-proj", it.project));
+  if (it.agent) top.append(el("span", "ib-agent", AGENT_LABEL[it.agent] || it.agent));
+  if (it.risk && it.kind === "approvals") top.append(el("span", "risk-badge " + it.risk, ({ low: "Low risk", medium: "Medium risk", high: "High risk" })[it.risk] || it.risk));
+  main.append(top, el("span", "ib-sum", it.summary));
+  const meta = el("span", "ib-meta");
+  meta.append(el("span", "ib-time", IB.relTime(it.created_at)));
+  if (resolved) meta.append(el("span", "ib-state", "Resolved"));
+  else if (IB.inboxUnread(it)) meta.append(el("span", "ib-dot"));
+  row.append(ic, main, meta);
+  row.title = new Date(it.created_at).toLocaleString() + (resolved && it.resolved_at ? ` (resolved ${new Date(it.resolved_at).toLocaleString()})` : "");
+  row.onclick = () => openInboxItem(it);
+  return row;
+}
+function renderInbox() {
+  const chips = $("ib-chips"); chips.textContent = "";
+  const all = el("button", "ib-chip" + (state.inboxKinds.size ? "" : " on"), "All"); all.type = "button"; all.setAttribute("aria-pressed", String(!state.inboxKinds.size));
+  all.onclick = () => { state.inboxKinds.clear(); renderInbox(); };
+  chips.append(all);
+  for (const k of IB.INBOX_KINDS) {
+    const on = state.inboxKinds.has(k.id), b = el("button", "ib-chip" + (on ? " on" : ""), k.label); b.type = "button"; b.setAttribute("aria-pressed", String(on));
+    b.onclick = () => { if (on) state.inboxKinds.delete(k.id); else state.inboxKinds.add(k.id); renderInbox(); };
+    chips.append(b);
   }
-  body.append(list);
+  const g = IB.inboxGroups(state.inbox, state.inboxKinds), list = $("ib-list"); list.textContent = "";
+  const section = (title, items, cls) => {
+    const h = el("h2", "ib-gh " + cls); h.append(el("span", null, title), el("span", "ib-gn", String(items.length))); list.append(h);
+    const box = el("div", "ib-group"); for (const it of items) box.append(inboxRow(it)); list.append(box);
+  };
+  if (g.needs.length) section("Needs you", g.needs, "needs");
+  if (g.recent.length) section(g.needs.length ? "Recent activity" : "Recent activity", g.recent, "recent");
+  if (!g.needs.length && !g.recent.length) list.append(el("p", "ib-empty", state.inbox.length ? "Nothing matches this filter." : "Nothing needs you right now. Approval requests, questions and results from your sessions show up here."));
+  $("ib-readall").disabled = !state.inboxCounts.unread;
+  $("ib-clear").disabled = !state.inbox.some((i) => i.status === "resolved" || (i.status === "info" && i.read_at));
+}
+function showInbox() {
+  state.current = null; closeMenu(); show("inbox"); renderSessions(); renderInboxBadge(); renderInbox(); renderInboxSettings();
+  loadInbox();
+}
+$("ib-readall").onclick = async () => {
+  try { const r = await api("POST", "/api/inbox/read", { all: true }); state.inboxCounts = r.counts; const now = new Date().toISOString(); state.inbox = state.inbox.map((x) => (x.read_at ? x : { ...x, read_at: now })); renderInboxAll(); }
+  catch (e) { toast(e.message); }
+};
+$("ib-clear").onclick = async () => {
+  try { await api("POST", "/api/inbox/clear", {}); await loadInbox(); toast("Cleared resolved and read items"); }
+  catch (e) { toast(e.message); }
+};
+setInterval(() => { if (state.view === "inbox" && !document.hidden) renderInbox(); }, 60_000); // relative times
+
+// Home page overview: the open approvals/questions (max 5) under the new-session form.
+function renderHomeNeeds() {
+  const box = $("home-needs"), items = IB.inboxOverview(state.inbox, 5);
+  box.hidden = !items.length; box.textContent = "";
+  if (!items.length) return;
+  const h = el("h2", "ib-gh needs"); h.append(el("span", null, "Needs you"), el("span", "ib-gn", String(state.inboxCounts.needs)));
+  box.append(h);
+  for (const it of items) box.append(inboxRow(it));
+  if (state.inboxCounts.needs > items.length) { const more = el("button", "ib-more", `Show all in the Inbox (${state.inboxCounts.needs})`); more.type = "button"; more.onclick = () => { location.hash = "inbox"; }; box.append(more); }
+}
+
+// Browser notifications (Web Notification API): opt-in, only in a secure context, only while the page is hidden.
+const browserNotifyOn = () => store.get("browserNotify") === "1" && window.isSecureContext && "Notification" in window && Notification.permission === "granted";
+function browserPopup(it) {
+  try {
+    if (!document.hidden || !browserNotifyOn() || !IB.inboxWantsPopup(it)) return;
+    const n = new Notification(`${it.session_name || "Maestro"} · ${IB.inboxKind(it.kind).label}`, { body: it.summary, tag: "maestro-inbox-" + it.id });
+    n.onclick = () => { window.focus(); openInboxItem(it); n.close(); };
+  } catch {}
+}
+function renderInboxSettings() {
+  const box = $("ib-browser"); box.textContent = "";
+  box.append(el("h3", null, "Browser notifications"));
+  if (!window.isSecureContext) {
+    box.append(para("Not available on this address. Browsers only allow notifications on a secure context: https, or localhost. Plain http over Tailscale (http://100.x.x.x:7777) is not one. Open Maestro on localhost, or put it behind HTTPS (for example with `tailscale serve`), and the toggle appears here.", "note"));
+  } else if (!("Notification" in window)) {
+    box.append(para("This browser does not support notifications.", "note"));
+  } else {
+    const lab = el("label", "ib-toggle"); const cb = el("input"); cb.type = "checkbox"; cb.checked = browserNotifyOn();
+    const msg = el("span", "note");
+    cb.onchange = async () => {
+      if (!cb.checked) { store.set("browserNotify", ""); msg.textContent = "Off."; return; }
+      let perm = Notification.permission;
+      if (perm === "default") { try { perm = await Notification.requestPermission(); } catch { perm = "denied"; } } // asked only now, on your click
+      if (perm === "granted") { store.set("browserNotify", "1"); msg.textContent = "On: approvals, questions and failures pop up while this tab is hidden and open."; }
+      else { cb.checked = false; store.set("browserNotify", ""); msg.textContent = "The browser did not allow notifications; change it in the site settings."; }
+    };
+    lab.append(cb, document.createTextNode(" Show a browser notification for approvals, questions and failures while this tab is in the background"));
+    box.append(lab, msg);
+    box.append(para("Works while the page is open (also hidden). Closed tabs get nothing: there is no push service.", "note"));
+  }
+  box.append(para("Per-session mute (session menu: Mute Slack notifications) silences Slack only; the Inbox always lists every session.", "note"));
+}
+
+// Slack (optional, default off): status, event kinds, test message. Loaded when the section is opened.
+async function renderSlackSettings() {
+  const body = $("ib-slack-body"); body.textContent = "";
+  let info;
+  try { info = await api("GET", "/api/notify"); } catch (e) { body.append(para(e.message, "err")); return; }
+  const on = info.configured;
+  $("ib-slack-sum").textContent = `Slack (optional, ${on ? "on" : "off"})`;
+  body.append(para(on ? `Slack is on: ${info.mode === "webhook" ? "incoming webhook (one post per event, no threads)" : `channel ${info.channel}, one thread per session`}. ${info.link ? "Messages link back to the session." : "No links (set MAESTRO_PUBLIC_URL)."} ${info.detail ? "Command/path detail is ON." : "Summaries only, no commands or file content."}` : `Slack is off (${info.status}). It is optional and not needed for the Inbox. See docs/slack-setup.md.`, "note"));
+  if (info.problem) body.append(para(info.problem, "warn"));
+  if (!on) return;
+  const boxes = {};
+  for (const k of Object.keys(info.labels || {})) {
+    const lab = el("label", "ib-toggle"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !!info.kinds[k]; boxes[k] = cb; lab.append(cb, document.createTextNode(" " + info.labels[k])); body.append(lab);
+  }
   const st = info.stats || {};
-  if (on) body.append(para(`Sent ${st.sent || 0}, failed ${st.failed || 0}, suppressed by rate limit ${st.suppressed || 0}${st.lastError ? `, last error: ${st.lastError}` : ""}.`, "note"));
-  const test = el("button", "btn", "Send test message"); test.type = "button"; test.disabled = !on;
-  const res = el("span", "muted");
+  body.append(para(`Sent ${st.sent || 0}, failed ${st.failed || 0}, suppressed by rate limit ${st.suppressed || 0}${st.lastError ? `, last error: ${st.lastError}` : ""}.`, "note"));
+  const save = el("button", "btn", "Save"), test = el("button", "btn", "Send test message"), res = el("span", "muted");
+  save.type = test.type = "button";
+  save.onclick = async () => { try { await api("POST", "/api/notify/settings", { kinds: Object.fromEntries(Object.entries(boxes).map(([k, cb]) => [k, cb.checked])) }); toast("Slack settings saved"); } catch (e) { toast(e.message); } };
   test.onclick = async () => {
     test.disabled = true; res.textContent = "Sending…";
-    try { await api("POST", "/api/notify/test", {}); res.textContent = "Sent."; }
-    catch (e) { res.textContent = "Failed: " + e.message; }
+    try { await api("POST", "/api/notify/test", {}); res.textContent = "Sent."; } catch (e) { res.textContent = "Failed: " + e.message; }
     test.disabled = false;
   };
-  const row = el("div"); row.style.cssText = "display:flex;gap:10px;align-items:center;margin-top:10px"; row.append(test, res); body.append(row);
-  openDlg({ title: "Notifications", body, ok: "Save", okDisabled: !on,
-    onOk: async () => { await api("POST", "/api/notify/settings", { kinds: Object.fromEntries(Object.entries(boxes).map(([k, cb]) => [k, cb.checked])) }); toast("Notification settings saved"); } });
+  const row = el("div", "ib-actions"); row.append(save, test, res); body.append(row);
 }
+$("ib-slack").addEventListener("toggle", () => { if ($("ib-slack").open) renderSlackSettings(); });
 
 // ---- modal dialog (rename, archive and delete confirmations) ----
 let dlgState = null;
@@ -1392,7 +1545,8 @@ function waitSets() {
 function renderAwaiting() {
   const n = state.approvals.filter((a) => !(a.routing && a.routing.state === "waiting")).length;
   $("awaiting").hidden = n === 0; $("awaiting").textContent = String(n);
-  document.title = (n ? `(${n}) ` : "") + "Maestro";
+  const tn = MaestroLogic.inboxTitleCount(n, state.inbox);
+  document.title = (tn ? `(${tn}) ` : "") + "Maestro";
 }
 
 // ---- sidebar: session list ----
@@ -1523,7 +1677,7 @@ for (const gh of document.querySelectorAll(".sb-gh")) gh.onclick = () => {
 };
 
 // ---- history search (FTS) ----
-$("nav-notify").onclick = () => { if (isNarrow()) setDrawer(false); notifyDialog(); };
+$("nav-notify").onclick = () => { if (isNarrow()) setDrawer(false); if (location.hash === "#inbox") route(); else location.hash = "inbox"; };
 $("nav-search").onclick = () => {
   const f = $("search-form"), open = f.hidden;
   f.hidden = !open; $("nav-search").setAttribute("aria-expanded", String(open));
@@ -2165,14 +2319,16 @@ async function openSession(id) {
   finally { if (state.current === id) { state.loading = false; state.buf = []; renderHead(); } }
   scrollDown(true);
   restoreCarry(id);
+  focusRequest();
   if (!isTouch()) $("msg").focus();
 }
 function goHome() {
-  state.current = null; closeMenu(); show("home"); renderSessions(); syncChips(); newSubmitState();
+  state.current = null; closeMenu(); show("home"); renderSessions(); syncChips(); newSubmitState(); renderHomeNeeds();
   if (!isTouch()) $("new-msg").focus();
 }
 function route() {
   if (state.view === "login") return;
+  if (location.hash === "#inbox") return showInbox();
   const m = /s=([0-9a-f-]{36})/.exec(location.hash);
   if (m && state.sessions.has(m[1])) { if (m[1] !== state.current || state.view !== "chat") openSession(m[1]); }
   else goHome();
@@ -2232,7 +2388,9 @@ function connect() {
     if (state.helloSeen) refreshSessions(); // reconnect (daemon restart or a dropped stream): rows may have changed meanwhile
     state.helloSeen = true;
     renderQuota(); renderAwaiting(); renderSessions(); conv.syncApprovals(state.current);
+    loadInbox();
   });
+  es.addEventListener("inbox", (m) => onInboxMessage(JSON.parse(m.data)));
   es.addEventListener("event", (m) => {
     const e = JSON.parse(m.data);
     if (e.session_id !== state.current) return;
@@ -2258,7 +2416,7 @@ function connect() {
   es.addEventListener("session_deleted", (m) => { dropSessions(JSON.parse(m.data).ids || []); });
   es.addEventListener("approvals", (m) => {
     state.approvals = JSON.parse(m.data).approvals; renderAwaiting(); renderSessions();
-    conv.syncApprovals(state.current);
+    conv.syncApprovals(state.current); focusRequest();
     const cur = state.sessions.get(state.current); if (cur && state.view === "chat") renderTreeBar(cur);
   });
   es.addEventListener("rate_limit", (m) => { const d = JSON.parse(m.data); if (d.agent && d.quota) state.quota[d.agent] = d.quota; renderQuota(); });
@@ -2270,7 +2428,7 @@ async function boot() {
   state.approvals = st.approvals; state.quota = st.quota || {}; state.agents = st.agents || {};
   const c = store.get("lastCwd"); if (c && !$("new-cwd").value) $("new-cwd").value = c;
   state.view = null;
-  syncNewForm(); newSubmitState(); renderQuota(); renderAwaiting(); connect();
+  syncNewForm(); newSubmitState(); renderQuota(); renderAwaiting(); loadInbox(); connect();
   route();
 }
 

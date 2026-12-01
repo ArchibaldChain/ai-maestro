@@ -21,7 +21,7 @@
     <nav class="sb-nav">
       <button type="button" class="sb-item" id="nav-new"><i data-icon="plus"></i><span>New session</span></button>
       <button type="button" class="sb-item" id="nav-maestro" title="The cross-project coordinator session (one per daemon): lists projects and sessions, starts sessions"><i data-icon="spark"></i><span>Maestro</span></button>
-      <button type="button" class="sb-item" id="nav-notify" title="Slack notifications: status, event kinds, test message"><i data-icon="bell"></i><span>Notifications</span></button>
+      <button type="button" class="sb-item" id="nav-notify" title="Inbox: approvals, questions and results that need you"><i data-icon="bell"></i><span>Inbox</span><span class="nav-st" id="inbox-badge" hidden></span></button>
       <button type="button" class="sb-item" id="nav-search" aria-expanded="false"><i data-icon="search"></i><span>Search</span></button>
     </nav>
     <form id="search-form" class="sb-search" hidden>
@@ -142,6 +142,25 @@
           </div>
         </form>
         <div id="status-row" class="status-row col" role="status" hidden></div>
+        <section id="home-needs" class="home-needs" aria-label="Needs you" hidden></section>
+      </div>
+    </section>
+
+    <section id="inbox" class="view inbox" aria-label="Inbox" hidden>
+      <div class="ib-inner col">
+        <div class="ib-head">
+          <h1>Inbox</h1>
+          <span class="spacer"></span>
+          <button type="button" class="btn" id="ib-readall">Mark all read</button>
+          <button type="button" class="btn" id="ib-clear" title="Remove resolved and already read items">Clear resolved</button>
+        </div>
+        <div id="ib-chips" class="ib-chips" role="group" aria-label="Filter by kind"></div>
+        <div id="ib-list" class="ib-list"></div>
+        <details class="ib-set" id="ib-set">
+          <summary>Notification settings</summary>
+          <div id="ib-browser" class="ib-sec"></div>
+          <details class="ib-slack" id="ib-slack"><summary id="ib-slack-sum">Slack (optional, off)</summary><div id="ib-slack-body" class="ib-sec"></div></details>
+        </details>
       </div>
     </section>
   </main>
