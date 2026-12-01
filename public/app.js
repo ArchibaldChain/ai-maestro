@@ -1506,18 +1506,20 @@ $("brand").onclick = (ev) => { ev.preventDefault(); $("nav-new").onclick(); };
 const OTHER = "__other__";
 let modelsReq = 0;
 function selText(sel) { const o = sel.options[sel.selectedIndex]; return o ? (o.dataset.short || o.textContent) : ""; }
+// Small coloured agent tag (green-tinted Codex, terracotta Claude). Not a control.
+function agentTag(id, label) { const a = document.createElement("span"); a.className = "ag-tag ag-" + (id === "codex" ? "codex" : "claude"); a.textContent = label; return a; }
 // "model" bright, "effort" muted inside one chip (textContent stays the same combined label).
 function setMeLabel(el, parts) {
   const L = globalThis.MaestroLogic;
   el.textContent = "";
-  if (parts.agent) { const a = document.createElement("span"); a.className = "me-a"; a.textContent = parts.agent + " \u00b7 "; el.append(a); }
+  if (parts.agent) { el.append(agentTag(parts.agentId, parts.agent), " "); } // new-session form: the agent part is the same coloured tag as in the session composer
   const m = document.createElement("span"); m.className = "me-m"; m.textContent = L.modelEffortLabel({ model: parts.model });
   el.append(m);
   if (parts.effort) { const e = document.createElement("span"); e.className = "me-e"; e.textContent = " " + L.capFirst(parts.effort); el.append(e); }
 }
 function syncChips() {
   const mdl = $("new-model").value === OTHER ? ($("new-model-other").value.trim() || "Custom model") : selText($("new-model"));
-  setMeLabel($("model-val"), { agent: selText($("new-agent")), model: mdl, effort: $("new-effort").value });
+  setMeLabel($("model-val"), { agent: selText($("new-agent")), agentId: $("new-agent").value, model: mdl, effort: $("new-effort").value });
   const cwd = $("new-cwd").value.trim();
   $("chip-cwd-val").textContent = cwd ? (cwd.split("/").filter(Boolean).pop() || "/") : "Choose folder";
   $("chip-cwd").title = cwd || "Project directory";
@@ -1866,7 +1868,9 @@ function renderModeControls(s) {
     for (const e of choices) es.append(effortOption(e, e));
     if (cur && !choices.includes(cur)) es.append(effortOption(cur, cur));
     es.value = cur;
-    setMeLabel($("effort-val"), { agent: AGENT_LABEL[s.agent] || s.agent, model: L.sessionModelName(s), effort: cur });
+    setMeLabel($("effort-val"), { model: L.sessionModelName(s), effort: cur });
+    const ag = $("sess-agent"), agName = AGENT_LABEL[s.agent] || s.agent;
+    ag.className = "ag-tag ag-" + (s.agent === "codex" ? "codex" : "claude"); ag.dataset.ini = (agName || "?").charAt(0); ag.textContent = agName; ag.title = "Agent: " + agName;
     $("effort-chip").title = (AGENT_LABEL[s.agent] || s.agent) + " \u00b7 model: " + L.sessionModelText(s) + (cur ? " \u00b7 effort: " + cur : "");
   };
   render([]);

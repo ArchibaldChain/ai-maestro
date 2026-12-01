@@ -353,7 +353,10 @@ button.chip { background: none; }
 .role-tag[hidden] { display: none; }
 /* shield in front of the permission mode: quiet, no box */
 .comp-bar #mode-chip > .ic, .comp-bar #new-mode-chip > .ic { display: inline-block; width: 14px; height: 14px; color: var(--faint); }
-.chip .me-a { color: var(--muted); }
+/* agent tag: coloured, informational only (no hover state, not a control) */
+.ag-tag { flex: none; display: inline-block; font-size: 11px; line-height: 18px; padding: 0 7px; border-radius: 6px; font-weight: 500; white-space: nowrap; cursor: default; background: var(--accent-soft); color: var(--accent); }
+.ag-tag.ag-codex { background: var(--ok-soft); color: var(--ok); }
+.comp-bar > .ag-tag { margin-right: 2px; }
 /* context ring: arc = used share of the context window, no number inside */
 .ctx-wrap { position: relative; flex: none; display: inline-flex; }
 .ctx-ring { width: 34px; height: 34px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); }
@@ -567,7 +570,11 @@ body.modal { overflow: hidden; }
 }
 
 /* ---- phone ---- */
-@media (max-width: 420px) { #effort-chip .me-a { display: none; } } /* phone: the agent is in the chip title and the sidebar; keep the model readable */
+/* phone: session composer shows only the agent's first letter in its tag so the model stays readable (full name in the tooltip) */
+@media (max-width: 420px) {
+  #sess-agent { font-size: 0; padding: 0; width: 18px; text-align: center; }
+  #sess-agent::before { content: attr(data-ini); font-size: 11px; }
+}
 @media (max-width: 800px) {
   :root { --gut: 14px; --tap: 44px; }
   .only-narrow { display: inline-flex !important; }
