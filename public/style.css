@@ -567,6 +567,7 @@ body.modal { overflow: hidden; }
 }
 
 /* ---- phone ---- */
+@media (max-width: 420px) { #effort-chip .me-a { display: none; } } /* phone: the agent is in the chip title and the sidebar; keep the model readable */
 @media (max-width: 800px) {
   :root { --gut: 14px; --tap: 44px; }
   .only-narrow { display: inline-flex !important; }

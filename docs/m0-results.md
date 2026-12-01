@@ -1040,3 +1040,23 @@ Claude haiku chat 与 Codex chat（gpt-5.6-luna）各一次：上传 PNG（640×
 - Codex 用户的 `~/.codex/config.toml` 设了 `model` 时，worker（普通 home）的默认模型是否仍等于 `model/list` 的 `isDefault`（本机没有设；chat / maestro 用隔离 home，不读用户 config）。
 - Claude settings.json 的 `model` 写成别名（如 `opus`）时，表单只能显示该别名（未解析）；项目级 / 本地级 settings 对默认模型的覆盖不读。
 - Claude 在一个进程中途改模型（`/model`）不会更新 `resolved_model`（我们的会话不支持中途换模型，只在每次启动时记录）。
+
+## T. 上下文窗口大小与 ctx 数字的口径（2026-11-30，Claude Code 2.1.329，codex-cli 0.154.0）
+
+### T.1 Claude（OBSERVED，真实 haiku 运行，`claude -p --output-format stream-json --verbose --model haiku`）
+- `result.modelUsage["claude-haiku-5-5"].contextWindow` = **1000000**（同条还有 `maxOutputTokens` 128000、`inputTokens`、`cacheReadInputTokens` 等）。窗口大小按模型给出，每个 `result`（每个 turn）都带；本机该值是 1M，不假设对别的账号 / 模型一致，所以每个 turn 都重新读取。
+- **`result.usage` 是整个 turn 内所有 API 调用的合计，不是最后一次调用**：一个带两次 Bash 调用的 turn（3 次 API 调用）里，三条 `assistant` 消息的 `usage` 的 `cache_read_input_tokens` 分别是 22301、38681、47451，`result.usage.cache_read_input_tokens` = 108433（正是三者之和）。`result.usage.iterations` 只有一项，等于**最后一次调用**（input 2 + cache_read 47451 + cache_creation 103 + output 3 = 47559）。
+- 旧代码用的 `ctx` = result.usage 的 input+cache_read+cache_creation+output = 133841，对多步 turn 高估约 2.8 倍，也不能与窗口相比。**改为**：取 `usage.iterations` 的最后一项（CLI 自己的说法），没有则取最后一条顶层 assistant 消息的 usage，再没有才退回合计；仍是 input + cache_read + cache_creation + output（输出会成为下一轮的提示词）。分子（最后一次调用的整个提示词）与分母（模型窗口）口径一致。
+- 该机器上单个最小请求的 cache_creation 就是 204757（本机配置的系统提示、插件等很大），所以即使 “say hi” 也已用掉约 20% 的 1M 窗口。
+
+### T.2 Codex（OBSERVED，真实 chat 会话经进程内 daemon，两个 turn）
+- `thread/tokenUsage/updated` 的 `tokenUsage.modelContextWindow` = **258400**（与 H 节早先观测一致），每次更新都带。
+- `tokenUsage.last.totalTokens` = 15280 / 15298，`inputTokens`（含缓存的 `cachedInputTokens`）+ `outputTokens` 即其和；`total` 是累计（第二个 turn 30578）。`last` 是最后一次调用的用量，既有代码取 `last.totalTokens` 作 ctx，与 `modelContextWindow` 口径一致，不需要改。
+
+### T.3 落地
+- schema v10：可空列 `session.context_window`（启动自动备份）；每个 turn 结束时若 CLI 报告了窗口就更新，没报告则保持原值（不猜）。会话视图 / SSE 带 `context_window`。
+- 前端：环 = `context_tokens / context_window`；没有窗口时只在 tooltip 里写 token 数，不画弧。
+
+### T.4 未验证
+- 窗口大小在会话中途换模型（`/model`）或 Claude 1M / 200K 变体切换时的表现；`modelUsage` 有多个模型（子 agent 用别的模型）时取与 init 模型同名的一项，没有则取第一项，没有实际观测。
+- Claude 压缩（auto-compact）后 `iterations` 的形状；Codex 的 `modelContextWindow` 是否为有效窗口（可能小于模型标称值）未与官方文档核对。

@@ -1867,7 +1867,7 @@ function renderModeControls(s) {
     if (cur && !choices.includes(cur)) es.append(effortOption(cur, cur));
     es.value = cur;
     setMeLabel($("effort-val"), { agent: AGENT_LABEL[s.agent] || s.agent, model: L.sessionModelName(s), effort: cur });
-    $("effort-chip").title = "Model: " + L.sessionModelText(s) + (cur ? " \u00b7 effort: " + cur : "");
+    $("effort-chip").title = (AGENT_LABEL[s.agent] || s.agent) + " \u00b7 model: " + L.sessionModelText(s) + (cur ? " \u00b7 effort: " + cur : "");
   };
   render([]);
   modelsFor(s.agent).then((list) => render(L.effortChoices(list, L.sessionModelId(s))));
