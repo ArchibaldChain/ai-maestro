@@ -1010,3 +1010,33 @@ Claude haiku chat 与 Codex chat（gpt-5.6-luna）各一次：上传 PNG（640×
 - 各 API 的真实上限（5 MB / 8000 px 之类）：本机只证明“CLI 接受 48 MB 的 stdin 行并答对”，没有找到失败点；我们的 8 MB/张、20 MB/条、5 张、8000 px 是自设值。
 - 提示注入：图里的文字对模型等同用户输入，没有做对抗测试。
 - Codex 的 rollout 里含图片字节（`codex-chat-home` 下），Claude 的 `~/.claude/projects` 同样；删除 session 时我们只删自己的 `attachments/` 目录，**这两份 CLI 自己的副本不会被清**。
+
+## S. 各 CLI 实际使用的模型（2026-11-30，Claude Code 2.1.329，codex-cli 0.154.0）
+
+目的：UI 不再写 “Default”，而是显示 CLI 实际用的模型。以下都是干净环境（`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 未设置）下的真实运行，scratch 在 `/var/tmp`。
+
+### S.1 Claude（OBSERVED）
+
+- `claude -p --output-format stream-json --verbose --model haiku "say hi"`：`system/init` 的 `model` = `claude-haiku-5-5`，assistant 消息的 `message.model` = `claude-haiku-5-5`，`result.modelUsage` 的唯一 key 也是 `claude-haiku-5-5`。**别名 `haiku` 在 init 里已被解析成完整 id**。
+- 不带 `--model`：init `model` = `claude-sonnet-5-5`（assistant 与 modelUsage 一致）。即 init 事件在没有 `--model` 时也给出实际的默认模型，每次进程启动（包括 `--resume` 唤醒）都会重新给出。
+- CLI 没有在启动前暴露默认模型的接口。`~/.claude/settings.json` 本机没有 `model` 键（只有 tui / theme / permissions 等）。`ANTHROPIC_*` / `CLAUDE_*` 环境变量被我们的子进程白名单剔除（`CHILD_ENV_NEVER`），所以 daemon 自己的 `ANTHROPIC_MODEL` 不会影响子进程，不能当作默认值来源。
+
+### S.2 Codex（OBSERVED）
+
+- app-server `thread/start`（`model: null`）的响应里有 `model`（本机 `gpt-6-astra`）、`modelProvider`（`openai`），`reasoningEffort` 为 `null`（没有显式设置时不报实际 effort）。该 `model` 等于 `model/list` 里 `isDefault: true` 的那一项（`gpt-6-astra`）；`model/list` 另有 `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`。
+- 一个还没有跑过 turn 的 thread 不能 `thread/resume`（`no rollout found`），所以 resume 的响应只在跑过 turn 后验证（见 S.3）。
+
+### S.3 经生产接线（`npm run e2e:model`，进程内 daemon，真实 CLI）
+
+全部 PASS：
+- Claude 显式 `haiku`：session 的 `model` 保持 `haiku`，`resolved_model` = `claude-haiku-5-5` = raw.jsonl 里 init 的 model = assistant 的 `message.model`；首次启动前 `resolved_model` 为 null。
+- Claude 默认模型：`resolved_model` = init 的 model（`claude-sonnet-5-5`）；`dormant` 后唤醒，raw.jsonl 里有第二条 init，`resolved_model` 跟着它更新。
+- Codex 默认模型：`resolved_model` = `thread/start` 响应的 model = `model/list` 的默认项（`gpt-6-astra`）；唤醒（`thread/resume`）后等于 resume 响应里的 model。
+- Codex 显式 `gpt-5.6-sol`：`model` = `resolved_model` = thread/start 响应的 model。
+- `/api/models?agent=claude` 的 `default_model`（来源 “last session”）等于刚跑过的默认 session 的实际模型；Codex 的等于 model/list 默认项。
+
+### S.4 未验证
+
+- Codex 用户的 `~/.codex/config.toml` 设了 `model` 时，worker（普通 home）的默认模型是否仍等于 `model/list` 的 `isDefault`（本机没有设；chat / maestro 用隔离 home，不读用户 config）。
+- Claude settings.json 的 `model` 写成别名（如 `opus`）时，表单只能显示该别名（未解析）；项目级 / 本地级 settings 对默认模型的覆盖不读。
+- Claude 在一个进程中途改模型（`/model`）不会更新 `resolved_model`（我们的会话不支持中途换模型，只在每次启动时记录）。
