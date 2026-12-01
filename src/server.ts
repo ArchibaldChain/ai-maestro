@@ -86,7 +86,7 @@ async function readBody(req: http.IncomingMessage, max: number): Promise<Buffer>
 
 export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[]; models?: ModelCatalog }) {
   const { store, manager, token } = deps;
-  const models = deps.models ?? new ModelCatalog({ adapters: manager.adapters });
+  const models = deps.models ?? new ModelCatalog({ adapters: manager.adapters, lastDefaultModel: (a) => store.latestDefaultModel(a as any) });
   const fsRoots = deps.fsRoots ?? resolveRoots(process.env.MAESTRO_FS_ROOTS);
   const mcp = createMcpHandler({ store, manager });
 
@@ -97,9 +97,14 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
     return !!c && tokenEquals(c, token);
   };
 
+  const noInit = new Set<string>(); // sessions without any recorded init model (avoid re-querying their events on every list)
   const sessionView = (id: string) => {
     const s = store.getSession(id);
     if (!s) throw new HttpError(404, "no such session");
+    if (!s.resolved_model && !noInit.has(id)) { // sessions from before schema v9: the init event already recorded the model; persist it once
+      const m = store.lastInitModel(id);
+      if (m) { store.setResolvedModel(id, m); s.resolved_model = m; } else noInit.add(id);
+    }
     return { ...s, project_name: store.getProject(s.project_id)?.name ?? null, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
       report: s.report ? JSON.parse(s.report) : null,
       toolset: manager.toolInfo(s), runtime: manager.runtimeInfo(s.id) };

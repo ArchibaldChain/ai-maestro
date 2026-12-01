@@ -221,6 +221,13 @@ CREATE TRIGGER event_ad AFTER DELETE ON event WHEN old.text IS NOT NULL BEGIN
 END;`);
     },
   },
+  {
+    // The model the CLI actually used (Claude init event model, Codex thread/start|resume response model): `model` is only what
+    // was requested (NULL = the CLI default), which can change over time. Updated at every (re)start; NULL until a session has started once.
+    version: 9,
+    name: "session.resolved_model (actual model reported by the CLI)",
+    up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN resolved_model TEXT;`); },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

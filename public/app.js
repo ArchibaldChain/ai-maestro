@@ -1389,7 +1389,7 @@ function sessionRow(s, waiting, o = {}) {
     li.append(tw);
   } else if (o.inProj) li.append(el("span", "sb-twist-pad"));
   const b = el("button", "sb-open"); b.type = "button";
-  b.title = `${s.name}\n${s.cwd}\n${AGENT_LABEL[s.agent] || s.agent} · ${s.model || "default model"} · ${roleLabel(s)} · ${statusLabel(s)}`;
+  b.title = `${s.name}\n${s.cwd}\n${AGENT_LABEL[s.agent] || s.agent} · ${globalThis.MaestroLogic.sessionModelText(s).replace(/^default$/, "default model")} · ${roleLabel(s)} · ${statusLabel(s)}`;
   const t = el("span", "sb-title", s.name);
   b.append(t);
   if (s.agent === "codex") b.append(el("span", "sb-tag", "codex"));
@@ -1568,9 +1568,14 @@ async function loadModels(agent) {
   if (mine !== modelsReq) return; // agent changed meanwhile
   sel.textContent = "";
   const opt = (text, value, short, desc) => { const o = new Option(text, value); o.dataset.short = short; o.dataset.title = text; if (desc) o.dataset.desc = desc; return o; };
-  const def = list.models.find((m) => m.isDefault);
-  if (!list.models.some((m) => m.id === "")) sel.append(opt("Default", "", "Default", def ? `The agent's default model (${def.label})` : "The agent's default model"));
-  for (const m of list.models) sel.append(opt(m.label + (m.isDefault ? " (default)" : ""), m.id, m.label, m.id && m.id !== m.label ? m.id : ""));
+  const def = list.models.find((m) => m.isDefault), dm = list.default_model;
+  const dmName = dm ? globalThis.MaestroLogic.prettyModel(dm.id) : "";
+  // "Default" shows the model it would run when that is known (Codex: the list's default; Claude: config / settings / last session); else the word Default
+  if (!list.models.some((m) => m.id === "")) sel.append(opt("Default", "", dmName || "Default", dm ? `Currently ${dm.id} (from ${dm.source})` : def ? `The agent's default model (${def.label})` : "The agent's default model"));
+  for (const m of list.models) {
+    if (m.id === "" && dm) sel.append(opt(m.label, "", dmName || m.label, `Currently ${dm.id} (from ${dm.source})`)); // Claude's own Default entry
+    else sel.append(opt(m.label + (m.isDefault ? " (default)" : ""), m.id, m.label, m.id && m.id !== m.label ? m.id : ""));
+  }
   sel.append(opt("Other…", OTHER, "Other…", "Type an exact model id"));
   note.hidden = !list.error; note.textContent = list.error ? list.error + " Use Default or Other…." : "";
   const known = [...sel.options].some((o) => o.value === saved);
@@ -1789,7 +1794,7 @@ function renderHead() {
   kv(env, "Directory", s.cwd, true);
   kv(env, "Project", s.project_name);
   kv(env, "Agent", AGENT_LABEL[s.agent] || s.agent);
-  kv(env, "Model", s.model || "default");
+  kv(env, "Model", globalThis.MaestroLogic.sessionModelText(s));
   kv(env, "Role", (t.role || s.role) === "worker" ? `worker · ${workerRole(s)}${s.interactive ? " · interactive" : ""}` : t.role || s.role);
   kv(env, "Profile", t.profile);
   kv(env, "Permission mode", globalThis.MaestroLogic.modeLabel(s.permission_mode));
@@ -1861,11 +1866,11 @@ function renderModeControls(s) {
     for (const e of choices) es.append(effortOption(e, e));
     if (cur && !choices.includes(cur)) es.append(effortOption(cur, cur));
     es.value = cur;
-    setMeLabel($("effort-val"), { model: s.model, effort: cur });
-    $("effort-chip").title = "Model: " + (s.model || "default") + (cur ? " \u00b7 effort: " + cur : "");
+    setMeLabel($("effort-val"), { model: L.sessionModelName(s), effort: cur });
+    $("effort-chip").title = "Model: " + L.sessionModelText(s) + (cur ? " \u00b7 effort: " + cur : "");
   };
   render([]);
-  modelsFor(s.agent).then((list) => render(L.effortChoices(list, s.model || "")));
+  modelsFor(s.agent).then((list) => render(L.effortChoices(list, L.sessionModelId(s))));
 }
 async function setSessionPatch(patch) {
   const id = state.current; if (!id) return;
@@ -1875,7 +1880,7 @@ async function setSessionPatch(patch) {
 bindChoice("mode-chip", "mode-sel", "Permission mode");
 $("effort-chip").onclick = () => {
   const s = state.sessions.get(state.current); if (!s || $("effort-chip").disabled) return;
-  const items = [{ header: "Model (fixed after creation)" }, { title: s.model || "Default", desc: "The model cannot be changed once the session exists", checked: true, disabled: true }];
+  const items = [{ header: "Model (fixed after creation)" }, { title: globalThis.MaestroLogic.sessionModelName(s) || "Default", desc: (s.resolved_model ? s.resolved_model + " · " : "") + "The model cannot be changed once the session exists", checked: true, disabled: true }];
   if ($("effort-sel").options.length > 1) selSection(items, "Reasoning effort", $("effort-sel"));
   popMenu($("effort-chip"), items, { label: "Model and reasoning effort", radio: true });
 };

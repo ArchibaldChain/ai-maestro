@@ -218,6 +218,25 @@
 
   /** Text of the combined composer chip: "agent · model · Effort" (new form) or "model · Effort" (session, agent omitted). Empty parts are skipped. */
   const capFirst = (x) => (x ? x.charAt(0).toUpperCase() + x.slice(1) : "");
+  /** Display name for a model id the CLI reported. Only a mechanical rewrite of Claude ids ("claude-haiku-5-5" -> "Haiku 5.5", "claude-3-5-sonnet-20241022" -> "Sonnet 3.5"); everything else (Codex ids, aliases, unknown shapes) is shown exactly as given. */
+  function prettyModel(id) {
+    if (!id) return "";
+    const fam = (x) => x.charAt(0).toUpperCase() + x.slice(1);
+    let m = /^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[[^\]]*\])?$/.exec(id);
+    if (m) return `${fam(m[1])} ${m[2]}${m[3] ? "." + m[3] : ""}${m[4] ? " " + m[4] : ""}`;
+    m = /^claude-(\d+)(?:-(\d{1,2}))?-(opus|sonnet|haiku)(?:-\d{8})?(\[[^\]]*\])?$/.exec(id);
+    if (m) return `${fam(m[3])} ${m[1]}${m[2] ? "." + m[2] : ""}${m[4] ? " " + m[4] : ""}`;
+    return id;
+  }
+  /** Model of a session row for display: what the CLI really ran (resolved_model), else the requested one, else "" (= unknown default). */
+  const sessionModelId = (s) => (s && (s.resolved_model || s.model)) || "";
+  const sessionModelName = (s) => prettyModel(sessionModelId(s));
+  /** Model line for the side panel / tooltips: exact id, plus the requested value when it differs ("claude-haiku-5-5 (requested: haiku)"). */
+  function sessionModelText(s) {
+    if (!s) return "default";
+    if (!s.resolved_model) return s.model || "default";
+    return s.model && s.model !== s.resolved_model ? `${s.resolved_model} (requested: ${s.model})` : s.resolved_model;
+  }
   const modelEffortLabel = (parts) => [parts.agent, parts.model || "Default", capFirst(parts.effort)].filter(Boolean).join(" \u00b7 ");
 
   // ---- image attachments (composer): which files are accepted, when and how to downscale / re-encode before upload ----
@@ -259,5 +278,5 @@
   }
   const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
 
-  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);

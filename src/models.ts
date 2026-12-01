@@ -1,6 +1,24 @@
 import { claudeModelList, type ModelOption } from "./config.ts";
 import type { AdapterRegistry } from "./agents/types.ts";
 import { CLAUDE_EFFORTS } from "./claude-runner.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/** What a new session without an explicit model would run, when it can be determined reliably. `source` says how it was found. */
+export interface DefaultModel { id: string; source: "MAESTRO_DEFAULT_MODEL" | "claude settings.json" | "last session" | "model list" }
+
+/** ~/.claude/settings.json "model" (only that key is read). Claude children run with HOME of the daemon and CLAUDE_* env stripped, so this is the file they read. */
+export function claudeSettingsModel(home = os.homedir()): string | null {
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"))?.model;
+    return typeof m === "string" && m.trim() ? m.trim() : null;
+  } catch { return null; }
+}
+
+export interface ModelCatalogOptions { adapters: AdapterRegistry; env?: NodeJS.ProcessEnv; ttlMs?: number; failTtlMs?: number; now?: () => number;
+  /** Test hook: home dir for ~/.claude/settings.json. */ home?: string;
+  /** Model id the CLI reported for the most recent default-model session of an agent (from the DB). */ lastDefaultModel?: (agent: string) => string | null }
 
 export interface ModelList {
   agent: string;
@@ -10,17 +28,29 @@ export interface ModelList {
   error?: string;
   /** Claude: the effort levels `claude --effort` accepts (all models; the CLI ignores what a model does not support). Codex: per model in `models[].efforts`. */
   efforts?: string[];
+  /** The model a new session would get with "Default" selected; null/absent when it cannot be determined (the form then says "Default"). */
+  default_model?: DefaultModel | null;
 }
 
 /** Model lists per agent. Codex's is fetched from the app-server and cached (success ~10 min, failure briefly). */
 export class ModelCatalog {
   private cache = new Map<string, { at: number; value: ModelList }>();
   private inflight = new Map<string, Promise<ModelList>>();
-  private readonly o: { adapters: AdapterRegistry; env?: NodeJS.ProcessEnv; ttlMs?: number; failTtlMs?: number; now?: () => number };
-  constructor(o: { adapters: AdapterRegistry; env?: NodeJS.ProcessEnv; ttlMs?: number; failTtlMs?: number; now?: () => number }) { this.o = o; }
+  private readonly o: ModelCatalogOptions;
+  constructor(o: ModelCatalogOptions) { this.o = o; }
+
+  /** Claude: MAESTRO_DEFAULT_MODEL (the daemon passes it as --model), else settings.json "model", else the model of the latest default-model session. Never a guess. */
+  claudeDefault(): DefaultModel | null {
+    const env = this.o.env ?? process.env;
+    if (env.MAESTRO_DEFAULT_MODEL?.trim()) return { id: env.MAESTRO_DEFAULT_MODEL.trim(), source: "MAESTRO_DEFAULT_MODEL" };
+    const st = claudeSettingsModel(this.o.home);
+    if (st) return { id: st, source: "claude settings.json" };
+    const last = this.o.lastDefaultModel?.("claude");
+    return last ? { id: last, source: "last session" } : null;
+  }
 
   get(agent: string): Promise<ModelList> {
-    if (agent === "claude") { const c = claudeModelList(this.o.env ?? process.env); return Promise.resolve({ agent, source: c.source, models: c.models, efforts: CLAUDE_EFFORTS }); }
+    if (agent === "claude") { const c = claudeModelList(this.o.env ?? process.env); return Promise.resolve({ agent, source: c.source, models: c.models, efforts: CLAUDE_EFFORTS, default_model: this.claudeDefault() }); }
     const ad = this.o.adapters.get(agent as any);
     if (!ad) return Promise.reject(new Error(`unknown agent '${agent}'`));
     const now = (this.o.now ?? Date.now)();
@@ -32,7 +62,9 @@ export class ModelCatalog {
         let value: ModelList;
         try {
           if (!ad.listModels) throw new Error("agent has no model list");
-          value = { agent, source: "app-server", models: await ad.listModels() };
+          const models = await ad.listModels();
+          const def = models.find((m) => m.isDefault);
+          value = { agent, source: "app-server", models, default_model: def ? { id: def.id, source: "model list" } : null };
         } catch (e: any) {
           value = { agent, source: "unavailable", models: [], error: `could not fetch the model list: ${e.message}` };
         }

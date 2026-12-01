@@ -1027,7 +1027,9 @@ export class SessionManager extends EventEmitter {
         this.publish({ kind: "delta", sessionId: id, text: e.text, parentToolUseId: e.parentToolUseId });
         return;
       case "native_id": {
-        this.o.store.updateSession(id, { native_id: e.nativeId, ...(e.tools ? { tools: JSON.stringify(e.tools) } : {}) });
+        // the model the CLI really runs (also on every wake: the CLI default can change between starts)
+        const resolved = typeof e.info?.model === "string" && e.info.model.trim() ? e.info.model.trim() : null;
+        this.o.store.updateSession(id, { native_id: e.nativeId, ...(e.tools ? { tools: JSON.stringify(e.tools) } : {}), ...(resolved ? { resolved_model: resolved } : {}) });
         this.record(id, { kind: "status", payload: { init: true, agent: live.adapter.agent, native_id: e.nativeId, tools: e.tools ?? null, ...(e.info ?? {}) } });
         this.publish({ kind: "session", session: this.o.store.getSession(id)! });
         if (live.handle?.alive && !live.turnActive) this.pump(id, live); // e.g. Codex thread resumed after app-server restart

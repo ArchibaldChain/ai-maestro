@@ -179,3 +179,26 @@ test("modelEffortLabel: combined composer chip text", () => {
   assert.equal(f({ agent: "Claude", model: "Default", effort: "xhigh" }), "Claude · Default · Xhigh");
   assert.equal(f({ agent: "Codex", model: "gpt-5", effort: "" }), "Codex · gpt-5");
 });
+
+test("prettyModel / session model helpers: mechanical rewrite of Claude ids only, exact ids otherwise", () => {
+  const p = L.prettyModel;
+  assert.equal(p("claude-haiku-5-5"), "Haiku 5.5");
+  assert.equal(p("claude-sonnet-5-5"), "Sonnet 5.5");
+  assert.equal(p("claude-opus-4"), "Opus 4");
+  assert.equal(p("claude-sonnet-4-20250514"), "Sonnet 4");
+  assert.equal(p("claude-opus-4-7[1m]"), "Opus 4.7 [1m]");
+  assert.equal(p("claude-3-5-sonnet-20241022"), "Sonnet 3.5");
+  assert.equal(p("gpt-6-astra"), "gpt-6-astra");
+  assert.equal(p("haiku"), "haiku");
+  assert.equal(p("claude-mystery-9"), "claude-mystery-9");
+  assert.equal(p(""), ""); assert.equal(p(null), "");
+  assert.equal(L.sessionModelName({ model: "haiku", resolved_model: "claude-haiku-5-5" }), "Haiku 5.5");
+  assert.equal(L.sessionModelName({ model: "haiku", resolved_model: null }), "haiku");
+  assert.equal(L.sessionModelName({ model: null, resolved_model: null }), "");
+  assert.equal(L.sessionModelId({ model: null, resolved_model: "gpt-6-astra" }), "gpt-6-astra");
+  assert.equal(L.sessionModelText({ model: null, resolved_model: null }), "default");
+  assert.equal(L.sessionModelText({ model: "haiku", resolved_model: null }), "haiku");
+  assert.equal(L.sessionModelText({ model: null, resolved_model: "claude-sonnet-5-5" }), "claude-sonnet-5-5");
+  assert.equal(L.sessionModelText({ model: "haiku", resolved_model: "claude-haiku-5-5" }), "claude-haiku-5-5 (requested: haiku)");
+  assert.equal(L.modelEffortLabel({ agent: "Claude", model: L.sessionModelName({ resolved_model: "claude-sonnet-5-5" }), effort: "medium" }), "Claude \u00b7 Sonnet 5.5 \u00b7 Medium");
+});

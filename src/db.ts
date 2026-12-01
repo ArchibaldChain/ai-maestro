@@ -48,6 +48,7 @@ export interface SessionRow {
   worker_role: WorkerRole | null; // schema v5; NULL = plain worker (also every worker row from before v5)
   interactive: number; // schema v6; 1 = conversational sub-session (spawn_subsession interactive:true)
   permission_mode: PermissionMode; // schema v7; default 'default'
+  resolved_model: string | null; // schema v9; model id the CLI reported at its last start (NULL = never started / unknown)
   archived_at: string | null; // schema v8; ISO time = archived (hidden from lists, never wakes), NULL = active
 }
 
@@ -280,6 +281,25 @@ export class Store {
     const sets = keys.map((k) => `${k} = ?`).join(", ");
     this.db.prepare(`UPDATE session SET ${sets}, updated_at = ? WHERE id = ?`)
       .run(...keys.map((k) => (patch as any)[k]), now(), id);
+  }
+
+  /** Model recorded by the latest init status event of a session (Claude init / Codex thread response), or null. Read-time backfill for rows from before v9. */
+  lastInitModel(id: string): string | null {
+    const rows = this.db.prepare(`SELECT payload FROM event WHERE session_id = ? AND kind = 'status' AND text IS NULL AND payload LIKE '%"init":true%' ORDER BY seq DESC LIMIT 5`).all(id) as { payload: string }[];
+    for (const r of rows) {
+      try { const m = JSON.parse(r.payload)?.model; if (typeof m === "string" && m.trim()) return m.trim(); } catch { /* skip */ }
+    }
+    return null;
+  }
+
+  /** Set resolved_model without touching updated_at (backfill is not session activity). */
+  setResolvedModel(id: string, model: string) { this.db.prepare("UPDATE session SET resolved_model = ? WHERE id = ?").run(model, id); }
+
+  /** Model the CLI used for the most recent session of `agent` that asked for the default (no explicit model): what a new default session would likely get. */
+  latestDefaultModel(agent: AgentKind): string | null {
+    const r = this.db.prepare(`SELECT resolved_model FROM session WHERE agent = ? AND (model IS NULL OR model = '') AND resolved_model IS NOT NULL
+      ORDER BY updated_at DESC LIMIT 1`).get(agent) as { resolved_model: string } | undefined;
+    return r?.resolved_model ?? null;
   }
 
   /** On daemon start: no process survives, so every live session becomes dormant (design §8.4). */

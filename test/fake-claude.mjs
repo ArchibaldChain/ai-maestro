@@ -60,6 +60,10 @@ function mcpServer() {
   return { name, rpc };
 }
 
+// like the real CLI: aliases resolve to full ids (OBSERVED m0-results S: --model haiku -> claude-haiku-5-5); no --model -> the CLI default (env FAKE_CLAUDE_DEFAULT_MODEL, read at every start)
+const ALIASES = { haiku: "claude-haiku-5-5", sonnet: "claude-sonnet-5-5" };
+function fakeModel() { const m = argVal("--model"); return m ? ALIASES[m] || m : process.env.FAKE_CLAUDE_DEFAULT_MODEL || "claude-fake"; }
+
 async function turn(content) {
   const blocks = Array.isArray(content) ? content : [{ type: "text", text: String(content) }];
   const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
@@ -69,7 +73,7 @@ async function turn(content) {
   });
   if (images.length && process.env.FAKE_CLAUDE_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ images }) + "\n");
   const pre = text.split("MCPCALL:")[0];
-  out({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools, mcp_servers: [], model: argVal("--model") || "claude-fake",
+  out({ type: "system", subtype: "init", session_id: sessionId, cwd: process.cwd(), tools, mcp_servers: [], model: fakeModel(),
     permissionMode: permMode, apiKeySource: "none", claude_code_version: "2.1.329" });
   if (pre.includes("CRASH")) { process.stderr.write("fake crash\n"); process.exit(3); }
   if (pre.includes("GARBAGE")) process.stdout.write("this is not json\n");
