@@ -54,6 +54,8 @@ export interface PolicyContext {
   home: string;
   /** The daemon's own data dir (DB, token, logs): always denied. */
   dataDir: string;
+  /** Extra always-denied files (the Slack token / webhook files when they live outside the data dir). */
+  extraDeny?: string[];
   /** Allow rules of the session's project. Only ever applied to medium-risk clean Bash commands. */
   rules?: AllowRule[];
   /** Step 2b: the session is in auto mode and has a chat parent that may answer medium-risk requests (set by the manager). */
@@ -165,11 +167,11 @@ export function protectedReason(rel: string): string | null {
 }
 
 /** Always-denied roots (no card): credentials, CLI homes, the daemon's data dir. Resolved physically per call. */
-export function denyRoots(ctx: Pick<PolicyContext, "home" | "dataDir">): string[] {
+export function denyRoots(ctx: Pick<PolicyContext, "home" | "dataDir" | "extraDeny">): string[] {
   const h = ctx.home;
   const raw = [".ssh", ".gnupg", ".aws", ".config/gcloud", ".codex", ".claude", ".claude.json", ".maestro-ai", ".netrc", ".git-credentials"]
     .map((x) => path.join(h, x));
-  raw.push(ctx.dataDir, "/etc/shadow", "/etc/gshadow");
+  raw.push(ctx.dataDir, "/etc/shadow", "/etc/gshadow", ...(ctx.extraDeny ?? []));
   const out = new Set<string>();
   for (const r of raw) {
     out.add(path.resolve(r));
@@ -405,7 +407,7 @@ const WRAPPERS = new Set(["sudo", "doas", "env", "nice", "nohup", "time", "timeo
 const SAFE_DEV = new Set(["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/fd/0", "/dev/fd/1", "/dev/fd/2"]);
 const NET_GIT = new Set(["clone", "fetch", "pull", "push", "remote", "submodule", "ls-remote", "send-email", "request-pull", "svn", "p4", "credential", "daemon", "http-backend", "imap-send", "archive", "bundle"]);
 /** Mentions of credential locations we could not resolve to a path (e.g. behind $HOME): never auto-allowed. */
-const CRED_TEXT = /(^|[\s'"=:/])(\.ssh|\.gnupg|\.aws|\.config\/gcloud|\.netrc|\.git-credentials|\.claude\.json|\.maestro-ai\/token|\.codex\/auth\.json)(\/|$|[\s'"])|\/etc\/shadow|\/environ\b/;
+const CRED_TEXT = /(^|[\s'"=:/])(\.ssh|\.gnupg|\.aws|\.config\/gcloud|\.netrc|\.git-credentials|\.claude\.json|\.maestro-ai\/token|slack-token|slack-webhook|\.codex\/auth\.json)(\/|$|[\s'"])|\/etc\/shadow|\/environ\b/;
 
 interface Cmd { w: Word; name: string; argv: Word[] }
 

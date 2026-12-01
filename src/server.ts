@@ -12,6 +12,7 @@ import { gitQuery, gitToplevel } from "./worktree.ts";
 import { canonicalRulePattern, isPermissionMode, PERMISSION_MODES } from "./policy.ts";
 import type { Store } from "./db.ts";
 import { StateError, type LiveMessage, type SessionManager } from "./session-manager.ts";
+import { NOTIFY_KINDS, type Notifier } from "./notify.ts";
 import { ATTACHMENT_ID, ATTACH_LIMITS, AttachmentError, EXT_MIME } from "./attachments.ts";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
@@ -85,7 +86,7 @@ async function readBody(req: http.IncomingMessage, max: number): Promise<Buffer>
   return Buffer.concat(chunks);
 }
 
-export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[]; models?: ModelCatalog }) {
+export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[]; models?: ModelCatalog; notifier?: Notifier }) {
   const { store, manager, token } = deps;
   const models = deps.models ?? new ModelCatalog({ adapters: manager.adapters, lastDefaultModel: (a) => store.latestDefaultModel(a as any) });
   const fsRoots = deps.fsRoots ?? resolveRoots(process.env.MAESTRO_FS_ROOTS);
@@ -98,6 +99,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
     return !!c && tokenEquals(c, token);
   };
 
+  let lastNotifyTest = 0;
   const noInit = new Set<string>(); // sessions without any recorded init model (avoid re-querying their events on every list)
   const sessionView = (id: string) => {
     const s = store.getSession(id);
@@ -169,6 +171,25 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           agents: Object.fromEntries([...manager.adapters].map(([k, a]) => [k, { capabilities: a.capabilities }])),
           limits: { max_running: manager.maxRunning, idle_minutes: manager.idleMs / 60_000 },
         });
+      }
+
+      // Slack notifications (design §8.6): status never contains a credential. UI token only (MCP session tokens never reach /api).
+      if (p === "/api/notify" && req.method === "GET") {
+        return send(res, 200, deps.notifier?.info() ?? { configured: false, mode: null, channel: null, threads: false, detail: false, link: false, status: "off", problem: null, kinds: {}, labels: {}, stats: {} });
+      }
+      if (p === "/api/notify/settings" && req.method === "POST") {
+        if (!deps.notifier) throw new HttpError(409, "notifications are not available");
+        const b = await readJson(req);
+        if (!b.kinds || typeof b.kinds !== "object" || Object.entries(b.kinds).some(([k, v]) => !(NOTIFY_KINDS as readonly string[]).includes(k) || typeof v !== "boolean")) throw new HttpError(400, `kinds must map ${NOTIFY_KINDS.join(", ")} to booleans`);
+        deps.notifier.setKinds(b.kinds);
+        return send(res, 200, deps.notifier.info());
+      }
+      if (p === "/api/notify/test" && req.method === "POST") {
+        if (!deps.notifier?.enabled) throw new HttpError(409, "Slack is not configured (see docs/slack-setup.md)");
+        if (Date.now() - lastNotifyTest < 3000) throw new HttpError(429, "wait a few seconds between test messages");
+        lastNotifyTest = Date.now();
+        const r = await deps.notifier.sendTest();
+        return send(res, r.ok ? 200 : 502, r.ok ? { ok: true } : { ok: false, error: r.error ?? "failed" });
       }
 
       if (req.method === "GET" && p === "/api/search") {
@@ -359,6 +380,13 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           try { manager.answerQuestion(id, decodeURIComponent(qm[1]), b.answers ?? (typeof b.answer === "string" ? [b.answer] : undefined)); }
           catch (e: any) { throw new HttpError(409, e.message); }
           return send(res, 200, { ok: true });
+        }
+        if (req.method === "POST" && sub === "/notify-mute") {
+          const b = await readJson(req);
+          if (typeof b.muted !== "boolean") throw new HttpError(400, "muted (boolean) required");
+          store.setNotifyMuted(id, b.muted);
+          manager.emit("live", { kind: "session", session: store.getSession(id)! } satisfies LiveMessage);
+          return send(res, 200, sessionView(id));
         }
         if (req.method === "POST" && sub === "/dev-mode") {
           const b = await readJson(req);

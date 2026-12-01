@@ -6,6 +6,8 @@ import { createHandler } from "./server.ts";
 import { detectTailscaleIP, loadOrCreateToken, tcpProbe } from "./net.ts";
 import { childEnvPlan } from "./claude-runner.ts";
 import { resolveCodexPackageDir } from "./agents/codex-home.ts";
+import { loadSlack } from "./slack.ts";
+import { Notifier, cleanPublicUrl } from "./notify.ts";
 
 const cfg = loadConfig();
 const { token, created } = loadOrCreateToken(cfg.tokenPath);
@@ -15,16 +17,25 @@ if (await tcpProbe("127.0.0.1", cfg.port, 500)) {
   process.exit(1);
 }
 
+// Bind only loopback + the Tailscale address; never 0.0.0.0 (design §8.2).
+const tsIP = process.env.MAESTRO_NO_TAILSCALE ? null : await detectTailscaleIP();
+
+// Slack credential files must never be readable by sessions: always-deny paths + sandbox denyRead (design §8.6).
+const secretPaths = [cfg.slack.tokenFile, cfg.slack.webhookFile];
+cfg.claudeSandbox.denyRead = [...new Set([...cfg.claudeSandbox.denyRead, ...secretPaths])];
+
 const store = new Store(cfg.dbPath, { log: (m) => console.log(`[${APP_NAME}] ${m}`) });
 const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg.claudeBin, codexBin: cfg.codexBin,
   defaultModel: cfg.defaultModel, defaultModels: { codex: cfg.codexDefaultModel }, idleMs: cfg.idleMinutes * 60_000, maxRunning: cfg.maxRunning,
   // The CLIs run on this host and always reach the MCP endpoint over loopback (bound below).
   mcpUrl: `http://127.0.0.1:${cfg.port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren,
-  parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000, claudeSandbox: cfg.claudeSandbox });
-const handler = createHandler({ store, manager, token });
+  parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000, claudeSandbox: cfg.claudeSandbox, secretPaths });
+const slack = loadSlack(cfg.slack);
+const publicUrl = cleanPublicUrl(cfg.slack.publicUrl) ?? (tsIP ? `http://${tsIP}:${cfg.port}` : undefined);
+const notifier = new Notifier({ store, source: manager, transport: slack.transport, status: slack.status, problem: slack.problem, detail: cfg.slack.detail, publicUrl,
+  maxPerMinute: cfg.slack.maxPerMinute, log: (m) => console.log(`[${APP_NAME}] ${m}`) });
+const handler = createHandler({ store, manager, token, notifier });
 
-// Bind only loopback + the Tailscale address; never 0.0.0.0 (design §8.2).
-const tsIP = process.env.MAESTRO_NO_TAILSCALE ? null : await detectTailscaleIP();
 const hosts = ["127.0.0.1", ...(tsIP ? [tsIP] : [])];
 const servers: http.Server[] = [];
 for (const host of hosts) {
@@ -52,6 +63,9 @@ console.log(`[${APP_NAME}] Claude Bash sandbox for worker sessions: ${cfg.claude
 console.log(`[${APP_NAME}] parent approval of medium-risk worker requests: ${cfg.parentApprove ? `default for new worker sessions = auto mode (timeout ${cfg.parentApproveTimeoutSec}s, then the user is asked)` : `only for sessions in auto mode (timeout ${cfg.parentApproveTimeoutSec}s); MAESTRO_PARENT_APPROVE=1 makes auto the default for new workers`}`);
 try { console.log(`[${APP_NAME}] Codex chat sandbox profile chat_min reads: :minimal + ${resolveCodexPackageDir(cfg.codexBin)}`); }
 catch (e: any) { console.warn(`[${APP_NAME}] Codex chat sessions will fail to start: ${e.message}`); }
+if (slack.transport) console.log(`[${APP_NAME}] Slack notifications: ON (${slack.status}); message detail: ${cfg.slack.detail ? "ON (truncated command/path of approvals)" : "off (summaries only)"}; links: ${publicUrl ? publicUrl : "none (set MAESTRO_PUBLIC_URL)"}; max ${cfg.slack.maxPerMinute}/min`);
+else console.log(`[${APP_NAME}] Slack notifications: OFF (${slack.status})`);
+if (slack.problem) console.warn(`[${APP_NAME}] Slack: ${slack.problem}`);
 console.log(`[${APP_NAME}] MCP server '${APP_NAME}' at http://127.0.0.1:${cfg.port}${MCP_PATH} (per-session tokens)`);
 console.log(`[${APP_NAME}] token file: ${cfg.tokenPath} (0600)${created ? " - generated now" : ""}`);
 if (created) console.log(`[${APP_NAME}] token: ${token}`);
@@ -65,6 +79,7 @@ let stopping = false;
 const shutdown = async () => {
   if (stopping) return;
   stopping = true;
+  notifier.dispose();
   for (const s of servers) { s.close(); s.closeAllConnections(); }
   await manager.shutdown();
   store.close();

@@ -36,6 +36,7 @@ const P = {
   shield: '<path d="M12 3.5 5 6.5v5c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9v-5z"/>',
   // Codex mark: cloud outline with a ">_" prompt (hand-drawn after OpenAI's artwork supplied by the user; same as brand/codex-mark.svg)
   codex: '<path d="M4.7 14C2.2 12 2.5 8 6.8 6.5C8 2.5 12.5 2.5 14.2 4.8C18 4 20 6.5 20 10.7C22.5 12.5 21 15.5 17.7 17.3C17 20.5 14 22.5 10.3 19.8C7 20.5 4.3 19 4.7 14Z"/><path d="m7.8 9.3 1.8 3-1.8 2.9M12.7 14.9h4"/>',
+  bell: '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
   spark: '<path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
   branch: '<circle cx="7" cy="6" r="2"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="8" r="2"/><path d="M7 8v8M17 10c0 4-4 4-8 6"/>',
@@ -1163,12 +1164,51 @@ function sessionActions(s) {
     arch ? [] : [s.role === "chat" && s.agent !== "codex" && { label: s.dev_mode ? "Disable dev mode" : "Enable dev mode", run: () => toggleDev(s.id) },
       { label: live ? "Stop process (sub-sessions keep running)" : "Stop process", run: () => stopSession(s.id) },
       live && { label: `Stop with ${live} sub-session${live === 1 ? "" : "s"}`, danger: true, run: () => stopSession(s.id, true) }],
+    [{ label: s.notify_muted ? "Unmute Slack notifications" : "Mute Slack notifications", desc: "Per session; the Notifications dialog in the sidebar sets the rest", run: () => muteSession(s.id, !s.notify_muted) }],
     [arch ? { label: "Unarchive", run: () => unarchiveSession(s.id) } : { label: "Archive", run: () => archiveDialog(s.id) },
       { label: "Delete", danger: true, disabled: selfLive || live > 0, desc: selfLive || live > 0 ? "Stop it first (it or a sub-session is running)" : "", run: () => deleteDialog(s.id) }],
   ];
   const out = [];
   for (const g of groups) { const items = g.filter(Boolean); if (!items.length) continue; if (out.length) out.push({ sep: true }); out.push(...items); }
   return out;
+}
+
+async function muteSession(id, muted) {
+  try {
+    const r = await api("POST", `/api/sessions/${id}/notify-mute`, { muted });
+    state.sessions.set(id, { ...state.sessions.get(id), ...r });
+    toast(muted ? "Slack notifications muted for this session" : "Slack notifications on for this session");
+  } catch (e) { toast(e.message); }
+}
+
+// ---- Notifications (Slack, outbound only): status, event kinds, test message ----
+async function notifyDialog() {
+  let info;
+  try { info = await api("GET", "/api/notify"); } catch (e) { toast(e.message); return; }
+  const body = el("div");
+  const on = info.configured;
+  body.append(para(on ? `Slack is on: ${info.mode === "webhook" ? "incoming webhook (one post per event, no threads)" : `channel ${info.channel}, one thread per session`}. ${info.link ? "Messages link back to the session." : "No links (set MAESTRO_PUBLIC_URL)."} ${info.detail ? "Command/path detail is ON." : "Summaries only, no commands or file content."}` : `Slack is off: ${info.status}. See docs/slack-setup.md.`));
+  if (info.problem) body.append(para(info.problem, "warn"));
+  const boxes = {};
+  const list = el("div");
+  for (const k of Object.keys(info.labels || {})) {
+    const lab = el("label", "fld"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !!info.kinds[k]; cb.disabled = !on;
+    cb.style.cssText = "width:auto;margin:0 8px 0 0"; boxes[k] = cb; lab.append(cb, document.createTextNode(info.labels[k])); list.append(lab);
+  }
+  body.append(list);
+  const st = info.stats || {};
+  if (on) body.append(para(`Sent ${st.sent || 0}, failed ${st.failed || 0}, suppressed by rate limit ${st.suppressed || 0}${st.lastError ? `, last error: ${st.lastError}` : ""}.`, "note"));
+  const test = el("button", "btn", "Send test message"); test.type = "button"; test.disabled = !on;
+  const res = el("span", "muted");
+  test.onclick = async () => {
+    test.disabled = true; res.textContent = "Sending…";
+    try { await api("POST", "/api/notify/test", {}); res.textContent = "Sent."; }
+    catch (e) { res.textContent = "Failed: " + e.message; }
+    test.disabled = false;
+  };
+  const row = el("div"); row.style.cssText = "display:flex;gap:10px;align-items:center;margin-top:10px"; row.append(test, res); body.append(row);
+  openDlg({ title: "Notifications", body, ok: "Save", okDisabled: !on,
+    onOk: async () => { await api("POST", "/api/notify/settings", { kinds: Object.fromEntries(Object.entries(boxes).map(([k, cb]) => [k, cb.checked])) }); toast("Notification settings saved"); } });
 }
 
 // ---- modal dialog (rename, archive and delete confirmations) ----
@@ -1483,6 +1523,7 @@ for (const gh of document.querySelectorAll(".sb-gh")) gh.onclick = () => {
 };
 
 // ---- history search (FTS) ----
+$("nav-notify").onclick = () => { if (isNarrow()) setDrawer(false); notifyDialog(); };
 $("nav-search").onclick = () => {
   const f = $("search-form"), open = f.hidden;
   f.hidden = !open; $("nav-search").setAttribute("aria-expanded", String(open));

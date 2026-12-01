@@ -103,6 +103,8 @@ export interface ManagerOptions {
   parentApprove?: boolean;
   /** MAESTRO_CLAUDE_SANDBOX (default off): Claude worker sessions run Bash in Claude Code's own sandbox (only used when `adapters` is not given). */
   claudeSandbox?: { enabled: boolean; denyRead?: string[]; allowRead?: string[] };
+  /** Files that are always denied to sessions besides the data dir (Slack token / webhook files placed elsewhere). */
+  secretPaths?: string[];
   /** How long the parent has to answer before the request falls back to the user card. Default 120 s. */
   parentApproveTimeoutMs?: number;
 }
@@ -605,7 +607,7 @@ export class SessionManager extends EventEmitter {
   policyContext(s: SessionRow): PolicyContext {
     const project = this.o.store.getProject(s.project_id);
     return { role: s.role, workerRole: s.role === "worker" ? s.worker_role ?? "worker" : undefined, profile: profileOf(s), agent: s.agent, cwd: s.cwd, projectDir: project?.path ?? s.cwd,
-      home: this.policyHome, dataDir: this.policyDataDir, rules: project ? this.o.store.listRules(project.id) : [],
+      home: this.policyHome, dataDir: this.policyDataDir, extraDeny: this.o.secretPaths, rules: project ? this.o.store.listRules(project.id) : [],
       mode: s.permission_mode, parentApprove: s.permission_mode === "auto" && !!this.canRouteTo(s) };
   }
 
@@ -1158,7 +1160,7 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
   }
   if (s.role === "maestro") {
     return [head, "You are the Maestro: a cross-project coordinator. You have no file, shell or code tools and no subagents; you act only through the maestro-ai tools.",
-      "list_projects and list_sessions show what exists; start_session opens a chat session in a project (its own agent and model; give it a first message); read_session, send_to_session, stop_session, archive_session and unarchive_session work only on sessions you started (archive only finished ones whose results the user has, if unsure leave them); get_quota shows usage limits (unknown when not reported).",
+      "get_overview is the compact status summary per project (waiting / running / finished / failed); list_projects and list_sessions show what exists; start_session opens a chat session in a project (its own agent and model; give it a first message); read_session, send_to_session, stop_session, archive_session and unarchive_session work only on sessions you started (archive only finished ones whose results the user has, if unsure leave them); get_quota shows usage limits (unknown when not reported).",
       "Do the actual project work by asking the started session, not yourself. Each started session costs quota: start one only when needed and reuse it with send_to_session. ask_user asks the user.",
       "You are never told when a session needs the user; the user sees that in the UI."].join(" ");
   }

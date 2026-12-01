@@ -88,6 +88,11 @@ export const TOOLS: Record<string, ToolDef> = {
     description: "List all sessions across projects: id, project, name, agent, status, needs_input (waiting for the user), one-line goal, mine (you started it).",
     inputSchema: { type: "object", additionalProperties: false, properties: { project: { type: "string", description: "Only this project (name or id)" } } },
   },
+  get_overview: {
+    name: "get_overview",
+    description: "Read-only status summary per project over ALL active (non-archived) sessions, not only the ones you started: counts of running / waiting for the user / finished / failed, the waiting items, last report lines. Start here.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
   list_projects: {
     name: "list_projects",
     description: "List the known projects: id, name, path and how many sessions each has. Projects are created by the user, not by you.",
@@ -136,7 +141,7 @@ export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", 
 /** Design §5.5 gives workers only report_result; it is silent on workers spawning, so they cannot (no nested spawn in M3 step 1). */
 export const WORKER_TOOLS = ["report_result", "ask_user"];
 /** Maestro role (M4b): coordination tools only; read / send / stop / archive / unarchive reach only sessions it started (its descendants). No delete or rename tool exists for any role. */
-export const MAESTRO_TOOLS = ["list_sessions", "list_projects", "start_session", "get_quota", "read_session", "send_to_session", "stop_session", "archive_session", "unarchive_session", "ask_user"];
+export const MAESTRO_TOOLS = ["get_overview", "list_sessions", "list_projects", "start_session", "get_quota", "read_session", "send_to_session", "stop_session", "archive_session", "unarchive_session", "ask_user"];
 
 export function toolsForRole(role: Role, _legacyParentApprove = false): string[] {
   if (role === "chat") return CHAT_TOOLS;
@@ -202,6 +207,48 @@ export class McpTools {
     const r = reportOf(s);
     return { id: s.id, name: s.name, agent: s.agent, ...(s.worker_role && s.worker_role !== "worker" ? { worker_role: s.worker_role } : {}), status: s.status, ...(this.needsInput(s.id) ? { needs_input: true } : {}),
       ...(depth && depth > 1 ? { depth } : {}), ...(r ? { report: `${r.status}: ${oneLine(r.summary, 100)}` } : {}) };
+  }
+
+  /**
+   * get_overview (Maestro): same visibility as list_sessions (every active session of every project except the Maestro itself).
+   * waiting = has a request that is the user's turn (a request still routed to a parent session is not counted); finished / failed
+   * come from the latest report_result or an error status. Capped at MAX_RESULT: projects that do not fit are counted in `more`.
+   */
+  private overview(): string {
+    const waitingBy = new Map<string, { kind: string; text: string }[]>();
+    for (const a of this.manager.listApprovals()) {
+      if (a.routing?.state === "waiting") continue;
+      const l = waitingBy.get(a.sessionId) ?? []; waitingBy.set(a.sessionId, l);
+      l.push(a.question ? { kind: "question", text: oneLine(a.question.items[0]?.text ?? "", 60) } : { kind: "approval", text: `${a.policy?.risk ?? "?"} risk ${a.toolName}` });
+    }
+    interface P { project: string; running: number; waiting: number; finished: number; failed: number; idle: number; waiting_items: any[]; last_reports: string[]; ts: string }
+    const by = new Map<string, P>();
+    for (const s of this.store.listSessions()) {
+      if (s.role === "maestro" || s.project_name === MAESTRO_PROJECT) continue;
+      const p = by.get(s.project_id) ?? { project: s.project_name, running: 0, waiting: 0, finished: 0, failed: 0, idle: 0, waiting_items: [], last_reports: [], ts: "" };
+      by.set(s.project_id, p);
+      const w = waitingBy.get(s.id);
+      const r = reportOf(s);
+      if (w) { p.waiting++; for (const x of w) if (p.waiting_items.length < 4) p.waiting_items.push({ session: s.name, ...x }); }
+      else if (s.status === "error" || (r && (r.status === "failed" || r.status === "blocked"))) p.failed++;
+      else if (["running", "queued", "waking"].includes(s.status)) p.running++;
+      else if (r?.status === "done") p.finished++;
+      else p.idle++;
+      if (r && (!w)) { p.last_reports.push(`${s.name}: ${r.status}: ${oneLine(r.summary, 70)}`); }
+      if (r?.ts && r.ts > p.ts) p.ts = r.ts;
+    }
+    const rows = [...by.values()].sort((a, b) => b.waiting - a.waiting || b.failed - a.failed || b.running - a.running || a.project.localeCompare(b.project));
+    const out: any[] = []; let size = 80;
+    for (const p of rows) {
+      const { ts: _ts, ...r } = p;
+      const row: any = { ...r, last_reports: r.last_reports.slice(-2) };
+      for (const k of ["idle", "waiting_items", "last_reports"]) if (Array.isArray(row[k]) ? !row[k].length : !row[k]) delete row[k];
+      let n = JSON.stringify(row).length + 1;
+      if (size + n > MAX_RESULT - 60 && row.last_reports) { delete row.last_reports; n = JSON.stringify(row).length + 1; }
+      if (size + n > MAX_RESULT - 60) break;
+      out.push(row); size += n;
+    }
+    return fitResult({ projects: out, ...(out.length < rows.length ? { more_projects: rows.length - out.length } : {}) });
   }
 
   async call(caller: SessionRow, name: string, args: any, signal?: AbortSignal): Promise<string> {
@@ -294,6 +341,7 @@ export class McpTools {
         const per = Math.max(60, Math.floor((MAX_RESULT - 80) / Math.max(1, hits.length)) - 90);
         return fitResult({ hits: hits.map((h: any) => ({ seq: h.seq, ts: h.ts, session: h.session_name, kind: h.kind, snippet: clip(h.snippet, Math.min(per, 500)) })) });
       }
+      case "get_overview": return this.overview();
       case "list_projects": {
         const rows = this.store.listProjects().filter((p) => p.name !== MAESTRO_PROJECT);
         const counts = new Map<string, number>();
