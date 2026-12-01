@@ -362,7 +362,7 @@ button.chip { background: none; }
 /* agent tag: coloured, informational only (no hover state, not a control) */
 .ag-tag { flex: none; display: inline-block; font-size: 11px; line-height: 18px; padding: 0 7px; border-radius: 6px; font-weight: 500; white-space: nowrap; cursor: default; background: var(--accent-soft); color: var(--accent); }
 .ag-tag.ag-codex { background: var(--ok-soft); color: var(--ok); }
-.comp-bar > .ag-tag { margin-right: 2px; }
+.comp-bar > .ag-tag { margin-right: 2px; display: inline-flex; align-items: center; box-sizing: border-box; height: 20px; line-height: 1; padding: 2px 7px 0; /* caps + ascenders sit high in the box: +1px so the glyphs, not the box, centre with the model text, ring and send button */ }
 /* the new-session form's agent tag is a button: same look, plus a hover state like the chips */
 button.ag-btn { position: relative; border: 0; font-family: inherit; cursor: pointer; transition: filter .12s; }
 button.ag-btn:hover, button.ag-btn:focus-visible { filter: brightness(1.25); outline: none; }

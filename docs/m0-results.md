@@ -1060,3 +1060,28 @@ Claude haiku chat 与 Codex chat（gpt-5.6-luna）各一次：上传 PNG（640×
 ### T.4 未验证
 - 窗口大小在会话中途换模型（`/model`）或 Claude 1M / 200K 变体切换时的表现；`modelUsage` 有多个模型（子 agent 用别的模型）时取与 init 模型同名的一项，没有则取第一项，没有实际观测。
 - Claude 压缩（auto-compact）后 `iterations` 的形状；Codex 的 `modelContextWindow` 是否为有效窗口（可能小于模型标称值）未与官方文档核对。
+
+## U. 新会话的上下文基线与上下文分类（2026-11-30，Claude Code 2.1.329，codex-cli 0.154.0）
+
+方法：干净环境（ANTHROPIC_API_KEY / OPENAI_API_KEY 未设），临时目录在 /var/tmp，用 `buildClaudeArgs` 的真实参数（haiku）直接起 `claude -p` stream-json，发 “say hi”；Codex 经 `CodexAppServer` 隔离 home；生产路径经进程内 daemon（`startDaemon`）。每项 n=1。
+
+### U.1 基线（第一个 turn，input + cache_read + cache_creation + output）
+- Claude chat（`--tools ""`，不带 MCP、不带指令）：**3,929**（usage input 2 + cache 3,888 + output 38）；`get_context_usage`：System prompt 3,285，Messages 605，总 3,890 / 1,000,000。
+- 同上 + `--append-system-prompt`（我们的 chat 指令 922 字符）：总 4,200，System prompt 3,593（指令约 +308）。
+- Claude 经生产路径（chat + MCP 8 个工具 + 指令）：**6,942**。与上面的裸 chat + 指令对比，MCP 工具定义约 +2.7K（差值估算，未单独取 `mcpTools` 类）。
+- Claude dev 工具集（Bash/Edit/Read/Write）：7,166（System tools 2,984）。worker 工具集（含 Task/Glob/Grep/Task* 等）裸跑 13,886（System tools 9,178）；reviewer 11,388（System tools 7,206）；生产路径 worker（+MCP 2 个工具 + 指令）**14,608**。
+- Codex chat（生产路径，chat_min 权限 + MCP + 指令）：**15,265**（input 15,259，其中 cached 11,776）；Codex worker（生产路径）14,766。
+- Codex 裸线程（隔离 home，无 MCP、无 developerInstructions）：**13,327**；加我们的 developerInstructions（1,065 字符）：13,560（指令约 +233）。所以 Codex 的 ~15K 里 ~13.3K 是 CLI 自带的系统提示 + 内置工具定义，我们的指令约 0.2K，MCP 工具与权限说明约 1.7K（差值估算）。
+- 窗口：Claude haiku 1,000,000，Codex 258,400。
+
+### U.2 CLI 是否暴露分类
+- **Claude：有。** CLI 二进制里有控制请求 `get_context_usage`（也有 `get_usage`，未试）。在 stream-json 里发 `{"type":"control_request","request_id":...,"request":{"subtype":"get_context_usage"}}`，立即得到 `control_response`，`response` 含 `categories:[{id,name,tokens,color,kind}]`（id 见到 system_prompt、system_tools、messages、autocompact_buffer（kind buffer，33,000）、free_space（kind free）；有 MCP 时应有 mcp_tools / skills 等，本次没有 MCP 时数组里不出现）、`totalTokens`、`maxTokens`、`percentage`、`autoCompactThreshold`、`gridRows`（可视化网格，我们不用）、`messageBreakdown`（工具调用 / 结果 / 附件 token，`attachmentsByType` 里有 prompt_snapshot 等）、`mcpTools` / `memoryFiles` / `agents` / `mcpInstructions`（本次空数组）、`apiUsage`。该响应的 totalTokens 与 usage 口径差几十 token（3,890 vs 3,888 + 输出）。
+- 作为 user 消息发 `/context`：未试（`-p` 模式下斜杠命令的行为不在本次范围）；只试了控制请求。
+- **Codex：没有。** `codex app-server generate-json-schema` 里 `ThreadTokenUsage` 只有 `total` / `last`（`TokenUsageBreakdown`：total / input / cachedInput / cacheWriteInput / output / reasoningOutput）与 `modelContextWindow`，没有按类别的数据（搜 context 相关字段只有 contextCompaction、contextWindowExceeded 等无关项）。所以 Codex 面板只显示总量，不编分类。
+
+### U.3 落地
+见 design.md 变更记录三十八：schema v11 `session.context_breakdown`，每个 turn 后请求一次，Codex 面板单段条加一句 “新会话已约 13K（内置指令与工具定义，实测）”。
+
+### U.4 未验证
+- 8s 超时内 `get_context_usage` 在 turn 进行中 / 压缩后 / 有 MCP 与 skills 时的字段；MCP 工具与指令各自的精确 token（只用差值估算）；Codex 各部分只靠与裸线程的差值，且 chat_min 权限描述的占比未单独测；`get_usage` 请求的含义；`/context` 斜杠命令。
+
