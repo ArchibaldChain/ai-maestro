@@ -136,6 +136,11 @@ test("HTTP + SSE: auth, create session, stream, approval allow/deny, usage, rate
     assert.equal(view.total_usage.turns, 3);
     assert.equal(view.context_tokens, 1115); // the LAST call (10+100+1000+5), not the per-turn sum (result.usage counts the call twice in the fake)
     assert.equal(view.context_window, 200000); // result.modelUsage[model].contextWindow
+    for (let i = 0; i < 40 && !(await (await fetch(`${base}/api/sessions/${s.id}`, { headers: auth })).json()).context_breakdown; i++) await new Promise((r) => setTimeout(r, 100));
+    const bd = (await (await fetch(`${base}/api/sessions/${s.id}`, { headers: auth })).json()).context_breakdown; // CLI get_context_usage after the turn (schema v11)
+    assert.equal(bd.total, 1200); assert.equal(bd.max, 200000);
+    assert.deepEqual(bd.categories.map((c: any) => c.id), ["system_prompt", "messages", "autocompact_buffer", "free_space"]);
+    assert.equal(bd.categories[0].color, undefined); // only id/name/tokens/kind are kept
 
     // event log: kinds and append-only
     const evs = await (await fetch(`${base}/api/sessions/${s.id}/events`, { headers: auth })).json();

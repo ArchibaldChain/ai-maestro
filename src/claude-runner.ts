@@ -247,6 +247,8 @@ export class ClaudeRunner extends EventEmitter {
     child.stderr!.on("data", (d: string) => this.emitEvent({ type: "stderr", text: d }));
     child.on("close", (code, signal) => {
       this.exited = true;
+      for (const w of this.ctlWait.values()) w(null);
+      this.ctlWait.clear();
       const ids = [...this.pending.keys()];
       this.pending.clear();
       this.emitEvent({ type: "exit", code, signal, pendingRequestIds: ids });
@@ -277,6 +279,19 @@ export class ClaudeRunner extends EventEmitter {
     this.write({ type: "control_request", request_id: `maestro-mode-${++this.ctlSeq}`, request: { subtype: "set_permission_mode", mode } });
   }
 
+  private ctlWait = new Map<string, (r: any) => void>();
+  /** Our own control_request (e.g. get_context_usage, m0-results U). Resolves with the CLI's response object, or null on timeout / error / exit. */
+  controlRequest(subtype: string, timeoutMs = 8000): Promise<any | null> {
+    if (!this.alive) return Promise.resolve(null);
+    const rid = `maestro-ctl-${++this.ctlSeq}`;
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { this.ctlWait.delete(rid); resolve(null); }, timeoutMs);
+      t.unref();
+      this.ctlWait.set(rid, (r) => { clearTimeout(t); resolve(r); });
+      try { this.write({ type: "control_request", request_id: rid, request: { subtype } }); } catch { clearTimeout(t); this.ctlWait.delete(rid); resolve(null); }
+    });
+  }
+
   /** Answer a can_use_tool control_request (format verified in M0, docs/m0-results.md B.3). */
   respondPermission(requestId: string, d: PermissionDecision) {
     const req = this.pending.get(requestId);
@@ -293,6 +308,11 @@ export class ClaudeRunner extends EventEmitter {
     if (!line.trim()) return;
     let m: any;
     try { m = JSON.parse(line); } catch { this.emitEvent({ type: "parse_error", line }); return; }
+    if (m.type === "control_response" && typeof m.response?.request_id === "string" && this.ctlWait.has(m.response.request_id)) {
+      const w = this.ctlWait.get(m.response.request_id)!; this.ctlWait.delete(m.response.request_id);
+      w(m.response.subtype === "success" ? m.response.response ?? null : null);
+      return; // answers to our own requests do not go to raw.jsonl
+    }
     this.emit("raw", line);
     switch (m.type) {
       case "system":

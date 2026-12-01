@@ -67,6 +67,15 @@ class ClaudeSession implements AgentSession {
     return { applied: true };
   }
 
+  /** Ask the CLI for its own category breakdown (get_context_usage, m0-results U) after a turn; best effort, nothing is invented when it fails. */
+  private async reportContext() {
+    const r = await this.runner.controlRequest("get_context_usage");
+    const cats = Array.isArray(r?.categories) ? r.categories.filter((c: any) => c && typeof c.id === "string" && typeof c.tokens === "number") : [];
+    if (!cats.length || typeof r.totalTokens !== "number" || typeof r.maxTokens !== "number") return;
+    this.sink({ type: "context_breakdown", breakdown: { total: r.totalTokens, max: r.maxTokens, at: new Date().toISOString(),
+      categories: cats.map((c: any) => ({ id: c.id, name: String(c.name ?? c.id), tokens: c.tokens, kind: String(c.kind ?? "used") })) } });
+  }
+
   private ev(kind: Extract<AdapterEvent, { type: "event" }>["kind"], payload: unknown, extra: { text?: string | null; parentToolUseId?: string | null; agentId?: string | null } = {}) {
     this.sink({ type: "event", kind, payload, ...extra });
   }
@@ -135,6 +144,7 @@ class ClaudeSession implements AgentSession {
         const costDelta = Math.max(0, cost - this.lastCost);
         this.lastCost = cost;
         this.turnActive = false;
+        void this.reportContext();
         this.sink({ type: "turn_done", contextTokens: context, contextWindow, costDeltaUsd: costDelta, isError: !!r.is_error,
           usage: { input_tokens: u.input_tokens ?? 0, output_tokens: u.output_tokens ?? 0,
             cache_read_input_tokens: u.cache_read_input_tokens ?? 0, cache_creation_input_tokens: u.cache_creation_input_tokens ?? 0 },

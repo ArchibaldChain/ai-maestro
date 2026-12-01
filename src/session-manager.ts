@@ -1077,6 +1077,11 @@ export class SessionManager extends EventEmitter {
         this.publish({ kind: "rate_limit", info: e.raw, agent, quota: e.quota });
         return;
       }
+      case "context_breakdown": {
+        this.o.store.updateSession(id, { context_breakdown: JSON.stringify(e.breakdown) });
+        this.publish({ kind: "session", session: this.o.store.getSession(id)! });
+        return;
+      }
       case "turn_done": {
         const s = this.o.store.getSession(id)!;
         const total = sumUsage(s.total_usage ? JSON.parse(s.total_usage) : null, e.usage, e.costDeltaUsd);

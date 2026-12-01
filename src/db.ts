@@ -49,6 +49,7 @@ export interface SessionRow {
   interactive: number; // schema v6; 1 = conversational sub-session (spawn_subsession interactive:true)
   permission_mode: PermissionMode; // schema v7; default 'default'
   context_window: number | null; // schema v10; context window size the CLI reported at the last finished turn (NULL = unknown)
+  context_breakdown: string | null; // schema v11; JSON {categories,total,max,at} from Claude get_context_usage (NULL = not reported)
   resolved_model: string | null; // schema v9; model id the CLI reported at its last start (NULL = never started / unknown)
   archived_at: string | null; // schema v8; ISO time = archived (hidden from lists, never wakes), NULL = active
 }

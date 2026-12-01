@@ -235,6 +235,13 @@ END;`);
     name: "session.context_window (model context window reported by the CLI)",
     up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN context_window INTEGER;`); },
   },
+  {
+    // Context breakdown (JSON text) as the CLI itself reports it: Claude's `get_context_usage` control request after each turn
+    // (m0-results U). NULL for Codex (its app-server has no per-category data) and until the first turn finished.
+    version: 11,
+    name: "session.context_breakdown (Claude get_context_usage categories)",
+    up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN context_breakdown TEXT;`); },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

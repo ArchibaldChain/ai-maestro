@@ -106,10 +106,15 @@ export type AdapterEvent =
   | { type: "quota"; quota: Quota; raw: unknown }
   /** The CLI changed its own permission mode (Claude: plan approved via ExitPlanMode switches back to default). */
   | { type: "cli_mode"; mode: string }
+  /** Per-category context breakdown the CLI reported (Claude get_context_usage); never computed by us. */
+  | { type: "context_breakdown"; breakdown: ContextBreakdown }
   /** One user turn finished. */
   | { type: "turn_done"; usage: UsageDelta; costDeltaUsd: number; contextTokens: number | null; /** window size the CLI reported, null = not reported (never guessed) */ contextWindow?: number | null; isError: boolean; payload: unknown; error?: unknown }
   /** Session handle is gone (process exited / thread unloaded). crashed = died mid-turn unexpectedly. */
   | { type: "exit"; crashed: boolean; payload: unknown };
+
+export interface ContextCategory { id: string; name: string; tokens: number; kind: "used" | "buffer" | "free" | string }
+export interface ContextBreakdown { categories: ContextCategory[]; total: number; max: number; at: string }
 
 export type Sink = (e: AdapterEvent) => void;
 

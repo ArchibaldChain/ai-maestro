@@ -37,6 +37,12 @@ rl.on("line", (line) => {
     out({ type: "system", subtype: "status", status: null, permissionMode: permMode, session_id: sessionId });
     return;
   }
+  if (m.type === "control_request" && m.request?.subtype === "get_context_usage") {
+    out({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response: { totalTokens: 1200, maxTokens: 200000, categories: [
+      { id: "system_prompt", name: "System prompt", tokens: 1000, color: "x", kind: "used" }, { id: "messages", name: "Messages", tokens: 200, color: "y", kind: "used" },
+      { id: "autocompact_buffer", name: "Autocompact buffer", tokens: 33000, color: "z", kind: "buffer" }, { id: "free_space", name: "Free space", tokens: 165800, color: "w", kind: "free" }], gridRows: [[1]] } } });
+    return;
+  }
   if (m.type === "control_response") { const w = waiters.get(m.response.request_id); if (w) { waiters.delete(m.response.request_id); w(m.response.response); } return; }
   if (m.type === "user") busy = busy.then(() => turn(m.message.content));
 });

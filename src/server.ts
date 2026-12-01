@@ -8,6 +8,7 @@ import { tokenEquals } from "./net.ts";
 import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
 import { ModelCatalog } from "./models.ts";
 import { buildBrief } from "./handoff.ts";
+import { gitQuery, gitToplevel } from "./worktree.ts";
 import { canonicalRulePattern, isPermissionMode, PERMISSION_MODES } from "./policy.ts";
 import type { Store } from "./db.ts";
 import { StateError, type LiveMessage, type SessionManager } from "./session-manager.ts";
@@ -106,7 +107,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       if (m) { store.setResolvedModel(id, m); s.resolved_model = m; } else noInit.add(id);
     }
     return { ...s, project_name: store.getProject(s.project_id)?.name ?? null, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
-      report: s.report ? JSON.parse(s.report) : null,
+      report: s.report ? JSON.parse(s.report) : null, context_breakdown: s.context_breakdown ? JSON.parse(s.context_breakdown) : null,
       toolset: manager.toolInfo(s), runtime: manager.runtimeInfo(s.id) };
   };
 
@@ -325,6 +326,15 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           try { manager.respondApproval(id, decodeURIComponent(pm[1]), b.allow, b.message); }
           catch (e: any) { throw new HttpError(409, e.message); }
           return send(res, 200, { ok: true });
+        }
+        // Files changed in this session's own worktree (sub-sessions only; a chat session's cwd is the user's tree, not listed). Read-only git.
+        if (req.method === "GET" && sub === "/changes") {
+          const s = store.getSession(id)!;
+          if (!s.worktree || !fs.existsSync(s.worktree) || !gitToplevel(s.worktree)) return send(res, 200, { files: [], more: 0, worktree: !!s.worktree });
+          const files: { status: string; path: string }[] = [];
+          try { for (const l of gitQuery(s.worktree, ["diff", "--name-status", "HEAD"]).split("\n")) { const t = l.split("\t"); if (t.length >= 2) files.push({ status: t[0].slice(0, 1), path: t[t.length - 1] }); } } catch {}
+          try { for (const l of gitQuery(s.worktree, ["ls-files", "--others", "--exclude-standard"]).split("\n")) if (l) files.push({ status: "?", path: l }); } catch {}
+          return send(res, 200, { files: files.slice(0, 50), more: Math.max(0, files.length - 50), worktree: true });
         }
         if (req.method === "GET" && sub === "/handoff") {
           const s = store.getSession(id)!;

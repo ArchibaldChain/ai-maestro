@@ -44,9 +44,9 @@ test("migrations: M1 DB (v0/v1) -> latest keeps data, adds node_id, fixes role C
     const st = new Store(file, { log: (s) => logs.push(s) });
     const db = st.db;
     assert.equal(userVersion(db), LATEST_VERSION);
-    assert.equal(LATEST_VERSION, 10);
+    assert.equal(LATEST_VERSION, 11);
     assert.equal(st.migration.from, 0);
-    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10"]);
+    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11"]);
 
     // backup taken before migrating, and it is the untouched pre-migration DB
     assert.ok(st.migration.backup && fs.existsSync(st.migration.backup));
