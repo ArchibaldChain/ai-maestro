@@ -1,7 +1,8 @@
 import type http from "node:http";
 import { MCP_SERVER_NAME } from "./config.ts";
 import type { EventRow, Role, SessionRow, Store } from "./db.ts";
-import { MAESTRO_PROJECT, type SessionManager } from "./session-manager.ts";
+import { MAESTRO_PROJECT, type PendingApproval, type SessionManager } from "./session-manager.ts";
+import { UNTRUSTED_NOTE, digestText, stripCtrl } from "./digest.ts";
 
 /**
  * The daemon's own MCP server "maestro-ai" (design §2, §5), streamable HTTP at MCP_PATH on the daemon's listeners.
@@ -39,12 +40,12 @@ export const TOOLS: Record<string, ToolDef> = {
   },
   list_children: {
     name: "list_children",
-    description: "List your sub-sessions: id, name, agent, status, needs_input, last report line.",
+    description: "List your sub-sessions: id, name, agent, status, branch, last_activity, last report line, and pending (the open approval request or question: request_id, risk, what, wait_s).",
     inputSchema: { type: "object", additionalProperties: false, properties: { recursive: { type: "boolean", description: "Include deeper descendants" } } },
   },
   read_session: {
     name: "read_session",
-    description: "Read a descendant: summary (report + last reply) by default; full:true pages through the transcript (pass next_cursor as after_seq).",
+    description: "Read a descendant: summary (report, last reply, pending requests with full details) by default; full:true pages through the transcript (pass next_cursor as after_seq).",
     inputSchema: { type: "object", required: ["session_id"], additionalProperties: false, properties: {
       ...idArg, full: { type: "boolean" }, after_seq: { type: "integer", description: "Cursor for full:true" } } },
   },
@@ -155,7 +156,8 @@ const clip = (s: unknown, n: number) => {
   const t = typeof s === "string" ? s : JSON.stringify(s ?? "");
   return t.length > n ? t.slice(0, Math.max(0, n - 1)) + "…" : t;
 };
-const oneLine = (s: unknown, n: number) => clip(String(s ?? "").replace(/\s+/g, " ").trim(), n);
+const oneLine = (s: unknown, n: number) => clip(stripCtrl(String(s ?? "")).replace(/\s+/g, " ").trim(), n);
+const agoText = (ts: string) => { const x = Math.max(0, Math.round((Date.now() - Date.parse(ts)) / 1000)); return x < 60 ? `${x}s` : x < 3600 ? `${Math.round(x / 60)}m` : `${Math.round(x / 3600)}h`; };
 
 /** G4 guard: compact JSON, shrinking the longest string fields until it fits. */
 export function fitResult(obj: unknown, max = MAX_RESULT): string {
@@ -203,10 +205,30 @@ export class McpTools {
 
   private needsInput(id: string) { return this.manager.listApprovals().some((a) => a.sessionId === id); }
 
+  private pendingOf(id: string): PendingApproval[] { return this.manager.listApprovals().filter((a) => a.sessionId === id); }
+
+  /** One open request in short form (list_children) or with the detail a parent needs to explain it (read_session). */
+  private pendingItem(a: PendingApproval, full: boolean) {
+    const risk = a.policy?.risk;
+    const what = a.question ? digestText(a.question.items[0]?.text, full ? 600 : 80) : digestText(a.policy?.summary ?? `${a.toolName} ${JSON.stringify(a.input ?? {})}`, full ? 200 : 80);
+    const base: Record<string, unknown> = { kind: a.question ? "question" : "approval", request_id: a.requestId, ...(risk ? { risk } : {}), what,
+      wait_s: Math.max(0, Math.round((Date.now() - Date.parse(a.ts)) / 1000)) };
+    if (a.routing) base.routing = a.routing.state === "waiting" ? `waiting for parent ${a.routing.parentName}` : "parent did not answer: waits for the user";
+    if (!full) return base;
+    if (a.question) return { ...base, ...(a.question.items.length > 1 ? { more_questions: a.question.items.length - 1 } : {}), ...(a.question.items[0]?.choices?.length ? { choices: a.question.items[0].choices!.slice(0, 6).map((c) => digestText(c, 60)) } : {}) };
+    const target = a.policy?.command ?? a.policy?.paths?.[0]?.path ?? a.input?.file_path ?? a.input?.path ?? a.input?.command;
+    return { ...base, tool: a.toolName, ...(target ? { target: stripCtrl(clip(target, 600)) } : {}), ...(a.policy?.reasons?.length ? { reasons: digestText(a.policy.reasons.join("; "), 300) } : {}),
+      ...(risk === "high" ? { note: "high risk: only the user can decide" } : {}) };
+  }
+
   private row(s: SessionRow, depth?: number) {
     const r = reportOf(s);
-    return { id: s.id, name: s.name, agent: s.agent, ...(s.worker_role && s.worker_role !== "worker" ? { worker_role: s.worker_role } : {}), status: s.status, ...(this.needsInput(s.id) ? { needs_input: true } : {}),
-      ...(depth && depth > 1 ? { depth } : {}), ...(r ? { report: `${r.status}: ${oneLine(r.summary, 100)}` } : {}) };
+    const pend = this.pendingOf(s.id);
+    const act = this.store.lastActivity(s.id);
+    return { id: s.id, name: s.name, agent: s.agent, ...(s.worker_role && s.worker_role !== "worker" ? { worker_role: s.worker_role } : {}), status: s.status, ...(s.branch ? { branch: s.branch } : {}),
+      ...(pend.length ? { pending: this.pendingItem(pend[0], false), ...(pend.length > 1 ? { pending_more: pend.length - 1 } : {}) } : {}),
+      ...(act ? { last_activity: `${agoText(act.ts)} ago` } : {}),
+      ...(depth && depth > 1 ? { depth } : {}), ...(r ? { report: `${r.status}: ${digestText(r.summary, 100)}` } : {}) };
   }
 
   /**
@@ -269,17 +291,19 @@ export class McpTools {
           ? this.store.descendants(caller.id).map((s) => this.row(s, this.store.depth(s.id) - this.store.depth(caller.id)))
           : this.store.children(caller.id).map((s) => this.row(s));
         const out: any[] = [];
-        let size = 40;
+        let size = 90;
         for (const r of rows) { const n = JSON.stringify(r).length + 1; if (size + n > MAX_RESULT - 60) break; out.push(r); size += n; }
-        return fitResult({ children: out, ...(out.length < rows.length ? { more: rows.length - out.length } : {}) });
+        return fitResult({ untrusted: UNTRUSTED_NOTE, children: out, ...(out.length < rows.length ? { more: rows.length - out.length } : {}) });
       }
       case "read_session": {
         const t = this.target(caller, args.session_id);
         if (!args.full) {
           const r = reportOf(t);
-          return fitResult({ id: t.id, name: t.name, agent: t.agent, model: t.model, worker_role: t.worker_role ?? "worker", status: t.status, needs_input: this.needsInput(t.id),
-            cwd: t.cwd, branch: t.branch, report: r ? { status: r.status, summary: clip(r.summary, 700), files_changed: (r.files_changed ?? []).slice(0, 20) } : null,
-            last_reply: clip(lastReply(this.store, t) ?? "", r ? 500 : 1100) });
+          const pend = this.pendingOf(t.id).slice(0, 3).map((a) => this.pendingItem(a, true));
+          return fitResult({ untrusted: UNTRUSTED_NOTE, id: t.id, name: t.name, agent: t.agent, model: t.model, worker_role: t.worker_role ?? "worker", status: t.status, needs_input: pend.length > 0,
+            ...(pend.length ? { pending: pend } : {}), last_activity: ((a) => (a ? `${agoText(a.ts)} ago` : null))(this.store.lastActivity(t.id)),
+            cwd: t.cwd, branch: t.branch, report: r ? { status: r.status, summary: clip(oneLine(r.summary, 700), 700), files_changed: (r.files_changed ?? []).slice(0, 20).map((f: unknown) => oneLine(f, 120)) } : null,
+            last_reply: clip(stripCtrl(lastReply(this.store, t) ?? ""), pend.length ? 350 : r ? 500 : 1100) });
         }
         const after = Number.isFinite(Number(args.after_seq)) ? Number(args.after_seq) : 0;
         const lines: string[] = [];
@@ -291,7 +315,7 @@ export class McpTools {
           if (size + l.length > 1600) { more = true; last = e.seq - 1; break; }
           lines.push(l); size += l.length + 1;
         }
-        return fitResult({ id: t.id, name: t.name, status: t.status, lines, next_cursor: more ? last : null });
+        return fitResult({ untrusted: UNTRUSTED_NOTE, id: t.id, name: t.name, status: t.status, lines, next_cursor: more ? last : null });
       }
       case "send_to_session": {
         const t = this.target(caller, args.session_id);
@@ -339,7 +363,7 @@ export class McpTools {
         const limit = Math.min(Math.max(Number(args.limit) || 5, 1), 20);
         const hits = this.store.search(args.query, { sessionIds: ids, limit });
         const per = Math.max(60, Math.floor((MAX_RESULT - 80) / Math.max(1, hits.length)) - 90);
-        return fitResult({ hits: hits.map((h: any) => ({ seq: h.seq, ts: h.ts, session: h.session_name, kind: h.kind, snippet: clip(h.snippet, Math.min(per, 500)) })) });
+        return fitResult({ untrusted: UNTRUSTED_NOTE, hits: hits.map((h: any) => ({ seq: h.seq, ts: h.ts, session: h.session_name, kind: h.kind, snippet: clip(stripCtrl(h.snippet), Math.min(per, 500)) })) });
       }
       case "get_overview": return this.overview();
       case "list_projects": {
@@ -413,8 +437,9 @@ export class McpTools {
 function transcriptLine(e: EventRow): string | null {
   const p = (() => { try { return JSON.parse(e.payload); } catch { return {}; } })();
   switch (e.kind) {
-    case "user_msg": return `#${e.seq} user${e.trigger && e.trigger !== "user" ? ` (${e.trigger})` : ""}: ${clip(p.text ?? e.text, 400)}`;
-    case "assistant_msg": return `#${e.seq} assistant: ${clip(p.text ?? e.text, 500)}`;
+    case "user_msg": return `#${e.seq} user${e.trigger && e.trigger !== "user" ? ` (${e.trigger})` : ""}: ${clip(stripCtrl(p.text ?? e.text), 400)}`;
+    case "assistant_msg": return `#${e.seq} assistant: ${clip(stripCtrl(p.text ?? e.text), 500)}`;
+    case "approval_req": return `#${e.seq} asked ${p.question ? "the user" : "approval"}: ${oneLine(p.question?.items?.[0]?.text ?? p.policy?.summary ?? p.request?.tool_name, 160)} (req ${p.request_id})`;
     case "tool_use": return `#${e.seq} tool ${p.name}: ${oneLine(JSON.stringify(p.input ?? {}), 160)}`;
     case "tool_result": return `#${e.seq} result${p.is_error ? " (error)" : ""}: ${oneLine(p.content, 160)}`;
     case "approval_resp": return `#${e.seq} approval ${p.tool_name}: ${p.behavior}`;

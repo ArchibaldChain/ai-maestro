@@ -280,6 +280,15 @@ END;`);
       db.exec(`CREATE INDEX inbox_item_session ON inbox_item(session_id, status);`);
     },
   },
+  {
+    // Sub-session activity digest (design §6.4): per-session cursor into the event log. Existing sessions start at the current end, so an upgrade does not replay history.
+    version: 14,
+    name: "session.digest_seq (sub-session activity digest cursor)",
+    up: (db) => {
+      db.exec(`ALTER TABLE session ADD COLUMN digest_seq INTEGER NOT NULL DEFAULT 0;`);
+      db.exec(`UPDATE session SET digest_seq = (SELECT COALESCE(MAX(seq),0) FROM event);`);
+    },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;

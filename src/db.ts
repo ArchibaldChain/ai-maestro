@@ -52,6 +52,7 @@ export interface SessionRow {
   context_breakdown: string | null; // schema v11; JSON {categories,total,max,at} from Claude get_context_usage (NULL = not reported)
   resolved_model: string | null; // schema v9; model id the CLI reported at its last start (NULL = never started / unknown)
   notify_muted: number; // schema v12; 1 = no Slack notifications for this session
+  digest_seq: number; // schema v14; sub-session activity digest cursor: highest event seq already delivered (or skipped) for this session
   archived_at: string | null; // schema v8; ISO time = archived (hidden from lists, never wakes), NULL = active
 }
 
@@ -411,6 +412,15 @@ export class Store {
         e.agent_id ?? null, payload, e.text ?? null);
     return { seq: Number(r.lastInsertRowid), session_id: e.session_id, ts, kind: e.kind, trigger: e.trigger ?? null,
       parent_tool_use_id: e.parent_tool_use_id ?? null, agent_id: e.agent_id ?? null, payload, text: e.text ?? null };
+  }
+
+  /** Highest event seq (0 when there are none). */
+  maxEventSeq(): number { return Number((this.db.prepare("SELECT COALESCE(MAX(seq),0) AS m FROM event").get() as any).m); }
+  /** Digest cursor; not session activity, so updated_at stays. */
+  setDigestSeq(id: string, seq: number) { this.db.prepare("UPDATE session SET digest_seq = ? WHERE id = ?").run(seq, id); }
+  /** Newest event of a session that is not usage / rate-limit bookkeeping: its "last activity". */
+  lastActivity(sessionId: string): { ts: string; kind: EventKind } | undefined {
+    return this.db.prepare("SELECT ts, kind FROM event WHERE session_id = ? AND kind NOT IN ('usage','rate_limit') ORDER BY seq DESC LIMIT 1").get(sessionId) as any;
   }
 
   eventsAfter(afterSeq: number, sessionId?: string, limit = 2000): EventRow[] {

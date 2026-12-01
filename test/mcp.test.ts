@@ -128,7 +128,7 @@ test("spawn_subsession end to end (fake claude): worktree, approval on the child
     const rs = parse((await t.reply(boss.id, /^mcp read_session: /)).event.text);
     assert.equal(rs.report.status, "done"); assert.equal(rs.branch, "maestro/w1");
     t.manager.sendMessage(boss.id, call("read_session", { session_id: child.id, full: true }));
-    const full = parse((await t.reply(boss.id, /^mcp read_session: \{"id"[^]*"lines"/)).event.text);
+    const full = parse((await t.reply(boss.id, /^mcp read_session: \{[^]*"lines"/)).event.text);
     assert.ok(full.lines.some((l: string) => /user \(tool:spawn_subsession\): WRITE hello/.test(l)));
     assert.ok(full.lines.some((l: string) => /approval Write: allow/.test(l)));
     assert.ok(!t.msgs.some((m) => m.kind === "approvals" && m.approvals.some((a) => a.sessionId === child.id)), "no card for the in-worktree write");

@@ -72,7 +72,10 @@ function fakeModel() { const m = argVal("--model"); return m ? ALIASES[m] || m :
 
 async function turn(content) {
   const blocks = Array.isArray(content) ? content : [{ type: "text", text: String(content) }];
-  const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  let text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  // a sub-session activity digest rides in front of the message (design §6.4): logged apart, not part of the message the keywords below look at
+  const dg = /^\[sub-session activity[^\n]*\n[\s\S]*?\n\[end\]\n\n/.exec(text);
+  if (dg) text = text.slice(dg[0].length);
   const images = blocks.filter((b) => b.type === "image").map((b) => {
     const buf = Buffer.from(b.source?.data ?? "", "base64");
     return { media_type: b.source?.media_type, bytes: buf.length, magic: buf.subarray(0, 4).toString("hex") };
@@ -86,6 +89,7 @@ async function turn(content) {
   if (pre.includes("SLOW")) await new Promise((r) => setTimeout(r, 400));
   const denials = [];
   let reply = `echo: ${text}${images.length ? ` [images: ${images.length} ${images.map((i) => `${i.media_type}:${i.bytes}B`).join(",")}]` : ""}`;
+  if (dg) reply += `\nDIGEST:\n${dg[0]}`; // the plain echo shows what rode in front of the message
   if (pre.includes("SHOWMODE")) reply = `mode: ${permMode}`;
   if (pre.includes("EXITPLAN")) { // ExitPlanMode approval: allow -> the CLI switches itself back to default (m0-results K.2)
     const toolUseId = "toolu_" + crypto.randomBytes(6).toString("hex");
