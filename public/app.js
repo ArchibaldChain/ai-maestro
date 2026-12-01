@@ -678,8 +678,8 @@ function createConversation(root, opts) {
     }
     if (p.thread) return { q: `Codex thread ${p.thread}${p.reason ? " · " + p.reason : ""}` };
     if (p.appserver) return { q: `Codex app-server ${p.appserver}${p.thread ? " · thread " + p.thread : ""}` };
-    if (p.archived) return { l: "Archived" + (p.archived.with_sub_sessions ? ` with ${p.archived.with_sub_sessions} sub-session${p.archived.with_sub_sessions === 1 ? "" : "s"}` : p.archived.with_parent ? ` with parent ${p.archived.with_parent}` : "") };
-    if (p.unarchived) return { l: "Unarchived" };
+    if (p.archived) return { l: (p.archived.by === "session" ? `Archived by ${p.archived.decided_by || "a session"}` : "Archived") + (p.archived.with_sub_sessions ? ` with ${p.archived.with_sub_sessions} sub-session${p.archived.with_sub_sessions === 1 ? "" : "s"}` : p.archived.with_parent ? ` with parent ${p.archived.with_parent}` : "") };
+    if (p.unarchived) return { l: p.unarchived.by === "session" ? `Unarchived by ${p.unarchived.decided_by || "a session"}` : "Unarchived" };
     if (p.renamed) return { l: `Renamed: ${p.renamed.from} \u2192 ${p.renamed.to}` };
     if (p.dev_mode != null) return { l: `Dev mode ${p.dev_mode ? "on" : "off"} · ${p.note}` };
     if (p.spawned) return { l: `Started sub-session ${p.spawned.name} (${p.spawned.agent}${p.spawned.worker_role && p.spawned.worker_role !== "worker" ? " · " + p.spawned.worker_role : ""}${p.spawned.branch ? " · " + p.spawned.branch : ""}${p.spawned.interactive ? " · interactive" : ""}${p.spawned.wake_when_done ? " · wakes this session when done" : ""})` };
@@ -1858,9 +1858,16 @@ function renderOutputs(s) {
 }
 function renderKids(s) {
   const L = globalThis.MaestroLogic, c = L.childSummary([...state.sessions.values()], s.id), host = $("pn-kids"); host.textContent = "";
-  $("pn-kids-box").hidden = !c.all.length;
-  if (!c.all.length) return;
-  const sum = [c.running.length && `${c.running.length} running`, c.finished && `${c.finished} finished`, c.failed && `${c.failed} failed`].filter(Boolean);
+  $("pn-kids-box").hidden = !c.all.length && !c.archived;
+  if (!c.all.length && !c.archived) return;
+  const arch = () => {
+    if (!c.archived) return;
+    const b = el("button", "pn-kid pn-arch", `${c.archived} archived`); b.type = "button"; b.title = "Show the Archived section in the sidebar";
+    b.onclick = () => { const g = $("grp-archived"), gh = g.querySelector(".sb-gh"); if (gh.getAttribute("aria-expanded") !== "true") gh.click(); g.scrollIntoView({ block: "nearest" }); };
+    host.append(b);
+  };
+  if (!c.all.length) { $("pn-kids-sum").textContent = `${c.archived} archived`; arch(); return; }
+  const sum = [c.running.length && `${c.running.length} running`, c.finished && `${c.finished} finished`, c.failed && `${c.failed} failed`, c.archived && `${c.archived} archived`].filter(Boolean);
   $("pn-kids-sum").textContent = sum.join(" \u00b7 ");
   const kid = (k) => {
     const b = el("button", "pn-kid"); b.type = "button"; b.title = `${k.name}\n${statusLabel(k)}`;
@@ -1877,6 +1884,7 @@ function renderKids(s) {
     for (const k of done) d.append(kid(k));
     host.append(d);
   }
+  arch();
 }
 function renderContext(s) {
   const L = globalThis.MaestroLogic, ctx = $("pn-ctx"); ctx.textContent = "";
@@ -1926,7 +1934,7 @@ function renderHead() {
   if ((t.role || s.role) === "chat") kv(dl, "Dev mode", t.dev_mode ? "on" : "off");
   if (t.sandbox) { kv(dl, "Sandbox", t.sandbox); kv(dl, "Approvals", t.approval_policy || "?"); }
   kv(dl, "Status", statusLabel(s));
-  if (s.archived_at) kv(dl, "Archived", new Date(s.archived_at).toLocaleString());
+  if (s.archived_at) kv(dl, MaestroLogic.archivedByText(s), new Date(s.archived_at).toLocaleString());
   const par = s.parent_session_id && state.sessions.get(s.parent_session_id);
   if (s.continued_from) { const src = state.sessions.get(s.continued_from); kv(dl, "Continued from", src ? src.name : s.continued_from); }
   if (s.parent_session_id) kv(dl, "Parent", par ? par.name : s.parent_session_id);
@@ -2022,7 +2030,7 @@ function renderArchBar(s) {
   $("dev-toggle").disabled = arch; $("stop").disabled = arch;
   if (!arch) return;
   const b = el("button", "btn", "Unarchive"); b.type = "button"; b.onclick = () => unarchiveSession(s.id);
-  bar.append(el("span", "arch-text", `Archived ${new Date(s.archived_at).toLocaleDateString()}. This session is read-only and never wakes up until you unarchive it.`), b);
+  bar.append(el("span", "arch-text", `${MaestroLogic.archivedByText(s)} on ${new Date(s.archived_at).toLocaleDateString()}. This session is read-only and never wakes up until you unarchive it.`), b);
 }
 // Child view: link back to the parent. Parent view: compact strip of child cards (name, agent, status, last report line).
 function renderTreeBar(s) {

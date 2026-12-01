@@ -271,9 +271,14 @@ test("childSummary / statusDot: running, finished, failed; archived children ign
   const list = [S("p"), k("a", { status: "running" }), k("b", { status: "idle" }), k("c", { status: "error" }), k("d", { status: "idle", report: { status: "failed", summary: "x" } }),
     k("e", { status: "awaiting_input" }), k("f", { status: "dormant", archived_at: "2026-01-02" }), S("z", { parent_session_id: "other" })];
   const c = L.childSummary(list, "p");
-  assert.deepEqual(c.running.map((s: any) => s.id), ["a", "e"]); assert.equal(c.failed, 2); assert.equal(c.finished, 1); assert.equal(c.all.length, 5);
+  assert.deepEqual(c.running.map((s: any) => s.id), ["a", "e"]); assert.equal(c.failed, 2); assert.equal(c.finished, 1); assert.equal(c.all.length, 5); assert.equal(c.archived, 1);
   assert.deepEqual(L.childSummary(list, "none").all, []); assert.deepEqual(L.childSummary(null, "p").all, []);
   assert.deepEqual(["running", "awaiting_input", "error", "idle", "dormant"].map((st) => L.statusDot({ status: st })), ["run", "wait", "bad", "ok", "ok"]);
+});
+
+test("archivedByText: you, a session, unknown", () => {
+  assert.equal(L.archivedByText({ archived_by: "user" }), "Archived by you"); assert.equal(L.archivedByText({ archived_by: "boss" }), "Archived by boss");
+  assert.equal(L.archivedByText({}), "Archived"); assert.equal(L.archivedByText(null), "Archived");
 });
 
 test("Maestro session is not a project group; its children stay roots in their own projects", () => {

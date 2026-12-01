@@ -308,8 +308,11 @@
       .sort((a, b) => (str(a.created_at) > str(b.created_at) ? 1 : str(a.created_at) < str(b.created_at) ? -1 : 0));
     const running = all.filter((s) => RUNNING.has(s.status));
     const failed = all.filter((s) => statusDot(s) === "bad").length;
-    return { running, finished: all.length - running.length - failed, failed, all };
+    const archived = (Array.isArray(sessions) ? sessions : []).filter((s) => isObj(s) && s.parent_session_id === parentId && s.archived_at).length;
+    return { running, finished: all.length - running.length - failed, failed, all, archived };
   }
+  /** "Archived by you" / "Archived by <session>" from the session's archived_by (server: the archive event), else just "Archived". */
+  const archivedByText = (s) => (!isObj(s) || !s.archived_by ? "Archived" : s.archived_by === "user" ? "Archived by you" : `Archived by ${s.archived_by}`);
   /** The hidden Maestro coordinator session (its helper project "_maestro" is never a sidebar group). */
   const isMaestro = (s) => isObj(s) && (s.role === "maestro" || s.project_name === "_maestro");
 
@@ -368,5 +371,5 @@
   }
   const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
 
-  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);
