@@ -55,6 +55,13 @@ export interface SessionRow {
   archived_at: string | null; // schema v8; ISO time = archived (hidden from lists, never wakes), NULL = active
 }
 
+export type InboxStatus = "open" | "resolved" | "info";
+export interface InboxRow {
+  id: number; created_at: string; kind: string; session_id: string | null; session_name: string | null; project: string | null; agent: string | null;
+  summary: string; risk: string | null; category: string | null; request_id: string | null; dedupe_key: string | null;
+  status: InboxStatus; resolved_at: string | null; read_at: string | null; count: number;
+}
+
 export interface ProjectRow { id: string; name: string; path: string; trusted: number; created_at: string; node_id: string }
 
 export interface EventRow {
@@ -263,6 +270,7 @@ export class Store {
       this.db.prepare(`UPDATE session SET continued_from = NULL WHERE continued_from IN (${ph})`).run(...ids);
       this.db.prepare(`UPDATE session SET parent_session_id = NULL WHERE parent_session_id IN (${ph}) AND id NOT IN (${ph})`).run(...ids, ...ids);
       this.db.prepare(`DELETE FROM notify_thread WHERE session_id IN (${ph})`).run(...ids);
+      this.db.prepare(`DELETE FROM inbox_item WHERE session_id IN (${ph})`).run(...ids);
       this.db.prepare(`DELETE FROM session WHERE id IN (${ph})`).run(...ids);
       const n = Number(this.db.prepare(`DELETE FROM event WHERE session_id IN (${ph})`).run(...ids).changes);
       this.db.exec("COMMIT");
@@ -290,6 +298,64 @@ export class Store {
   clearNotifyThread(sessionId: string) { this.db.prepare("DELETE FROM notify_thread WHERE session_id = ?").run(sessionId); }
   /** Does not touch updated_at (the sidebar orders by it; muting is not session activity). */
   setNotifyMuted(id: string, muted: boolean) { this.db.prepare("UPDATE session SET notify_muted = ? WHERE id = ?").run(muted ? 1 : 0, id); }
+
+  /** In-app inbox (schema v13). The session name is the live one when the session still exists. */
+  private readonly inboxSel = `SELECT i.id, i.created_at, i.kind, i.session_id, COALESCE(s.name, i.session_name) AS session_name, i.project, i.agent, i.summary, i.risk, i.category,
+    i.request_id, i.dedupe_key, i.status, i.resolved_at, i.read_at, i.count FROM inbox_item i LEFT JOIN session s ON s.id = i.session_id`;
+  inboxGet(id: number): InboxRow | undefined { return this.db.prepare(`${this.inboxSel} WHERE i.id = ?`).get(id) as any; }
+  inboxByIds(ids: number[]): InboxRow[] {
+    if (!ids.length) return [];
+    return this.db.prepare(`${this.inboxSel} WHERE i.id IN (${ids.map(() => "?").join(",")}) ORDER BY i.id DESC`).all(...ids) as any;
+  }
+  inboxList(o: { unread?: boolean; limit?: number } = {}): InboxRow[] {
+    const lim = Math.max(1, Math.min(o.limit ?? 100, 500));
+    return this.db.prepare(`${this.inboxSel} WHERE ${o.unread ? "i.read_at IS NULL AND i.status != 'resolved'" : "1=1"} ORDER BY i.id DESC LIMIT ?`).all(lim) as any;
+  }
+  /** unread = not read and not resolved (open or informational); needs = still waiting for the user (open approvals/questions). */
+  inboxCounts(): { unread: number; needs: number; total: number } {
+    const r = this.db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(read_at IS NULL AND status != 'resolved'),0) AS unread, COALESCE(SUM(status = 'open'),0) AS needs FROM inbox_item`).get() as any;
+    return { unread: Number(r.unread), needs: Number(r.needs), total: Number(r.total) };
+  }
+  /** Null when the dedupe key already exists. */
+  inboxInsert(r: { kind: string; session_id: string | null; session_name: string | null; project: string | null; agent: string | null; summary: string; risk?: string | null;
+    category?: string | null; request_id?: string | null; dedupe_key?: string | null; status: InboxStatus }): InboxRow | null {
+    const res = this.db.prepare(`INSERT OR IGNORE INTO inbox_item (created_at, kind, session_id, session_name, project, agent, summary, risk, category, request_id, dedupe_key, status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(now(), r.kind, r.session_id, r.session_name, r.project, r.agent, r.summary, r.risk ?? null, r.category ?? null, r.request_id ?? null, r.dedupe_key ?? null, r.status);
+    return Number(res.changes) ? this.inboxGet(Number(res.lastInsertRowid)) ?? null : null;
+  }
+  inboxCoalesceTarget(sessionId: string, kind: string, sinceIso: string): InboxRow | undefined {
+    return this.db.prepare(`${this.inboxSel} WHERE i.session_id = ? AND i.kind = ? AND i.status = 'info' AND i.created_at >= ? ORDER BY i.id DESC LIMIT 1`).get(sessionId, kind, sinceIso) as any;
+  }
+  inboxBump(id: number, summary: string) { this.db.prepare("UPDATE inbox_item SET count = count + 1, summary = ?, read_at = NULL WHERE id = ?").run(summary, id); }
+  /** Open items of a request (or of the whole session when requestId is undefined) become resolved. Returns the ids changed. */
+  inboxResolve(sessionId: string, requestId?: string): number[] {
+    const where = requestId === undefined ? "session_id = ? AND status = 'open'" : "session_id = ? AND request_id = ? AND status = 'open'";
+    const args = requestId === undefined ? [sessionId] : [sessionId, requestId];
+    const ids = (this.db.prepare(`SELECT id FROM inbox_item WHERE ${where}`).all(...args) as { id: number }[]).map((x) => x.id);
+    if (ids.length) this.db.prepare(`UPDATE inbox_item SET status = 'resolved', resolved_at = ? WHERE id IN (${ids.map(() => "?").join(",")})`).run(now(), ...ids);
+    return ids;
+  }
+  inboxOpen(): InboxRow[] { return this.db.prepare(`${this.inboxSel} WHERE i.status = 'open'`).all() as any; }
+  /** ids = those items; undefined = all. Returns the ids that changed. */
+  inboxMarkRead(ids?: number[]): number[] {
+    const sel = ids ? `id IN (${ids.map(() => "?").join(",") || "NULL"}) AND ` : "";
+    const changed = (this.db.prepare(`SELECT id FROM inbox_item WHERE ${sel}read_at IS NULL`).all(...(ids ?? [])) as { id: number }[]).map((x) => x.id);
+    if (changed.length) this.db.prepare(`UPDATE inbox_item SET read_at = ? WHERE id IN (${changed.map(() => "?").join(",")})`).run(now(), ...changed);
+    return changed;
+  }
+  /** Removes resolved items and read informational ones; open items stay. Returns the removed ids. */
+  inboxClear(): number[] {
+    const ids = (this.db.prepare("SELECT id FROM inbox_item WHERE status = 'resolved' OR (status = 'info' AND read_at IS NOT NULL)").all() as { id: number }[]).map((x) => x.id);
+    for (let i = 0; i < ids.length; i += 400) { const part = ids.slice(i, i + 400); this.db.prepare(`DELETE FROM inbox_item WHERE id IN (${part.map(() => "?").join(",")})`).run(...part); }
+    return ids;
+  }
+  /** Retention: older than maxAgeMs, and everything beyond the newest maxItems. Open items are never pruned. Returns the removed ids. */
+  inboxPrune(maxItems: number, maxAgeMs: number): number[] {
+    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+    const ids = (this.db.prepare(`SELECT id FROM inbox_item WHERE status != 'open' AND (created_at < ? OR id NOT IN (SELECT id FROM inbox_item ORDER BY id DESC LIMIT ?))`).all(cutoff, maxItems) as { id: number }[]).map((x) => x.id);
+    for (let i = 0; i < ids.length; i += 400) { const part = ids.slice(i, i + 400); this.db.prepare(`DELETE FROM inbox_item WHERE id IN (${part.map(() => "?").join(",")})`).run(...part); }
+    return ids;
+  }
 
   /** Copy of the DB file taken once, before the first delete of this daemon run (VACUUM INTO, like the migration backups). Null for :memory:. */
   backupBeforeDelete(): string | null {

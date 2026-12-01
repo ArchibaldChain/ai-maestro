@@ -8,6 +8,8 @@ import { Store } from "../src/db.ts";
 import { SessionManager } from "../src/session-manager.ts";
 import { createHandler } from "../src/server.ts";
 import { loadOrCreateToken } from "../src/net.ts";
+import { AttentionFeed } from "../src/attention.ts";
+import { Inbox } from "../src/inbox.ts";
 
 export async function startDaemon(o: { dataDir: string; port?: number; env?: Record<string, string> }) {
   const port = o.port ?? 18000 + Math.floor(Math.random() * 1000);
@@ -18,10 +20,12 @@ export async function startDaemon(o: { dataDir: string; port?: number; env?: Rec
     defaultModel: cfg.defaultModel, defaultModels: { codex: cfg.codexDefaultModel }, idleMs: cfg.idleMinutes * 60_000,
     maxRunning: cfg.maxRunning, mcpUrl: `http://127.0.0.1:${port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren,
     parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000, claudeSandbox: cfg.claudeSandbox });
-  const srv = http.createServer(createHandler({ store, manager, token }));
+  const feed = new AttentionFeed({ store, source: manager });
+  const inbox = new Inbox({ store, feed, source: manager });
+  const srv = http.createServer(createHandler({ store, manager, token, inbox }));
   srv.requestTimeout = 0;
   await new Promise<void>((r, j) => { srv.once("error", j); srv.listen(port, "127.0.0.1", () => r()); });
   const base = `http://127.0.0.1:${port}`;
-  const stop = async () => { await manager.shutdown(); srv.closeAllConnections(); srv.close(); store.close(); };
-  return { base, port, token, store, manager, stop, dbPath: path.resolve(cfg.dbPath) };
+  const stop = async () => { inbox.dispose(); feed.dispose(); await manager.shutdown(); srv.closeAllConnections(); srv.close(); store.close(); };
+  return { base, port, token, store, manager, inbox, stop, dbPath: path.resolve(cfg.dbPath) };
 }

@@ -13,6 +13,7 @@ import { canonicalRulePattern, isPermissionMode, PERMISSION_MODES } from "./poli
 import type { Store } from "./db.ts";
 import { StateError, type LiveMessage, type SessionManager } from "./session-manager.ts";
 import { NOTIFY_KINDS, type Notifier } from "./notify.ts";
+import type { Inbox, InboxChange } from "./inbox.ts";
 import { ATTACHMENT_ID, ATTACH_LIMITS, AttachmentError, EXT_MIME } from "./attachments.ts";
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
@@ -86,7 +87,7 @@ async function readBody(req: http.IncomingMessage, max: number): Promise<Buffer>
   return Buffer.concat(chunks);
 }
 
-export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[]; models?: ModelCatalog; notifier?: Notifier }) {
+export function createHandler(deps: { store: Store; manager: SessionManager; token: string; fsRoots?: string[]; models?: ModelCatalog; notifier?: Notifier; inbox?: Inbox }) {
   const { store, manager, token } = deps;
   const models = deps.models ?? new ModelCatalog({ adapters: manager.adapters, lastDefaultModel: (a) => store.latestDefaultModel(a as any) });
   const fsRoots = deps.fsRoots ?? resolveRoots(process.env.MAESTRO_FS_ROOTS);
@@ -128,8 +129,10 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       else write(m.kind, m);
     };
     manager.on("live", onLive);
+    const onInbox = (c: InboxChange) => write("inbox", c);
+    deps.inbox?.on("change", onInbox);
     const hb = setInterval(() => res.write(": hb\n\n"), 25_000);
-    req.on("close", () => { clearInterval(hb); manager.off("live", onLive); });
+    req.on("close", () => { clearInterval(hb); manager.off("live", onLive); deps.inbox?.off("change", onInbox); });
   };
 
   return async (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -171,6 +174,26 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
           agents: Object.fromEntries([...manager.adapters].map(([k, a]) => [k, { capabilities: a.capabilities }])),
           limits: { max_running: manager.maxRunning, idle_minutes: manager.idleMs / 60_000 },
         });
+      }
+
+      // In-app inbox (design §8.6): UI token only (MCP session tokens never reach /api).
+      if (p === "/api/inbox" && req.method === "GET") {
+        const lim = Number(url.searchParams.get("limit") ?? 100);
+        const unread = ["1", "true"].includes(url.searchParams.get("unread") ?? "");
+        return send(res, 200, { items: deps.inbox?.list({ unread, limit: Number.isFinite(lim) ? lim : 100 }) ?? [], counts: deps.inbox?.counts() ?? { unread: 0, needs: 0, total: 0 } });
+      }
+      if (p === "/api/inbox/read" && req.method === "POST") {
+        if (!deps.inbox) throw new HttpError(409, "the inbox is not available");
+        const b = await readJson(req);
+        if (b.all === true) deps.inbox.markRead();
+        else if (Array.isArray(b.ids) && b.ids.length <= 1000 && b.ids.every((x: unknown) => Number.isInteger(x))) deps.inbox.markRead(b.ids);
+        else throw new HttpError(400, "ids (integers) or all:true required");
+        return send(res, 200, { counts: deps.inbox.counts() });
+      }
+      if (p === "/api/inbox/clear" && req.method === "POST") {
+        if (!deps.inbox) throw new HttpError(409, "the inbox is not available");
+        const n = deps.inbox.clear();
+        return send(res, 200, { removed: n, counts: deps.inbox.counts() });
       }
 
       // Slack notifications (design §8.6): status never contains a credential. UI token only (MCP session tokens never reach /api).

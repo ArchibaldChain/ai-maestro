@@ -8,6 +8,8 @@ import { childEnvPlan } from "./claude-runner.ts";
 import { resolveCodexPackageDir } from "./agents/codex-home.ts";
 import { loadSlack } from "./slack.ts";
 import { Notifier, cleanPublicUrl } from "./notify.ts";
+import { AttentionFeed } from "./attention.ts";
+import { Inbox } from "./inbox.ts";
 
 const cfg = loadConfig();
 const { token, created } = loadOrCreateToken(cfg.tokenPath);
@@ -32,9 +34,12 @@ const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg
   parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000, claudeSandbox: cfg.claudeSandbox, secretPaths });
 const slack = loadSlack(cfg.slack);
 const publicUrl = cleanPublicUrl(cfg.slack.publicUrl) ?? (tsIP ? `http://${tsIP}:${cfg.port}` : undefined);
-const notifier = new Notifier({ store, source: manager, transport: slack.transport, status: slack.status, problem: slack.problem, detail: cfg.slack.detail, publicUrl,
+const log = (m: string) => console.log(`[${APP_NAME}] ${m}`);
+const feed = new AttentionFeed({ store, source: manager, log });
+const inbox = new Inbox({ store, feed, source: manager, log });
+const notifier = new Notifier({ store, source: manager, feed, transport: slack.transport, status: slack.status, problem: slack.problem, detail: cfg.slack.detail, publicUrl,
   maxPerMinute: cfg.slack.maxPerMinute, log: (m) => console.log(`[${APP_NAME}] ${m}`) });
-const handler = createHandler({ store, manager, token, notifier });
+const handler = createHandler({ store, manager, token, notifier, inbox });
 
 const hosts = ["127.0.0.1", ...(tsIP ? [tsIP] : [])];
 const servers: http.Server[] = [];
@@ -79,7 +84,7 @@ let stopping = false;
 const shutdown = async () => {
   if (stopping) return;
   stopping = true;
-  notifier.dispose();
+  notifier.dispose(); inbox.dispose(); feed.dispose();
   for (const s of servers) { s.close(); s.closeAllConnections(); }
   await manager.shutdown();
   store.close();

@@ -252,6 +252,34 @@ END;`);
       db.exec(`CREATE TABLE notify_setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
     },
   },
+  {
+    // In-app notification inbox (design §8.6): attention events (approvals, questions, reports, errors, quota) kept for the web UI.
+    // status: 'open' (approval/question still waiting), 'resolved' (answered / gone), 'info' (informational, nothing to answer).
+    version: 13,
+    name: "inbox_item (in-app notification inbox)",
+    up: (db) => {
+      db.exec(`CREATE TABLE inbox_item (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        session_id TEXT,
+        session_name TEXT,
+        project TEXT,
+        agent TEXT,
+        summary TEXT NOT NULL,
+        risk TEXT,
+        category TEXT,
+        request_id TEXT,
+        dedupe_key TEXT,
+        status TEXT NOT NULL,
+        resolved_at TEXT,
+        read_at TEXT,
+        count INTEGER NOT NULL DEFAULT 1
+      );`);
+      db.exec(`CREATE UNIQUE INDEX inbox_item_dedupe ON inbox_item(dedupe_key);`);
+      db.exec(`CREATE INDEX inbox_item_session ON inbox_item(session_id, status);`);
+    },
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)!.version;
