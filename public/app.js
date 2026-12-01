@@ -1506,9 +1506,16 @@ $("brand").onclick = (ev) => { ev.preventDefault(); $("nav-new").onclick(); };
 const OTHER = "__other__";
 let modelsReq = 0;
 function selText(sel) { const o = sel.options[sel.selectedIndex]; return o ? (o.dataset.short || o.textContent) : ""; }
+// "model" bright, "effort" muted inside one chip (textContent stays the same combined label).
+function setMeLabel(el, parts) {
+  const L = globalThis.MaestroLogic;
+  const m = document.createElement("span"); m.className = "me-m"; m.textContent = L.modelEffortLabel({ ...parts, effort: "" });
+  el.textContent = ""; el.append(m);
+  if (parts.effort) { const e = document.createElement("span"); e.className = "me-e"; e.textContent = " " + L.capFirst(parts.effort); el.append(e); }
+}
 function syncChips() {
   const mdl = $("new-model").value === OTHER ? ($("new-model-other").value.trim() || "Custom model") : selText($("new-model"));
-  $("model-val").textContent = globalThis.MaestroLogic.modelEffortLabel({ agent: selText($("new-agent")), model: mdl, effort: $("new-effort").value });
+  setMeLabel($("model-val"), { agent: selText($("new-agent")), model: mdl, effort: $("new-effort").value });
   const cwd = $("new-cwd").value.trim();
   $("chip-cwd-val").textContent = cwd ? (cwd.split("/").filter(Boolean).pop() || "/") : "Choose folder";
   $("chip-cwd").title = cwd || "Project directory";
@@ -1854,7 +1861,7 @@ function renderModeControls(s) {
     for (const e of choices) es.append(effortOption(e, e));
     if (cur && !choices.includes(cur)) es.append(effortOption(cur, cur));
     es.value = cur;
-    $("effort-val").textContent = L.modelEffortLabel({ model: s.model, effort: cur });
+    setMeLabel($("effort-val"), { model: s.model, effort: cur });
     $("effort-chip").title = "Model: " + (s.model || "default") + (cur ? " \u00b7 effort: " + cur : "");
   };
   render([]);
