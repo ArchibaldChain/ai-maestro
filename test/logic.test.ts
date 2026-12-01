@@ -239,3 +239,52 @@ test("heroMark: Codex gets its own mark, anything else the asterisk", () => {
   assert.equal(L.heroMark("claude"), "spark");
   assert.equal(L.heroMark(undefined), "spark");
 });
+
+test("fmtTok / ctxPercentText / ctxRatioText: compact numbers, no percent without a window", () => {
+  assert.equal(L.fmtTok(39), "39"); assert.equal(L.fmtTok(999), "999"); assert.equal(L.fmtTok(15282), "15.3K"); assert.equal(L.fmtTok(278400), "278.4K");
+  assert.equal(L.fmtTok(1000000), "1M"); assert.equal(L.fmtTok(1500000), "1.5M"); assert.equal(L.fmtTok(null), "-"); assert.equal(L.fmtTok(-1), "-");
+  assert.equal(L.ctxPercentText(15282, 258400), "6% used"); assert.equal(L.ctxPercentText(278400, 1000000), "28% used");
+  assert.equal(L.ctxPercentText(3900, 1000000), "<1% used"); assert.equal(L.ctxPercentText(0, 1000000), "0% used");
+  assert.equal(L.ctxPercentText(15282, null), null); assert.equal(L.ctxPercentText(null, 100), null);
+  assert.equal(L.ctxRatioText(278400, 1000000), "278.4K / 1M"); assert.equal(L.ctxRatioText(15282, null), "15.3K"); assert.equal(L.ctxRatioText(null, 1000), "-");
+});
+
+test("ctxBreakdown: one segment without a CLI breakdown, categories + legend with one; never invented", () => {
+  const none = L.ctxBreakdown(15282, 258400, null);
+  assert.equal(none.detailed, false); assert.deepEqual(none.legend, []); assert.equal(none.segments.length, 1);
+  assert.ok(Math.abs(none.segments[0].frac - 15282 / 258400) < 1e-9);
+  assert.deepEqual(L.ctxBreakdown(15282, null, null).segments, []); // unknown window: no bar
+  assert.deepEqual(L.ctxBreakdown(null, 1000, null).segments, []);
+  const bd = { max: 1000000, categories: [{ id: "system_prompt", name: "System prompt", tokens: 3285, kind: "used" }, { id: "messages", name: "Messages", tokens: 605, kind: "used" },
+    { id: "zero", name: "Zero", tokens: 0, kind: "used" }, { id: "autocompact_buffer", name: "Autocompact buffer", tokens: 33000, kind: "buffer" }, { id: "free_space", name: "Free space", tokens: 963110, kind: "free" }, { id: "x", tokens: "bad" }, null] };
+  const r = L.ctxBreakdown(3890, 1000000, bd);
+  assert.equal(r.detailed, true);
+  assert.deepEqual(r.legend.map((x: any) => x.id), ["system_prompt", "messages", "autocompact_buffer", "free_space"]); // zero / malformed rows dropped
+  assert.deepEqual(r.segments.map((x: any) => x.id), ["system_prompt", "messages", "autocompact_buffer"]); // free space is the track, not a segment
+  assert.equal(r.legend[0].tokensText, "3.3K"); assert.equal(r.legend[0].pctText, "0.3%"); assert.equal(r.legend[3].pctText, "96.3%"); assert.equal(r.legend[2].cls, "c-buf");
+  assert.equal(r.legend[0].cls, "c-sys"); assert.equal(r.legend[1].cls, "c-msg");
+  assert.equal(L.ctxBreakdown(1, 5, { categories: [] }).detailed, false);
+});
+
+test("childSummary / statusDot: running, finished, failed; archived children ignored; oldest first", () => {
+  const k = (id: string, o: any = {}) => S(id, { parent_session_id: "p", ...o });
+  const list = [S("p"), k("a", { status: "running" }), k("b", { status: "idle" }), k("c", { status: "error" }), k("d", { status: "idle", report: { status: "failed", summary: "x" } }),
+    k("e", { status: "awaiting_input" }), k("f", { status: "dormant", archived_at: "2026-01-02" }), S("z", { parent_session_id: "other" })];
+  const c = L.childSummary(list, "p");
+  assert.deepEqual(c.running.map((s: any) => s.id), ["a", "e"]); assert.equal(c.failed, 2); assert.equal(c.finished, 1); assert.equal(c.all.length, 5);
+  assert.deepEqual(L.childSummary(list, "none").all, []); assert.deepEqual(L.childSummary(null, "p").all, []);
+  assert.deepEqual(["running", "awaiting_input", "error", "idle", "dormant"].map((st) => L.statusDot({ status: st })), ["run", "wait", "bad", "ok", "ok"]);
+});
+
+test("Maestro session is not a project group; its children stay roots in their own projects", () => {
+  const m = S("m", { role: "maestro", project_id: "pm", project_name: "_maestro" });
+  const c1 = S("c1", { parent_session_id: "m", project_id: "p1", project_name: "real" }), c2 = S("c2", { parent_session_id: "c1", project_id: "p1", project_name: "real" });
+  const list = [m, c1, c2, S("x", { project_id: "p2", project_name: "other" })];
+  assert.equal(L.isMaestro(m), true); assert.equal(L.isMaestro(c1), false); assert.equal(L.isMaestro(S("h", { project_name: "_maestro" })), true);
+  const g = L.activeTree(list, new Set(), new Set());
+  assert.deepEqual(g.map((x: any) => x.name).sort(), ["other", "real"]);
+  const real = g.find((x: any) => x.name === "real");
+  assert.equal(real.roots.length, 1); assert.equal(real.roots[0].s.id, "c1"); assert.equal(real.roots[0].kids[0].s.id, "c2"); assert.equal(real.count, 2);
+  assert.deepEqual(L.archivedTree([{ ...m, archived_at: "2026-01-02" }, { ...c1, archived_at: "2026-01-02" }]).map((x: any) => x.name), ["real"]);
+  assert.equal(L.buildTree(list, new Set(), new Set()).some((x: any) => x.name === "_maestro"), true); // buildTree itself is unfiltered
+});

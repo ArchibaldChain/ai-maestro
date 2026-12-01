@@ -148,10 +148,13 @@
   <aside id="panel" class="panel" aria-label="Session info" hidden>
     <div class="panel-head"><span>Session</span><button type="button" class="ibtn" id="panel-close" aria-label="Close"><i data-icon="x"></i></button></div>
     <div class="panel-body">
-      <section class="pn-sec"><h3>Environment</h3><dl id="pn-env" class="kv"></dl></section>
+      <section class="pn-sec"><h3>Environment</h3><ul id="pn-env" class="pn-rows"></ul>
+        <details class="pn-det"><summary>Details</summary><dl id="pn-env2" class="kv"></dl></details></section>
       <section class="pn-sec"><h3>Context</h3><div id="pn-ctx"></div></section>
-      <section class="pn-sec"><h3>Tools</h3><div id="pn-tools" class="pn-text"></div></section>
+      <section class="pn-sec" id="pn-kids-box" hidden><h3>Sub-sessions <span id="pn-kids-sum" class="pn-sum"></span></h3><div id="pn-kids"></div></section>
+      <section class="pn-sec" id="pn-out-box" hidden><h3>Outputs</h3><div id="pn-out"></div></section>
       <section class="pn-sec"><h3>Usage</h3><div id="usage" class="pn-text"></div></section>
+      <section class="pn-sec"><details class="pn-det pn-tools"><summary>Tools</summary><div id="pn-tools" class="pn-text"></div></details></section>
       <section class="pn-sec" id="denials-box" hidden><h3>Denied requests <span id="denials-n" class="sb-count">0</span></h3><ul id="denials" class="denials"></ul></section>
       <section class="pn-sec pn-actions">
         <button type="button" class="btn" id="dev-toggle"></button>

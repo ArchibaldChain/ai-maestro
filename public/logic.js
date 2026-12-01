@@ -151,9 +151,9 @@
     return { active, archived };
   }
   /** Project tree of the sessions that are not archived. A child whose parent is archived (unarchived alone) is a root. */
-  const activeTree = (sessions, waiting, pwaiting) => buildTree(partition(sessions).active, waiting, pwaiting);
+  const activeTree = (sessions, waiting, pwaiting) => buildTree(partition(sessions).active.filter((s) => !isMaestro(s)), waiting, pwaiting);
   /** Project tree of the archived sessions only (an archived parent keeps its archived children nested under it). */
-  const archivedTree = (sessions) => buildTree(partition(sessions).archived, null, null);
+  const archivedTree = (sessions) => buildTree(partition(sessions).archived.filter((s) => !isMaestro(s)), null, null);
 
   /**
    * Next enabled entry of a popover menu in direction dir (+1 / -1), wrapping around; separators and disabled items are skipped.
@@ -263,6 +263,56 @@
     return `${f(c.tokens)} / ${f(c.window)} tokens (${pct})`;
   }
 
+  // ---- right panel: context headline / segments / legend, sub-session summary (only data the CLI or the daemon really reported) ----
+  /** 278400 -> "278.4K", 1000000 -> "1M", 39 -> "39", 15282 -> "15.3K". */
+  function fmtTok(n) {
+    const x = num(n);
+    if (x == null) return "-";
+    if (x < 1000) return String(Math.round(x));
+    const t = (v) => String(Math.round(v * 10) / 10);
+    return x < 1e6 ? t(x / 1000) + "K" : t(x / 1e6) + "M";
+  }
+  /** "28% used" / "<1% used"; null when the window is unknown (never guessed). */
+  function ctxPercentText(tokens, window) {
+    const c = ctxRing(tokens, window);
+    if (c.frac == null) return null;
+    return (c.tokens > 0 && c.pct === 0 ? "<1" : String(c.pct)) + "% used";
+  }
+  /** "15.3K / 258.4K"; only the token count when the window is unknown; "-" when nothing is reported. */
+  const ctxRatioText = (tokens, window) => (num(tokens) == null ? "-" : num(window) ? `${fmtTok(tokens)} / ${fmtTok(window)}` : fmtTok(tokens));
+  const CAT_CLASS = { system_prompt: "c-sys", system_tools: "c-tools", mcp_tools: "c-mcp", messages: "c-msg", skills: "c-skill", memory_files: "c-mem", custom_agents: "c-agent" };
+  /**
+   * Bar segments + legend rows from the CLI's own breakdown ({categories:[{id,name,tokens,kind}], max}). `breakdown` null (Codex, or no turn
+   * yet) -> one "Used" segment from the token count and no legend: categories are never invented. Fractions are of the window (the
+   * breakdown's own max when it has one). Free space is the CLI's category, or the remainder when it did not send one.
+   */
+  function ctxBreakdown(tokens, window, breakdown) {
+    const w = num(breakdown && breakdown.max) || num(window) || null;
+    const cats = breakdown && Array.isArray(breakdown.categories) ? breakdown.categories.filter((c) => isObj(c) && num(c.tokens) != null && c.tokens > 0) : [];
+    const frac = (t) => (w ? Math.min(1, t / w) : null);
+    if (!cats.length) {
+      const t = num(tokens);
+      return { window: w, segments: t != null && w && t > 0 ? [{ id: "used", name: "Used", tokens: t, frac: frac(t), cls: "c-msg", kind: "used" }] : [], legend: [], detailed: false };
+    }
+    const pct = (t) => (w ? (t / w * 100).toFixed(1) + "%" : "");
+    const rows = cats.map((c) => ({ id: str(c.id), name: str(c.name || c.id), tokens: c.tokens, tokensText: fmtTok(c.tokens), frac: frac(c.tokens), pctText: pct(c.tokens),
+      kind: str(c.kind) || "used", cls: c.kind === "buffer" ? "c-buf" : c.kind === "free" ? "c-free" : CAT_CLASS[c.id] || "c-other" }));
+    return { window: w, segments: rows.filter((r) => r.kind !== "free"), legend: rows, detailed: true };
+  }
+  const RUNNING = new Set(["running", "waking", "queued", "awaiting_input"]);
+  /** Dot colour class of a session status for the Sub-sessions list. */
+  const statusDot = (s) => (!isObj(s) ? "idle" : s.status === "error" || (isObj(s.report) && s.report.status === "failed") ? "bad" : s.status === "awaiting_input" ? "wait" : RUNNING.has(s.status) ? "run" : "ok");
+  /** Direct children of a session: { running: [s], finished: n, failed: n, all: [s] } (oldest first). Archived children are not counted. */
+  function childSummary(sessions, parentId) {
+    const all = (Array.isArray(sessions) ? sessions : []).filter((s) => isObj(s) && s.parent_session_id === parentId && !s.archived_at)
+      .sort((a, b) => (str(a.created_at) > str(b.created_at) ? 1 : str(a.created_at) < str(b.created_at) ? -1 : 0));
+    const running = all.filter((s) => RUNNING.has(s.status));
+    const failed = all.filter((s) => statusDot(s) === "bad").length;
+    return { running, finished: all.length - running.length - failed, failed, all };
+  }
+  /** The hidden Maestro coordinator session (its helper project "_maestro" is never a sidebar group). */
+  const isMaestro = (s) => isObj(s) && (s.role === "maestro" || s.project_name === "_maestro");
+
   /**
    * The one-line notice under the composer, or null (= no row). Only states the user must notice: waking, queued, error, awaiting input.
    * Idle / dormant / running (the send button is a stop button then) / archived (own banner) show nothing. level: "info" | "warn" | "bad".
@@ -318,5 +368,5 @@
   }
   const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
 
-  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);

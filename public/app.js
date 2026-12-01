@@ -1449,7 +1449,9 @@ function renderTree(host, groups, waiting, pwaiting, pfx) {
 function renderSessions() {
   const { waiting, pwaiting } = waitSets();
   const all = [...state.sessions.values()];
-  const { active, archived } = MaestroLogic.partition(all);
+  const part = MaestroLogic.partition(all);
+  const active = part.active.filter((x) => !MaestroLogic.isMaestro(x)), archived = part.archived.filter((x) => !MaestroLogic.isMaestro(x)); // the Maestro lives behind its nav item, not in a project group
+  renderMaestroNav(waiting, pwaiting);
   const byRecent = (a, b) => (b.updated_at > a.updated_at ? 1 : -1);
   const aw = active.filter((s) => isWaiting(s, waiting, pwaiting)).sort(byRecent);
   const ulA = $("sessions-await");
@@ -1461,6 +1463,19 @@ function renderSessions() {
   $("grp-archived").hidden = archived.length === 0; $("arch-n").textContent = String(archived.length);
   const ah = $("sessions-archived"); ah.textContent = "";
   if (archived.length) renderTree(ah, MaestroLogic.archivedTree(all), new Set(), new Set(), "a:");
+}
+// Status of the Maestro session on its nav item (it has no tree row): dot, needs-input badge, highlighted while it is open.
+function renderMaestroNav(waiting, pwaiting) {
+  const b = $("nav-maestro"), m = [...state.sessions.values()].find((x) => x.role === "maestro" && !x.archived_at);
+  let st = b.querySelector(".nav-st");
+  if (!m) { if (st) st.remove(); b.removeAttribute("aria-current"); return; }
+  if (!st) { st = el("span", "nav-st"); b.append(st); }
+  st.textContent = "";
+  const w = isWaiting(m, waiting, pwaiting), n = state.approvals.filter((a) => a.sessionId === m.id && !(a.routing && a.routing.state === "waiting")).length;
+  if (w) st.append(el("span", "sb-count nav-badge", String(n || 1)));
+  st.append(statusIcon(m.status, w, pwaiting.has(m.id)));
+  b.title = `Maestro: ${STATUS_LABEL[w ? "awaiting_input" : m.status] || m.status}. The cross-project coordinator session (one per daemon): lists projects and sessions, starts sessions`;
+  if (state.current === m.id && state.view === "chat") b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
 }
 for (const gh of document.querySelectorAll(".sb-gh")) gh.onclick = () => {
   const open = gh.getAttribute("aria-expanded") !== "true";
@@ -1792,7 +1807,102 @@ const busy = (s) => s && ["running", "waking", "awaiting_input"].includes(s.stat
 
 function kv(dl, k, v, mono) {
   if (v == null || v === "") return;
-  dl.append(el("dt", null, k)); const dd = el("dd", mono ? "mono" : null, (mono ? "\u200e" : "") + String(v)); dd.title = String(v); dl.append(dd);
+  dl.append(el("dt", null, k)); const dd = el("dd", mono ? "mono" : null, String(v)); dd.title = String(v); dl.append(dd);
+}
+function row(ul, k, v, mono) {
+  if (v == null || v === "") return;
+  const li = el("li", "pn-row"), val = el("span", "pn-v" + (mono ? " mono" : ""), String(v));
+  val.title = String(v); li.append(el("span", "pn-k", k), val); ul.append(li);
+}
+// images the user attached in this session (from its user_msg events) for the Outputs section
+const sessImages = new Map(); // session id -> Map(image id -> { id, w, h })
+function noteImages(e) {
+  if (e.kind !== "user_msg") return;
+  let p; try { p = JSON.parse(e.payload); } catch { return; }
+  for (const i of Array.isArray(p.images) ? p.images : []) {
+    if (!i || !/^[0-9a-f]{64}\.(png|jpg|webp|gif)$/.test(i.id)) continue;
+    if (!sessImages.has(e.session_id)) sessImages.set(e.session_id, new Map());
+    sessImages.get(e.session_id).set(i.id, { id: i.id, w: i.width, h: i.height });
+  }
+}
+// files changed in a sub-session's own worktree (GET /changes, read-only git); refreshed when the session settles
+const changesCache = new Map(); // id -> { key, files, more }
+function refreshChanges(s) {
+  if (!s.worktree || $("panel").hidden) return;
+  const key = s.id + "|" + s.status + "|" + ((s.total_usage && s.total_usage.turns) || 0), have = changesCache.get(s.id);
+  if (have && (have.key === key || have.busy)) return;
+  changesCache.set(s.id, { ...(have || { files: [], more: 0 }), key, busy: true });
+  api("GET", `/api/sessions/${s.id}/changes`).then((r) => { changesCache.set(s.id, { key, files: r.files || [], more: r.more || 0 }); if (state.current === s.id) renderOutputs(s); })
+    .catch(() => { changesCache.set(s.id, { key, files: [], more: 0 }); });
+}
+function renderOutputs(s) {
+  const out = $("pn-out"); out.textContent = "";
+  const imgs = [...(sessImages.get(s.id) || new Map()).values()], ch = changesCache.get(s.id) || { files: [], more: 0 };
+  if (imgs.length) {
+    out.append(el("div", "pn-sub", "Images you attached"));
+    const g = el("div", "pn-thumbs");
+    for (const i of imgs) {
+      const src = `/api/sessions/${s.id}/attachments/${i.id}`, b = el("button", "pn-thumb"); b.type = "button"; b.title = `${i.w}\u00d7${i.h}`; b.setAttribute("aria-label", `Open image ${i.w} by ${i.h}`);
+      const im = el("img"); im.src = src; im.alt = "Attached image"; im.loading = "lazy"; im.decoding = "async"; b.append(im); b.onclick = () => openLightbox(src); g.append(b);
+    }
+    out.append(g);
+  }
+  if (ch.files.length) {
+    out.append(el("div", "pn-sub", `Changed in this worktree (${ch.files.length + ch.more})`));
+    const ul = el("ul", "pn-files");
+    for (const f of ch.files) { const li = el("li"); li.title = f.path; li.append(el("span", "pn-fs fs-" + (f.status === "?" ? "u" : f.status), f.status), el("span", "pn-fp mono", f.path)); ul.append(li); }
+    if (ch.more) ul.append(el("li", "muted small", `+${ch.more} more`));
+    out.append(ul);
+  }
+  $("pn-out-box").hidden = !out.childNodes.length;
+}
+function renderKids(s) {
+  const L = globalThis.MaestroLogic, c = L.childSummary([...state.sessions.values()], s.id), host = $("pn-kids"); host.textContent = "";
+  $("pn-kids-box").hidden = !c.all.length;
+  if (!c.all.length) return;
+  const sum = [c.running.length && `${c.running.length} running`, c.finished && `${c.finished} finished`, c.failed && `${c.failed} failed`].filter(Boolean);
+  $("pn-kids-sum").textContent = sum.join(" \u00b7 ");
+  const kid = (k) => {
+    const b = el("button", "pn-kid"); b.type = "button"; b.title = `${k.name}\n${statusLabel(k)}`;
+    const dot = el("span", "pn-dot d-" + L.statusDot(k)); b.append(dot, el("span", "pn-kn", k.name), el("span", "sb-tag sb-agent", k.agent === "codex" ? "codex" : "claude"));
+    if (k.role === "worker") { const wr = workerRole(k); if (wr !== "worker") b.append(el("span", "sb-tag role-" + wr, wr)); }
+    b.onclick = () => { location.hash = "s=" + k.id; if (window.matchMedia("(max-width: 1100px)").matches) setPanel(false, true); };
+    return b;
+  };
+  const bad = c.all.filter((k) => L.statusDot(k) === "bad"), done = c.all.filter((k) => !c.running.includes(k) && !bad.includes(k));
+  for (const k of c.running) host.append(kid(k));
+  for (const k of bad) host.append(kid(k));
+  if (done.length) {
+    const d = el("details", "pn-det pn-done"); d.append(el("summary", null, `${done.length} finished`));
+    for (const k of done) d.append(kid(k));
+    host.append(d);
+  }
+}
+function renderContext(s) {
+  const L = globalThis.MaestroLogic, ctx = $("pn-ctx"); ctx.textContent = "";
+  if (s.context_tokens == null) { ctx.append(el("div", "muted small", "Context size not reported yet")); return; }
+  const r = L.ctxRing(s.context_tokens, s.context_window), bd = L.ctxBreakdown(s.context_tokens, s.context_window, s.context_breakdown);
+  const head = el("div", "ctx-head"), pct = L.ctxPercentText(s.context_tokens, s.context_window);
+  const lead = el("span", "ctx-pct" + (r.level === "warn" || r.level === "bad" ? " " + r.level : ""), pct || `${Number(s.context_tokens).toLocaleString()} tokens`);
+  const ratio = el("span", "ctx-ratio", L.ctxRatioText(s.context_tokens, s.context_window)); ratio.title = L.ctxText(s.context_tokens, s.context_window);
+  head.append(lead, ratio); ctx.append(head);
+  if (bd.window) {
+    const bar = el("div", "ctx-bar"); bar.setAttribute("role", "img"); bar.setAttribute("aria-label", L.ctxText(s.context_tokens, s.context_window));
+    for (const g of bd.segments) { const i = el("i", g.cls + (bd.detailed ? "" : " " + r.level)); i.style.width = (g.frac * 100) + "%"; i.title = `${g.name}: ${Number(g.tokens).toLocaleString()} tokens`; bar.append(i); }
+    ctx.append(bar);
+  }
+  if (bd.detailed) {
+    const ul = el("ul", "ctx-legend");
+    for (const g of bd.legend) {
+      const li = el("li"); li.title = `${g.name}: ${Number(g.tokens).toLocaleString()} tokens`;
+      li.append(el("i", "ctx-sw " + g.cls), el("span", "ctx-n", g.name), el("span", "ctx-t", g.tokensText), el("span", "ctx-p", g.pctText)); ul.append(li);
+    }
+    ctx.append(ul, el("div", "muted small ctx-note", "Categories as the Claude CLI reports them (get_context_usage), refreshed after each turn."));
+  } else if (s.agent === "codex") {
+    ctx.append(el("div", "muted small ctx-note", "Codex reports only a total (last call's prompt + output) and the window, no per-category breakdown. A new Codex session already starts near 13K tokens: its built-in instructions and tool definitions (observed)."));
+  } else {
+    ctx.append(el("div", "muted small ctx-note", "Last call's prompt + output. The category breakdown arrives after the next turn."));
+  }
 }
 function renderHead() {
   const s = state.sessions.get(state.current); if (!s) return;
@@ -1804,29 +1914,30 @@ function renderHead() {
   renderCtxRing(s);
   // right panel
   const env = $("pn-env"); env.textContent = "";
-  kv(env, "Directory", s.cwd, true);
-  kv(env, "Project", s.project_name);
-  kv(env, "Agent", AGENT_LABEL[s.agent] || s.agent);
-  kv(env, "Model", globalThis.MaestroLogic.sessionModelText(s));
-  kv(env, "Role", (t.role || s.role) === "worker" ? `worker · ${workerRole(s)}${s.interactive ? " · interactive" : ""}` : t.role || s.role);
-  kv(env, "Profile", t.profile);
-  kv(env, "Permission mode", globalThis.MaestroLogic.modeLabel(s.permission_mode));
-  kv(env, "Effort", s.effort || "default");
-  if ((t.role || s.role) === "chat") kv(env, "Dev mode", t.dev_mode ? "on" : "off");
-  if (t.sandbox) { kv(env, "Sandbox", t.sandbox); kv(env, "Approvals", t.approval_policy || "?"); }
-  kv(env, "Status", statusLabel(s));
-  if (s.archived_at) kv(env, "Archived", new Date(s.archived_at).toLocaleString());
+  row(env, "Project", s.project_name);
+  row(env, "Folder", s.cwd, true);
+  row(env, "Agent", AGENT_LABEL[s.agent] || s.agent);
+  row(env, "Model", globalThis.MaestroLogic.sessionModelText(s));
+  row(env, "Role", (t.role || s.role) === "worker" ? `worker \u00b7 ${workerRole(s)}${s.interactive ? " \u00b7 interactive" : ""}` : t.role || s.role);
+  row(env, "Mode", globalThis.MaestroLogic.modeLabel(s.permission_mode));
+  row(env, "Effort", s.effort || "default");
+  const dl = $("pn-env2"); dl.textContent = "";
+  kv(dl, "Profile", t.profile);
+  if ((t.role || s.role) === "chat") kv(dl, "Dev mode", t.dev_mode ? "on" : "off");
+  if (t.sandbox) { kv(dl, "Sandbox", t.sandbox); kv(dl, "Approvals", t.approval_policy || "?"); }
+  kv(dl, "Status", statusLabel(s));
+  if (s.archived_at) kv(dl, "Archived", new Date(s.archived_at).toLocaleString());
   const par = s.parent_session_id && state.sessions.get(s.parent_session_id);
-  if (s.continued_from) { const src = state.sessions.get(s.continued_from); kv(env, "Continued from", src ? src.name : s.continued_from); }
-  if (s.parent_session_id) kv(env, "Parent", par ? par.name : s.parent_session_id);
-  if (s.branch) kv(env, "Branch", s.branch, true);
-  if (s.worktree) kv(env, "Worktree", s.worktree, true);
-  if (s.parent_session_id) kv(env, "Wakes parent", s.wake_when_done ? "yes, when done" : "no (parent polls)");
-  if (s.report) kv(env, "Report", `${s.report.status}: ${s.report.summary}`);
-  kv(env, "Session", s.id, true);
-  const ctx = $("pn-ctx"); ctx.textContent = "";
-  ctx.append(el("div", "big-num", s.context_tokens != null ? Number(s.context_tokens).toLocaleString() : "-"), el("div", "muted small", "tokens in context (last turn)"),
-    ...(s.context_window ? [el("div", "muted small", globalThis.MaestroLogic.ctxText(s.context_tokens, s.context_window) + " of the context window")] : []));
+  if (s.continued_from) { const src = state.sessions.get(s.continued_from); kv(dl, "Continued from", src ? src.name : s.continued_from); }
+  if (s.parent_session_id) kv(dl, "Parent", par ? par.name : s.parent_session_id);
+  if (s.branch) kv(dl, "Branch", s.branch, true);
+  if (s.worktree) kv(dl, "Worktree", s.worktree, true);
+  if (s.parent_session_id) kv(dl, "Wakes parent", s.wake_when_done ? "yes, when done" : "no (parent polls)");
+  if (s.report) kv(dl, "Report", `${s.report.status}: ${s.report.summary}`);
+  kv(dl, "Session", s.id, true);
+  renderContext(s);
+  renderKids(s);
+  renderOutputs(s); refreshChanges(s);
   const tools = t.init_tools ? (t.init_tools.length ? t.init_tools.join(", ") : "none") : `${(t.configured_tools || []).join(", ") || "none"}${s.agent === "codex" ? "" : " (configured; not started yet)"}`;
   const pt = $("pn-tools"); pt.textContent = "";
   pt.append(el("div", null, tools), el("div", "muted small", "MCP: " + ((t.mcp_servers || []).join(", ") || "none")));
@@ -1999,8 +2110,8 @@ async function openSession(id) {
   try {
     const events = await api("GET", `/api/sessions/${id}/events?after=0`);
     if (state.current !== id) return;
-    for (const e of events) { conv.add(e, false); state.lastSeq = e.seq; }
-    for (const e of state.buf) if (e.seq > state.lastSeq) { conv.add(e, true); state.lastSeq = e.seq; }
+    for (const e of events) { noteImages(e); conv.add(e, false); state.lastSeq = e.seq; }
+    for (const e of state.buf) if (e.seq > state.lastSeq) { noteImages(e); conv.add(e, true); state.lastSeq = e.seq; }
   } catch (e) { console.error("openSession", e); toast(e.message); }
   finally { if (state.current === id) { state.loading = false; state.buf = []; renderHead(); } }
   scrollDown(true);
@@ -2077,7 +2188,7 @@ function connect() {
     const e = JSON.parse(m.data);
     if (e.session_id !== state.current) return;
     if (state.loading) { state.buf.push(e); return; }
-    if (e.seq > state.lastSeq) { const nb = nearBottom(); conv.add(e, true); state.lastSeq = e.seq; scrollDown(nb); }
+    if (e.seq > state.lastSeq) { const nb = nearBottom(); noteImages(e); conv.add(e, true); state.lastSeq = e.seq; scrollDown(nb); }
   });
   es.addEventListener("delta", (m) => {
     const d = JSON.parse(m.data);
@@ -2091,7 +2202,7 @@ function connect() {
     api("GET", `/api/sessions/${session.id}`).then((s) => {
       state.sessions.set(s.id, { ...prev, ...s });
       if (state.current === s.id) renderHead();
-      else { const cur = state.sessions.get(state.current); if (cur && state.view === "chat" && (cur.id === s.parent_session_id || cur.parent_session_id === s.id)) renderTreeBar(cur); }
+      else { const cur = state.sessions.get(state.current); if (cur && state.view === "chat" && (cur.id === s.parent_session_id || cur.parent_session_id === s.id)) { renderTreeBar(cur); if (cur.id === s.parent_session_id) renderKids(cur); } }
       renderSessions();
     }).catch(() => {});
   });
