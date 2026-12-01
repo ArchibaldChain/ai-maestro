@@ -26,7 +26,8 @@
     "e2e:maestro": "node scripts/e2e-maestro-real.ts",
     "e2e:sandbox": "node scripts/e2e-sandbox-real.ts",
     "e2e:images": "node scripts/e2e-images-real.ts",
-    "e2e:model": "node scripts/e2e-model-real.ts"
+    "e2e:model": "node scripts/e2e-model-real.ts",
+    "e2e:awareness": "node scripts/e2e-awareness-real.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
