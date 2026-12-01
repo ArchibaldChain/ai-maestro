@@ -262,6 +262,8 @@ body.sb-collapsed #open-sidebar { display: inline-flex; }
 .home { overflow-y: auto; display: flex; }
 .home-inner { margin: auto; padding-top: 24px; padding-bottom: 12vh; }
 .hero { display: flex; flex-direction: column; align-items: center; gap: 14px; margin-bottom: 28px; text-align: center; }
+.hero .mark.big .ic { stroke-width: 1.7; }
+.mark[data-mark=codex] { color: var(--faint); } /* outline mark, muted like the Codex desktop one */
 .hero h1 { font: 400 30px/1.25 var(--serif); margin: 0; letter-spacing: -.01em; color: var(--fg); }
 .composer { background: var(--elev); border: 0; border-radius: 24px; padding: 16px 12px 10px 20px; transition: box-shadow .15s; }
 @media (prefers-color-scheme: light) { .composer { box-shadow: 0 1px 3px rgba(0,0,0,.07), 0 6px 20px rgba(0,0,0,.04); } }
@@ -358,6 +360,10 @@ button.chip { background: none; }
 .ag-tag { flex: none; display: inline-block; font-size: 11px; line-height: 18px; padding: 0 7px; border-radius: 6px; font-weight: 500; white-space: nowrap; cursor: default; background: var(--accent-soft); color: var(--accent); }
 .ag-tag.ag-codex { background: var(--ok-soft); color: var(--ok); }
 .comp-bar > .ag-tag { margin-right: 2px; }
+/* the new-session form's agent tag is a button: same look, plus a hover state like the chips */
+button.ag-btn { position: relative; border: 0; font-family: inherit; cursor: pointer; transition: filter .12s; }
+button.ag-btn:hover, button.ag-btn:focus-visible { filter: brightness(1.25); outline: none; }
+button.ag-btn[aria-expanded=true] { filter: brightness(1.25); }
 /* context ring: arc = used share of the context window, no number inside */
 .ctx-wrap { position: relative; flex: none; display: inline-flex; }
 .ctx-ring { width: 34px; height: 34px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); }
@@ -608,18 +614,20 @@ body.modal { overflow: hidden; }
   .sess-chips .chip { max-width: 112px; padding: 0 6px; gap: 2px; }
   .me-chip { max-width: 48vw; padding: 0 6px; gap: 2px; }
   .chip.icon-only { width: 44px; }
-  /* new-session form: line 1 = project, agent/model/effort, mode; line 2 = +, more, send */
+  /* new-session form: line 1 = +, mode, project; line 2 = agent tag, model, more, send */
   .new-composer .comp-bar { flex-wrap: wrap; row-gap: 6px; }
   .new-composer .chips { display: contents; }
-  .new-composer .comp-bar::after { content: ""; order: 3; flex-basis: 100%; height: 0; }
-  .new-composer #chip-cwd { order: 1; max-width: 118px; }
-  .new-composer #new-model-chip { order: 2; max-width: 190px; }
-  .new-composer #new-mode-chip { order: 3; max-width: 120px; }
-  .new-composer #new-mode-chip .ic { display: none; }
-  .new-composer #new-plus { order: 4; }
-  .new-composer #new-more { order: 5; }
-  .new-composer .send { order: 6; margin-left: auto; }
+  .new-composer .comp-bar > .spacer { display: none; }
+  .new-composer .comp-bar::after { content: ""; order: 4; flex-basis: 100%; height: 0; }
+  .new-composer #new-plus { order: 1; }
+  .new-composer #new-mode-chip { order: 2; max-width: 120px; }
+  .new-composer #chip-cwd { order: 3; max-width: 150px; }
+  .new-composer #new-agent-tag { order: 5; }
+  .new-composer #new-model-chip { order: 6; max-width: 170px; }
+  .new-composer #new-more { order: 7; }
+  .new-composer .send { order: 8; margin-left: auto; }
   .new-composer .chip { flex: 0 1 auto; }
+  button.ag-btn::after { content: ""; position: absolute; inset: -13px -3px; } /* 44px touch target around the small tag */
   .sess-chips .chip > .ic:first-child { display: none; }
   .composer { border-radius: 22px; padding: 14px 8px 8px 16px; }
   .composer.col { padding: 14px 8px 8px 16px; }

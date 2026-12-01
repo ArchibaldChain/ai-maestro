@@ -233,3 +233,9 @@ test("sessionNotice: only waking / queued / error / awaiting input produce a row
   assert.deepEqual(n("awaiting_input"), { text: "Needs input", level: "warn" });
   assert.deepEqual(n("awaiting_input", { waitingForParent: true }), { text: "Waiting for parent", level: "info" });
 });
+
+test("heroMark: Codex gets its own mark, anything else the asterisk", () => {
+  assert.equal(L.heroMark("codex"), "codex");
+  assert.equal(L.heroMark("claude"), "spark");
+  assert.equal(L.heroMark(undefined), "spark");
+});

@@ -34,6 +34,8 @@ const P = {
   bolt: '<path d="M13 3 5 14h6l-1 7 8-11h-6z"/>',
   info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
   shield: '<path d="M12 3.5 5 6.5v5c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9v-5z"/>',
+  // Codex mark: cloud outline with a ">_" prompt (hand-drawn after OpenAI's artwork supplied by the user; same as brand/codex-mark.svg)
+  codex: '<path d="M4.7 14C2.2 12 2.5 8 6.8 6.5C8 2.5 12.5 2.5 14.2 4.8C18 4 20 6.5 20 10.7C22.5 12.5 21 15.5 17.7 17.3C17 20.5 14 22.5 10.3 19.8C7 20.5 4.3 19 4.7 14Z"/><path d="m7.8 9.3 1.8 3-1.8 2.9M12.7 14.9h4"/>',
   spark: '<path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
   branch: '<circle cx="7" cy="6" r="2"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="8" r="2"/><path d="M7 8v8M17 10c0 4-4 4-8 6"/>',
@@ -1522,8 +1524,14 @@ function setMeLabel(el, parts) {
   if (parts.effort) { const e = document.createElement("span"); e.className = "me-e"; e.textContent = " " + L.capFirst(parts.effort); el.append(e); }
 }
 function syncChips() {
+  const L2 = globalThis.MaestroLogic;
   const mdl = $("new-model").value === OTHER ? ($("new-model-other").value.trim() || "Custom model") : selText($("new-model"));
-  setMeLabel($("model-val"), { agent: selText($("new-agent")), agentId: $("new-agent").value, model: mdl, effort: $("new-effort").value });
+  setMeLabel($("model-val"), { model: mdl, effort: $("new-effort").value });
+  const ag = $("new-agent").value, tag = $("new-agent-tag");
+  tag.textContent = selText($("new-agent")); tag.className = "ag-tag ag-btn ag-" + (ag === "codex" ? "codex" : "claude");
+  tag.title = "Agent: " + tag.textContent + " (fixed after creation)";
+  const hm = $("hero-mark"), want = L2.heroMark(ag);
+  if (hm.dataset.mark !== want) { hm.dataset.mark = want; hm.textContent = ""; hm.append(icon(want)); }
   const cwd = $("new-cwd").value.trim();
   $("chip-cwd-val").textContent = cwd ? (cwd.split("/").filter(Boolean).pop() || "/") : "Choose folder";
   $("chip-cwd").title = cwd || "Project directory";
@@ -1599,11 +1607,11 @@ $("new-mode").onchange = syncChips; $("new-effort").onchange = syncChips;
 initNewModes();
 $("new-model-chip").onclick = () => {
   const items = [];
-  selSection(items, "Agent (fixed after creation)", $("new-agent"));
   selSection(items, "Model (fixed after creation)", $("new-model"));
   if ($("new-effort").options.length > 1) selSection(items, "Reasoning effort", $("new-effort"));
-  popMenu($("new-model-chip"), items, { label: "Agent, model and reasoning effort", radio: true });
+  popMenu($("new-model-chip"), items, { label: "Model and reasoning effort", radio: true });
 };
+bindChoice("new-agent-tag", "new-agent", "Agent (fixed after creation)");
 bindChoice("new-mode-chip", "new-mode", "Permission mode");
 $("new-more").onclick = () => {
   const codex = $("new-agent").value === "codex", nm = $("new-name").value.trim();

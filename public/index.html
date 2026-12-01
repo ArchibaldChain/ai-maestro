@@ -75,23 +75,25 @@
 
     <section id="home" class="view home" hidden>
       <div class="home-inner col">
-        <div class="hero"><span class="mark big" aria-hidden="true"></span><h1>What should we work on?</h1></div>
+        <div class="hero"><span class="mark big" id="hero-mark" aria-hidden="true"></span><h1>What should we work on?</h1></div>
         <form id="new-form" class="composer new-composer" autocomplete="off">
           <div id="new-att" class="att-row" hidden></div>
           <textarea id="new-msg" rows="2" placeholder="Describe a task (optional first message)" enterkeyhint="send"></textarea>
           <div class="comp-bar">
             <button type="button" class="ibtn round" id="new-plus" aria-label="Attach images" title="Attach images (or paste / drop them)"><i data-icon="plus"></i></button>
-            <div class="chips">
-              <button type="button" class="chip" id="chip-cwd" aria-haspopup="dialog"><i data-icon="folder"></i><span id="chip-cwd-val">Choose folder</span></button>
-              <button type="button" class="chip sel" id="new-model-chip" title="Agent, model and reasoning effort (agent and model are fixed after creation)" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="model-val">Claude</span><i data-icon="chevDown" class="chip-chev"></i></button>
-              <select id="new-agent" class="state" aria-label="Agent" hidden><option value="claude" data-desc="Claude Code CLI">Claude</option><option value="codex" data-desc="OpenAI Codex CLI">Codex</option></select>
-              <select id="new-model" class="state" aria-label="Model" hidden><option value="">Default</option></select>
-              <select id="new-effort" class="state" aria-label="Reasoning effort" hidden></select>
+            <div class="chips sess-chips">
               <button type="button" class="chip sel" id="new-mode-chip" title="Permission mode (can be changed later)" aria-haspopup="menu" aria-expanded="false"><i data-icon="shield"></i><span class="chip-val" id="new-mode-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
               <select id="new-mode" class="state" aria-label="Permission mode" hidden></select>
-              <button type="button" class="chip icon-only" id="new-more" aria-label="More options" title="More options: dev mode, name" aria-haspopup="menu" aria-expanded="false"><i data-icon="more"></i></button>
-              <input id="new-dev" type="checkbox" hidden aria-label="Dev mode">
+              <button type="button" class="chip" id="chip-cwd" aria-haspopup="dialog"><i data-icon="folder"></i><span id="chip-cwd-val">Choose folder</span></button>
             </div>
+            <span class="spacer"></span>
+            <button type="button" class="ag-tag ag-claude ag-btn" id="new-agent-tag" aria-label="Agent" title="Agent (fixed after creation)" aria-haspopup="menu" aria-expanded="false">Claude</button>
+            <button type="button" class="chip sel me-chip" id="new-model-chip" title="Model and reasoning effort (the model is fixed after creation)" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="model-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
+            <select id="new-agent" class="state" aria-label="Agent" hidden><option value="claude" data-desc="Claude Code CLI">Claude</option><option value="codex" data-desc="OpenAI Codex CLI">Codex</option></select>
+            <select id="new-model" class="state" aria-label="Model" hidden><option value="">Default</option></select>
+            <select id="new-effort" class="state" aria-label="Reasoning effort" hidden></select>
+            <button type="button" class="chip icon-only" id="new-more" aria-label="More options" title="More options: dev mode, name" aria-haspopup="menu" aria-expanded="false"><i data-icon="more"></i></button>
+            <input id="new-dev" type="checkbox" hidden aria-label="Dev mode">
             <button type="submit" class="send" id="new-send" aria-label="Create session" title="Create session"><i data-icon="arrowUp"></i></button>
           </div>
           <div id="pop-cwd" class="pop-in" hidden role="dialog" aria-label="Project directory">

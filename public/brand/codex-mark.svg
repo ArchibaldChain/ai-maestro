@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Hand-drawn after OpenAI's Codex artwork supplied by the user. Placeholder: replace with an original before any public release. The same paths are inlined as the "codex" icon in app.js. -->
+  <path d="M4.7 14C2.2 12 2.5 8 6.8 6.5C8 2.5 12.5 2.5 14.2 4.8C18 4 20 6.5 20 10.7C22.5 12.5 21 15.5 17.7 17.3C17 20.5 14 22.5 10.3 19.8C7 20.5 4.3 19 4.7 14Z"/>
+  <path d="m7.8 9.3 1.8 3-1.8 2.9M12.7 14.9h4"/>
+</svg>

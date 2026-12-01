@@ -237,6 +237,8 @@
     if (!s.resolved_model) return s.model || "default";
     return s.model && s.model !== s.resolved_model ? `${s.resolved_model} (requested: ${s.model})` : s.resolved_model;
   }
+  // Which big mark the new-session hero shows: Codex has its own, everything else the Claude-style asterisk.
+  const heroMark = (agent) => (agent === "codex" ? "codex" : "spark");
   const modelEffortLabel = (parts) => [parts.agent, parts.model || "Default", capFirst(parts.effort)].filter(Boolean).join(" \u00b7 ");
 
   // ---- context ring (composer): tokens of the last turn's prompt vs the model's context window, both as reported by the CLI ----
@@ -316,5 +318,5 @@
   }
   const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B");
 
-  root.MaestroLogic = { IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
+  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep };
 })(globalThis);
