@@ -991,6 +991,7 @@ function show(view) {
   document.body.classList.toggle("in-chat", view === "chat");
   if (view !== "chat") { $("title").textContent = view === "home" ? "New session" : view === "inbox" ? "Inbox" : "Maestro"; setPanel(false, true); }
   $("panel-toggle").hidden = view !== "chat";
+  if (view !== "chat") { $("mode-badge").hidden = true; $("role-tag").hidden = true; }
   $("title-btn").classList.toggle("static", view !== "chat");
 }
 function showLogin() { show("login"); if (state.es) { state.es.close(); state.es = null; } }
@@ -1205,7 +1206,7 @@ function renderInboxAll() {
 function renderInboxBadge() {
   const b = $("inbox-badge"), n = state.inboxCounts.unread;
   b.textContent = ""; b.hidden = n <= 0;
-  if (n > 0) { b.append(el("span", "sb-count nav-badge", n > 99 ? "99+" : String(n))); }
+  if (n > 0) { b.append(el("span", "ib-nbadge", n > 99 ? "99+" : String(n))); }
   $("nav-notify").title = n > 0 ? `Inbox: ${n} unread` : "Inbox: approvals, questions and results that need you";
   if (state.view === "inbox") $("nav-notify").setAttribute("aria-current", "page"); else $("nav-notify").removeAttribute("aria-current");
 }
