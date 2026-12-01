@@ -1392,8 +1392,12 @@ function sessionRow(s, waiting, o = {}) {
   b.title = `${s.name}\n${s.cwd}\n${AGENT_LABEL[s.agent] || s.agent} · ${globalThis.MaestroLogic.sessionModelText(s).replace(/^default$/, "default model")} · ${roleLabel(s)} · ${statusLabel(s)}`;
   const t = el("span", "sb-title", s.name);
   b.append(t);
-  if (s.agent === "codex") b.append(el("span", "sb-tag", "codex"));
-  if (o.depth && s.role === "worker") { const wr = workerRole(s); b.append(el("span", "sb-tag" + (wr !== "worker" ? " role-" + wr : ""), (s.interactive ? "chat · " : "") + (s.branch ? wr + " · " + s.branch.replace(/^maestro\//, "") : wr))); }
+  b.append(el("span", "sb-tag sb-agent", s.agent === "codex" ? "codex" : "claude"));
+  // role tags only when they carry information: the default "worker" is noise
+  const info = [];
+  if (s.role === "maestro") info.push("maestro");
+  if (o.depth && s.role === "worker") { const wr = workerRole(s); if (wr !== "worker") info.push(wr); if (s.interactive) info.push("interactive"); if (s.branch) info.push(s.branch.replace(/^maestro\//, "")); if (wr !== "worker") b.append(el("span", "sb-tag role-" + wr + " sb-role", info.join(" \u00b7 "))); else if (info.length) b.append(el("span", "sb-tag sb-role", info.join(" \u00b7 "))); }
+  else if (info.length) b.append(el("span", "sb-tag sb-role", info.join(" \u00b7 ")));
   if (o.collapsed && o.kids && o.kids.length) {
     const parts = [];
     if (o.rollup > 0) parts.push(`${o.rollup} need input`);
