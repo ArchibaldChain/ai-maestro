@@ -111,3 +111,16 @@ export function removeWorktree(projectDir: string, wtPath: string, branch: strin
   try { git(projectDir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]); } catch { return; }
   git(projectDir, ["branch", "-d", branch]);
 }
+
+/**
+ * Read-only: does this session's worktree hold work that exists nowhere else? `dirty` = uncommitted / untracked files in the
+ * worktree, `ahead` = commits of the branch not in the project's current HEAD. Used for the archive warning (nothing is removed).
+ */
+export function worktreeWork(projectDir: string, wtPath: string, branch: string): { dirty: boolean; ahead: number } | null {
+  try {
+    const dirty = fs.existsSync(wtPath) ? git(wtPath, ["status", "--porcelain"]) !== "" : false;
+    let ahead = 0;
+    try { git(projectDir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]); ahead = Number(git(projectDir, ["rev-list", "--count", `HEAD..${branch}`])) || 0; } catch { /* branch gone */ }
+    return { dirty, ahead };
+  } catch { return null; }
+}

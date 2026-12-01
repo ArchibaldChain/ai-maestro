@@ -7,7 +7,7 @@ import { MCP_SERVER_NAME } from "./config.ts";
 import { createAdapterRegistry } from "./agents/registry.ts";
 import { attachmentPath, removeAttachments, resolveImages, scrubRaw, storeImage, toRef, type AgentImage, type ImageRef } from "./attachments.ts";
 import { toolsForRole } from "./mcp.ts";
-import { checkWorktree, createWorktree, gitToplevel, removeWorktree, SUBSESSION_NAME, type WorktreeCheck } from "./worktree.ts";
+import { checkWorktree, createWorktree, gitToplevel, removeWorktree, worktreeWork, SUBSESSION_NAME, type WorktreeCheck } from "./worktree.ts";
 import { decide, effectiveTier, isPermissionMode, PERMISSION_MODES, type Decision, type PermissionMode, type PolicyContext } from "./policy.ts";
 import type { AdapterEvent, AdapterRegistry, AgentAdapter, AgentSession, ApprovalRequest, QuestionItem, Quota, SessionSpec } from "./agents/types.ts";
 import { WORKER_ROLES, type AgentKind, type EventRow, type PermissionProfile, type Role, type SessionRow, type SessionStatus, type Store, type WorkerRole } from "./db.ts";
@@ -885,7 +885,7 @@ export class SessionManager extends EventEmitter {
     }
   }
 
-  // ---- archive / unarchive / delete / rename (UI only; the HTTP handler is the sole caller, MCP tokens cannot reach them) ----
+  // ---- archive / unarchive / delete / rename (rename / delete: UI only, MCP tokens cannot reach them; archive / unarchive also have the MCP tools archive_session / unarchive_session, descendants only) ----
 
   private isBusy(id: string): boolean {
     const l = this.live.get(id);
@@ -895,37 +895,54 @@ export class SessionManager extends EventEmitter {
   /**
    * Archive a session and every active descendant. A running one must be stopped first: with `stop` it is stopped here (the
    * caller asked for it after a confirm), without it a StateError lists what is running. Archived sessions never wake.
+   * `by` = the session that archived it through the MCP tool archive_session (default: the user via the UI). Nothing is deleted:
+   * worktrees and branches stay; `warnings` lists worktrees with uncommitted or unmerged work.
    */
-  async archiveSession(id: string, o: { stop?: boolean } = {}): Promise<{ archived: string[]; stopped: string[] }> {
+  async archiveSession(id: string, o: { stop?: boolean; by?: { name: string } } = {}): Promise<{ archived: string[]; stopped: string[]; warnings: string[] }> {
     const root = this.o.store.getSession(id);
     if (!root) throw new Error("no such session");
     if (root.archived_at) throw new StateError("session is already archived");
     const set = [root, ...this.o.store.descendants(id)];
     const busy = set.filter((s) => this.isBusy(s.id));
-    if (busy.length && !o.stop) throw new StateError(`stop first: ${busy.map((s) => s.name).join(", ")} ${busy.length === 1 ? "is" : "are"} running`);
+    if (busy.length && !o.stop) throw new StateError(`stop first: ${busy.map((s) => s.name).join(", ")} ${busy.length === 1 ? "is" : "are"} running (call again with stop:true to stop and archive)`);
     const stopped = busy.length ? (await this.stopTree(id, "cascade")).map((s) => s.id) : [];
     const still = set.filter((s) => this.isBusy(s.id));
     if (still.length) throw new StateError(`could not stop ${still.map((s) => s.name).join(", ")} yet (still starting); try again`);
+    const warnings = this.worktreeWarnings(set);
     const at = new Date().toISOString();
+    const who = o.by ? { by: "session", decided_by: o.by.name } : { by: "user" };
     for (const s of set) {
       for (const k of [...this.approvals.keys()].filter((k) => k.startsWith(`${s.id}/`))) this.dropApproval(k);
       this.o.store.updateSession(s.id, { archived_at: at });
-      this.record(s.id, { kind: "status", trigger: "user", payload: { archived: { by: "user", ...(s.id === id ? { with_sub_sessions: set.length - 1 } : { with_parent: root.name }) } } });
+      this.record(s.id, { kind: "status", trigger: o.by ? "tool:archive_session" : "user", payload: { archived: { ...who, ...(s.id === id ? { with_sub_sessions: set.length - 1 } : { with_parent: root.name }) } } });
       this.publish({ kind: "session", session: this.o.store.getSession(s.id)! });
     }
     this.publish({ kind: "approvals", approvals: this.listApprovals() });
-    return { archived: set.map((s) => s.id), stopped };
+    return { archived: set.map((s) => s.id), stopped, warnings };
+  }
+
+  private worktreeWarnings(set: SessionRow[]): string[] {
+    const out: string[] = [];
+    for (const s of set) {
+      if (!s.worktree || !s.branch) continue;
+      const project = this.o.store.getProject(s.project_id);
+      const w = project ? worktreeWork(project.path, s.worktree, s.branch) : null;
+      if (!w) continue;
+      const parts = [w.dirty && "uncommitted changes", w.ahead > 0 && `${w.ahead} commit${w.ahead === 1 ? "" : "s"} not merged into the project's branch`].filter(Boolean);
+      if (parts.length) out.push(`${s.name} (branch ${s.branch}): ${parts.join(" and ")}`);
+    }
+    return out;
   }
 
   /** Unarchive a session and the descendants that are archived (they went away with it). Status stays dormant/idle: it wakes on the next message. */
-  unarchiveSession(id: string): { unarchived: string[] } {
+  unarchiveSession(id: string, o: { by?: { name: string } } = {}): { unarchived: string[] } {
     const root = this.o.store.getSession(id);
     if (!root) throw new Error("no such session");
     if (!root.archived_at) throw new StateError("session is not archived");
     const set = [root, ...this.o.store.descendants(id, true).filter((s) => s.archived_at)];
     for (const s of set) {
       this.o.store.updateSession(s.id, { archived_at: null });
-      this.record(s.id, { kind: "status", trigger: "user", payload: { unarchived: { by: "user" } } });
+      this.record(s.id, { kind: "status", trigger: o.by ? "tool:unarchive_session" : "user", payload: { unarchived: o.by ? { by: "session", decided_by: o.by.name } : { by: "user" } } });
       this.publish({ kind: "session", session: this.o.store.getSession(s.id)! });
     }
     return { unarchived: set.map((s) => s.id) };
@@ -1141,7 +1158,7 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
   }
   if (s.role === "maestro") {
     return [head, "You are the Maestro: a cross-project coordinator. You have no file, shell or code tools and no subagents; you act only through the maestro-ai tools.",
-      "list_projects and list_sessions show what exists; start_session opens a chat session in a project (its own agent and model; give it a first message); read_session and send_to_session work only on sessions you started; get_quota shows usage limits (unknown when not reported).",
+      "list_projects and list_sessions show what exists; start_session opens a chat session in a project (its own agent and model; give it a first message); read_session, send_to_session, stop_session, archive_session and unarchive_session work only on sessions you started (archive only finished ones whose results the user has, if unsure leave them); get_quota shows usage limits (unknown when not reported).",
       "Do the actual project work by asking the started session, not yourself. Each started session costs quota: start one only when needed and reuse it with send_to_session. ask_user asks the user.",
       "You are never told when a session needs the user; the user sees that in the UI."].join(" ");
   }
@@ -1149,7 +1166,7 @@ export function instructionsFor(s: Pick<SessionRow, "name" | "agent" | "role" | 
   return [head, `Project: ${s.cwd}.`, profile !== "chat" ? "Dev mode: you also have file and shell tools."
       : s.agent === "codex" ? "Your shell runs in a sandbox that sees only minimal system files: not the project, not the home directory, no network; nothing it writes is kept; approval requests are declined." : "You have no file or shell tools.",
     `To read or change code, run commands or do other project work, delegate with the ${MCP_SERVER_NAME} tool spawn_subsession (one clear, self-contained task each; in a git project it runs in its own worktree and branch).`,
-    "Set wake_when_done:true to get a short message when it finishes; otherwise check with list_children / read_session. Use send_to_session for follow-ups and stop_session to stop one.",
+    "Set wake_when_done:true to get a short message when it finishes; otherwise check with list_children / read_session. Use send_to_session for follow-ups and stop_session to stop one. When a worker is done and you have read its report, you may archive_session it (kept, the user can unarchive); never one with open questions or unmerged work the user was not told about; if unsure leave it.",
     "If the user wants to talk with a sub-session directly (e.g. \"open a Claude and a Codex conversation\"), spawn it with interactive:true (task optional). Each sub-session costs quota: do not spawn for things you can answer yourself.",
     "To ask the user a question and wait for the answer, call ask_user (question, optional choices); use it only for decisions or facts only the user has.",
     parentApproveSec > 0 ? `A sub-session's medium-risk approval request reaches you as a message starting with "[approval request from subsession". Answer it with approve_request (allow true/false, optional message). Allow only what that sub-session's task clearly needs, deny when unsure; unanswered requests go to the user after ${Math.round(parentApproveSec)}s.` : ""].filter(Boolean).join(" ");

@@ -230,6 +230,12 @@ export class Store {
       .get(sessionId, ...kinds) as EventRow | undefined;
   }
 
+  /** Who archived a session: "user" or the name of the session that did it (latest archive event); null when unknown. */
+  archivedBy(sessionId: string): string | null {
+    const e = this.db.prepare("SELECT payload FROM event WHERE session_id = ? AND kind = 'status' AND payload LIKE '%\"archived\"%' ORDER BY seq DESC LIMIT 1").get(sessionId) as { payload: string } | undefined;
+    try { const a = e ? JSON.parse(e.payload).archived : null; return a ? (a.by === "session" ? String(a.decided_by ?? "a session") : "user") : null; } catch { return null; }
+  }
+
   /** Active sessions (archived ones only with `archived: true`, which returns just those). */
   listSessions(o: { archived?: boolean } = {}): (SessionRow & { project_name: string })[] {
     return this.db.prepare(`SELECT s.*, p.name AS project_name FROM session s JOIN project p ON p.id = s.project_id

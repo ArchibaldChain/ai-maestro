@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { Store } from "../src/db.ts";
 import { SessionManager, type LiveMessage } from "../src/session-manager.ts";
 import { createHandler } from "../src/server.ts";
-import { McpTools } from "../src/mcp.ts";
+import { McpTools, CHAT_TOOLS, WORKER_TOOLS, MAESTRO_TOOLS, TOOLS, toolsForRole } from "../src/mcp.ts";
 import { createWorktree } from "../src/worktree.ts";
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-claude.mjs");
@@ -256,11 +256,11 @@ test("archive / unarchive / delete / rename are UI-token only: MCP session token
       }
     }
     assert.ok(t.store.getSession(kid.id)); assert.equal(t.store.getSession(kid.id)!.archived_at, null); assert.equal(t.store.getSession(kid.id)!.name, "kid");
-    // there is no MCP tool for any of it
+    // there is no MCP tool for delete / rename (archive / unarchive exist, descendants only, see below)
     for (const role of ["chat", "worker", "maestro"] as const) {
-      const tools = (await import("../src/mcp.ts")).toolsForRole(role);
-      assert.ok(!tools.some((n) => /archive|delete|rename/.test(n)), role);
+      assert.ok(!toolsForRole(role).some((n) => /delete|rename/.test(n)), role);
     }
+    assert.ok(!Object.keys(TOOLS).some((n) => /delete|rename/.test(n)));
   } finally { await t.close(); }
 });
 
@@ -276,5 +276,111 @@ test("rename: PATCH name (UI), trimmed, unique per project, logged", async () =>
     assert.equal((await t.api("PATCH", `/api/sessions/${b.id}`, { name: "New name" })).status, 409);
     assert.equal((await t.api("PATCH", `/api/sessions/${b.id}`, { name: "  " })).status, 400);
     assert.equal((await t.api("PATCH", `/api/sessions/${b.id}`, {})).status, 400);
+  } finally { await t.close(); }
+});
+
+const callTool = (t: Awaited<ReturnType<typeof setup>>, caller: string, name: string, args: unknown) =>
+  new McpTools({ store: t.store, manager: t.manager }).call(t.store.getSession(caller)!, name, args).then((r) => JSON.parse(r), (e) => ({ error: String(e.message) }));
+
+test("archive_session / unarchive_session (chat): descendants only, cascade, who is recorded, delete tool absent, tool sets", async () => {
+  const t = await setup();
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-arc-p-"));
+  try {
+    assert.ok(CHAT_TOOLS.includes("archive_session") && CHAT_TOOLS.includes("unarchive_session"));
+    assert.ok(MAESTRO_TOOLS.includes("archive_session") && MAESTRO_TOOLS.includes("unarchive_session") && MAESTRO_TOOLS.includes("stop_session"));
+    assert.ok(!WORKER_TOOLS.some((n) => /archive/.test(n)));
+    const { boss, w1, w2, other } = tree(t, cwd);
+    const sib = t.manager.createSession({ cwd, name: "sib", role: "worker", parentSessionId: boss.id, projectId: boss.project_id });
+    // not a descendant == not found: itself, an ancestor, a sibling's subtree owner, an unrelated session
+    const cc = t.manager.createSession({ cwd, name: "cc", parentSessionId: boss.id, projectId: boss.project_id });
+    const cc2 = t.manager.createSession({ cwd, name: "cc2", parentSessionId: boss.id, projectId: boss.project_id });
+    for (const [caller, target] of [[boss.id, boss.id], [cc.id, boss.id], [cc.id, cc2.id], [cc.id, w1.id], [boss.id, other.id], [other.id, w1.id]] as const) {
+      const r = await callTool(t, caller, "archive_session", { session_id: target });
+      assert.match(r.error, /no sub-session/, `${caller}->${target}`);
+      assert.equal(t.store.getSession(target)!.archived_at, null);
+    }
+    assert.match((await callTool(t, boss.id, "archive_session", { session_id: "nope" })).error, /no sub-session/);
+    // a worker has no such tool at all
+    assert.match((await callTool(t, sib.id, "archive_session", { session_id: w1.id })).error, /not available to worker/);
+    // chat parent archives w1: cascades to w2, records who
+    const r = await callTool(t, boss.id, "archive_session", { session_id: w1.id });
+    assert.deepEqual(r.archived, ["w1", "w2"]); assert.match(r.note, /unarchive/); assert.equal(r.warning, undefined);
+    for (const s of [w1, w2]) {
+      const ev = t.store.eventsAfter(0, s.id).find((e) => e.kind === "status" && JSON.parse(e.payload).archived)!;
+      assert.equal(ev.trigger, "tool:archive_session");
+      assert.equal(JSON.parse(ev.payload).archived.decided_by, "boss"); assert.equal(JSON.parse(ev.payload).archived.by, "session");
+      assert.equal(t.store.archivedBy(s.id), "boss");
+    }
+    assert.equal(t.store.getSession(sib.id)!.archived_at, null);
+    // already archived -> clear message; archived descendants stay addressable for unarchive
+    assert.match((await callTool(t, boss.id, "archive_session", { session_id: w1.id })).error, /already archived/);
+    const u = await callTool(t, boss.id, "unarchive_session", { session_id: w1.id });
+    assert.deepEqual(u.unarchived, ["w1", "w2"]);
+    assert.equal(t.store.archivedBy(w1.id), "boss"); // history keeps the last archive event
+    assert.match((await callTool(t, boss.id, "unarchive_session", { session_id: w1.id })).error, /not archived/);
+    assert.match((await callTool(t, w1.id, "unarchive_session", { session_id: boss.id })).error, /not available to worker/);
+    // the UI archive records "user"
+    await t.api("POST", `/api/sessions/${other.id}/archive`, {});
+    assert.equal(t.store.archivedBy(other.id), "user");
+    const view = await (await t.api("GET", `/api/sessions/${other.id}`)).json();
+    assert.equal(view.archived_by, "user");
+  } finally { await t.close(); }
+});
+
+test("archive_session: refuses while something in the subtree runs unless stop:true; warns about uncommitted / unmerged worktrees; keeps worktree and branch", async () => {
+  const t = await setup();
+  const repo = gitRepo();
+  try {
+    const boss = t.manager.createSession({ cwd: repo, name: "boss" });
+    const mk = (name: string, parent = boss.id) => {
+      const wt = createWorktree(repo, name);
+      return t.manager.createSession({ cwd: wt.cwd, name, role: "worker", parentSessionId: parent, projectId: boss.project_id, worktree: wt.path, branch: wt.branch });
+    };
+    const w = mk("wk"), clean = mk("cln");
+    fs.writeFileSync(path.join(w.worktree!, "a.txt"), "wip\n");
+    fs.writeFileSync(path.join(w.worktree!, "b.txt"), "b\n");
+    git(w.worktree!, "add", "b.txt"); git(w.worktree!, "commit", "-q", "-m", "work");
+    // wk is running (idle process alive): refused, then stop:true
+    t.manager.sendMessage(w.id, "hello");
+    await t.reply(w.id, /echo: hello/);
+    const no = await callTool(t, boss.id, "archive_session", { session_id: w.id });
+    assert.match(no.error, /stop first.*wk.*running.*stop:true/);
+    assert.equal(t.store.getSession(w.id)!.archived_at, null);
+    const ok = await callTool(t, boss.id, "archive_session", { session_id: w.id, stop: true });
+    assert.deepEqual(ok.archived, ["wk"]); assert.equal(ok.stopped, 1);
+    assert.match(ok.warning, /wk.*uncommitted changes and 1 commit not merged/); assert.match(ok.note, /kept/);
+    assert.ok(fs.existsSync(path.join(w.worktree!, "a.txt")));
+    assert.match(git(repo, "branch", "--list", "maestro/wk"), /maestro\/wk/);
+    // clean + merged worktree: no warning
+    const c = await callTool(t, boss.id, "archive_session", { session_id: clean.id });
+    assert.equal(c.warning, undefined);
+    assert.ok(fs.existsSync(clean.worktree!));
+    assert.ok(JSON.stringify(c).length <= 2000);
+  } finally { await t.close(); }
+});
+
+test("Maestro: archive / unarchive / stop only sessions it started (and their descendants)", async () => {
+  const t = await setup();
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "maestro-arc-p-"));
+  try {
+    const m = t.manager.createMaestro();
+    const mine = t.manager.createSession({ cwd, name: "mine", parentSessionId: m.id, projectId: t.store.getSession(m.id)!.project_id });
+    const kid = t.manager.createSession({ cwd, name: "kid", role: "worker", parentSessionId: mine.id, projectId: mine.project_id });
+    const foreign = t.manager.createSession({ cwd, name: "foreign" });
+    assert.match((await callTool(t, m.id, "archive_session", { session_id: foreign.id })).error, /no sub-session/);
+    assert.match((await callTool(t, m.id, "stop_session", { session_id: foreign.id })).error, /no sub-session/);
+    assert.match((await callTool(t, m.id, "archive_session", { session_id: m.id })).error, /no sub-session/);
+    t.manager.sendMessage(mine.id, "hello");
+    await t.reply(mine.id, /echo: hello/);
+    assert.deepEqual((await callTool(t, m.id, "stop_session", { session_id: mine.id })).stopped, ["mine"]);
+    const r = await callTool(t, m.id, "archive_session", { session_id: mine.id });
+    assert.deepEqual(r.archived, ["mine", "kid"]);
+    assert.equal(t.store.archivedBy(kid.id), "maestro");
+    assert.equal(t.store.getSession(foreign.id)!.archived_at, null);
+    assert.deepEqual((await callTool(t, m.id, "unarchive_session", { session_id: mine.id })).unarchived, ["mine", "kid"]);
+    // a started chat session cannot archive the Maestro or its siblings
+    const sib = t.manager.createSession({ cwd, name: "sib", parentSessionId: m.id, projectId: mine.project_id });
+    assert.match((await callTool(t, mine.id, "archive_session", { session_id: m.id })).error, /no sub-session/);
+    assert.match((await callTool(t, mine.id, "archive_session", { session_id: sib.id })).error, /no sub-session/);
   } finally { await t.close(); }
 });

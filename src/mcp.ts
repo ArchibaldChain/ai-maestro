@@ -9,7 +9,7 @@ import { MAESTRO_PROJECT, type SessionManager } from "./session-manager.ts";
  *   (minted when its process/thread starts, revoked when it exits, memory only). The UI token is not accepted here and
  *   session tokens are not accepted by /api (server.ts).
  * - Stateless JSON responses (no SSE stream, no Mcp-Session-Id): GET/DELETE answer 405, which the spec allows.
- * - Tool sets per role (design §5.5): chat = spawn group + search_history; worker = report_result only.
+ * - Tool sets per role (design §5.5): chat = spawn group + archive/unarchive (descendants) + search_history; worker = report_result only.
  * - Every target session is checked deterministically against the caller's descendants (parent_session_id chain).
  * - G4: every tool result is <= MAX_RESULT chars.
  */
@@ -57,6 +57,16 @@ export const TOOLS: Record<string, ToolDef> = {
   stop_session: {
     name: "stop_session",
     description: "Interrupt and stop a descendant and all of its own sub-sessions (process stops, data kept; send_to_session wakes it again).",
+    inputSchema: { type: "object", required: ["session_id"], additionalProperties: false, properties: { ...idArg } },
+  },
+  archive_session: {
+    name: "archive_session",
+    description: "Archive a finished descendant and its sub-sessions: hidden from the UI lists, never wakes; nothing is deleted (worktree and branch stay, the user can unarchive). Only after reading its report; not while it has open questions or unmerged work the user has not been told about. If unsure, leave it. Refuses while something runs unless stop:true.",
+    inputSchema: { type: "object", required: ["session_id"], additionalProperties: false, properties: { ...idArg, stop: { type: "boolean", description: "Stop running sessions in the subtree first" } } },
+  },
+  unarchive_session: {
+    name: "unarchive_session",
+    description: "Undo archive_session for a descendant (and the sub-sessions archived with it).",
     inputSchema: { type: "object", required: ["session_id"], additionalProperties: false, properties: { ...idArg } },
   },
   approve_request: {
@@ -122,11 +132,11 @@ export const TOOLS: Record<string, ToolDef> = {
  * approve_request is always in a chat session's tool set: the set is fixed when the process / thread starts and a child can be switched
  * to auto mode at any time (design §6.6, 二十七). It only works for children whose permission mode is auto (checked per call).
  */
-export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "search_history", "ask_user", "approve_request"];
+export const CHAT_TOOLS = ["spawn_subsession", "list_children", "read_session", "send_to_session", "stop_session", "archive_session", "unarchive_session", "search_history", "ask_user", "approve_request"];
 /** Design §5.5 gives workers only report_result; it is silent on workers spawning, so they cannot (no nested spawn in M3 step 1). */
 export const WORKER_TOOLS = ["report_result", "ask_user"];
-/** Maestro role (M4b): coordination tools only; read_session / send_to_session reach only sessions it started (its descendants). */
-export const MAESTRO_TOOLS = ["list_sessions", "list_projects", "start_session", "get_quota", "read_session", "send_to_session", "ask_user"];
+/** Maestro role (M4b): coordination tools only; read / send / stop / archive / unarchive reach only sessions it started (its descendants). No delete or rename tool exists for any role. */
+export const MAESTRO_TOOLS = ["list_sessions", "list_projects", "start_session", "get_quota", "read_session", "send_to_session", "stop_session", "archive_session", "unarchive_session", "ask_user"];
 
 export function toolsForRole(role: Role, _legacyParentApprove = false): string[] {
   if (role === "chat") return CHAT_TOOLS;
@@ -249,6 +259,20 @@ export class McpTools {
         const t = this.target(caller, args.session_id);
         const stopped = await this.manager.stopTree(t.id, "parent");
         return fitResult({ stopped: stopped.map((s) => s.name) });
+      }
+      case "archive_session": {
+        const t = this.target(caller, args.session_id);
+        if (args.stop != null && typeof args.stop !== "boolean") throw new ToolError("stop must be a boolean");
+        let r;
+        try { r = await this.manager.archiveSession(t.id, { stop: args.stop === true, by: { name: caller.name } }); } catch (e: any) { throw new ToolError(e.message); }
+        const names = r.archived.map((i) => this.store.getSession(i)?.name ?? i);
+        return fitResult({ archived: names, ...(r.stopped.length ? { stopped: r.stopped.length } : {}), ...(r.warnings.length ? { warning: `NOT cleaned up, tell the user: ${r.warnings.join("; ")}` } : {}),
+          note: "Nothing was deleted: worktree and branch are kept. The user can unarchive it from the Archived section in the UI (or you with unarchive_session)." });
+      }
+      case "unarchive_session": {
+        const t = this.target(caller, args.session_id);
+        try { return fitResult({ unarchived: this.manager.unarchiveSession(t.id, { by: { name: caller.name } }).unarchived.map((i) => this.store.getSession(i)?.name ?? i) }); }
+        catch (e: any) { throw new ToolError(e.message); }
       }
       case "approve_request": {
         const t = this.target(caller, args.session_id);

@@ -108,7 +108,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
     }
     return { ...s, project_name: store.getProject(s.project_id)?.name ?? null, total_usage: s.total_usage ? JSON.parse(s.total_usage) : null, tools: undefined,
       report: s.report ? JSON.parse(s.report) : null, context_breakdown: s.context_breakdown ? JSON.parse(s.context_breakdown) : null,
-      toolset: manager.toolInfo(s), runtime: manager.runtimeInfo(s.id) };
+      toolset: manager.toolInfo(s), runtime: manager.runtimeInfo(s.id), archived_by: s.archived_at ? store.archivedBy(s.id) : null };
   };
 
   const sse = (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {

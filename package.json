@@ -17,6 +17,7 @@
     "e2e:modes": "node scripts/e2e-modes-real.ts",
     "e2e:codex-chat-resume": "node scripts/e2e-codex-chat-resume-real.ts",
     "e2e:subsession": "node scripts/e2e-subsession-real.ts",
+    "e2e:archive": "node scripts/e2e-archive-real.ts",
     "e2e:interactive": "node scripts/e2e-interactive-real.ts",
     "e2e:codex-chat-leak": "node scripts/e2e-codex-chat-leak.ts",
     "e2e:policy": "node scripts/e2e-policy-real.ts",
