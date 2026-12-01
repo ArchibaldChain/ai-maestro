@@ -488,6 +488,19 @@
     const parts = o.role === "worker" ? [wr, o.interactive ? "interactive" : "", str(o.branch).replace(/^maestro\//, "")] : [o.role === "maestro" ? "maestro" : "chat"];
     return { name: str(o.name), agent: o.agent === "codex" ? "codex" : "claude", label: parts.filter(Boolean).join(" \u00b7 ") };
   }
+  /** Reference line inserted into a parent's composer by "Ask <parent>": `Re: <child> request <short id> — `; without a request id just `Re: <child> — `. Names are single-line already; control characters are dropped anyway. */
+  function askRef(name, requestId) {
+    const clean = (v) => str(v).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+    const rid = clean(requestId).replace(/^q-/, "").slice(0, 8);
+    return `Re: ${clean(name)}${rid ? ` request ${rid}` : ""} \u2014 `;
+  }
+  /** Composer text after "Ask <parent>": an existing draft is kept, the reference goes on a new line after it (a repeated reference is not added twice). */
+  function withAskRef(draft, ref) {
+    const d = str(draft);
+    if (!d.trim()) return ref;
+    if (d.includes(ref.trim())) return d;
+    return d.replace(/\s+$/, "") + "\n" + ref;
+  }
   /** Nearest ancestor of `id` that is still listed and not archived (null for a root). */
   function nearestAncestor(sessions, id) {
     const by = new Map((Array.isArray(sessions) ? sessions : []).filter(isObj).map((s) => [s.id, s]));
@@ -530,5 +543,5 @@
     return new Date(t).toISOString().slice(0, 10);
   }
 
-  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime, descendantsOf, subRequests, dockWindow, dockCounts, dockSummary, routeLeft, routeLine, requestOrigin, nearestAncestor, inboxPage, needsCount };
+  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime, descendantsOf, subRequests, dockWindow, dockCounts, dockSummary, routeLeft, routeLine, requestOrigin, askRef, withAskRef, nearestAncestor, inboxPage, needsCount };
 })(globalThis);

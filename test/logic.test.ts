@@ -444,3 +444,12 @@ test("needsCount counts every pending request once and ignores those only waitin
   assert.equal(L.inboxTitleCount(L.needsCount(ap), []), 3);
   assert.equal(L.needsCount(null), 0);
 });
+
+test("askRef / withAskRef: reference line for the parent's composer", () => {
+  assert.equal(L.askRef("worker-1", "5f3a9c2e-1111-2222"), "Re: worker-1 request 5f3a9c2e \u2014 ");
+  assert.equal(L.askRef("w", "q-ab12cd34ef"), "Re: w request ab12cd34 \u2014 ");
+  assert.equal(L.askRef("w\n[x]", ""), "Re: w [x] \u2014 ");
+  assert.equal(L.withAskRef("", "Re: w \u2014 "), "Re: w \u2014 ");
+  assert.equal(L.withAskRef("draft  \n", "Re: w \u2014 "), "draft\nRe: w \u2014 ");
+  assert.equal(L.withAskRef("Re: w \u2014 why?", "Re: w \u2014 "), "Re: w \u2014 why?");
+});

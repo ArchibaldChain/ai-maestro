@@ -720,6 +720,15 @@ function createConversation(root, opts) {
     return {};
   }
 
+  /** The daemon put sub-session activity in front of this turn: show that it did and what it said (model-visible text, so the user can check it). */
+  function digestNote(d) {
+    closeGroup();
+    const n = Number(d.events) || 0;
+    const box = el("details", "sys digest-note");
+    box.append(el("summary", null, `Sub-session activity shared with this session: ${n} event${n === 1 ? "" : "s"}`), el("pre", "digest-text", String(d.text || "")));
+    put(box);
+  }
+
   function add(e, live) {
     let p; try { p = JSON.parse(e.payload); } catch { p = {}; }
     const parent = e.parent_tool_use_id;
@@ -792,6 +801,7 @@ function createConversation(root, opts) {
         break;
       }
       case "status": {
+        if (p.digest && e.trigger === "digest") { digestNote(p.digest); break; }
         const s = statusText(p);
         if (s.l) loud(s.l); else if (s.q) quiet(s.q);
         break;
@@ -2110,7 +2120,11 @@ function renderKids(s) {
     const dot = el("span", "pn-dot d-" + L.statusDot(k)); b.append(dot, el("span", "pn-kn", k.name), el("span", "sb-tag sb-agent", k.agent === "codex" ? "codex" : "claude"));
     if (k.role === "worker") { const wr = workerRole(k); if (wr !== "worker") b.append(el("span", "sb-tag role-" + wr, wr)); }
     b.onclick = () => { location.hash = "s=" + k.id; if (window.matchMedia("(max-width: 1100px)").matches) setPanel(false, true); };
-    return b;
+    const ask = askButton(k, (state.approvals.find((a) => a.sessionId === k.id) || {}).requestId, s.id);
+    if (!ask) return b;
+    ask.classList.add("pn-ask"); ask.textContent = "Ask"; ask.title = `Put a reference to ${k.name} in the message box of ${s.name}`;
+    const row = el("div", "pn-kidrow"); row.append(b, ask);
+    return row;
   };
   const bad = c.all.filter((k) => L.statusDot(k) === "bad"), done = c.all.filter((k) => !c.running.includes(k) && !bad.includes(k));
   for (const k of c.running) host.append(kid(k));
@@ -2279,6 +2293,20 @@ function dockReset(owner) {
   dock.items.clear(); $("dock-body").textContent = ""; dock.more = null;
   dock.owner = owner; dock.open = null; dock.expanded = false;
 }
+// "Ask <parent>": puts a reference line into the open (parent) session's composer without sending it, so the user just types the question.
+function askButton(child, requestId, pageId) {
+  const page = state.sessions.get(pageId); if (!page || !child) return null;
+  const b = el("button", "dk-ask", "Ask " + page.name); b.type = "button";
+  b.title = `Put a reference to ${child.name} in the message box of ${page.name}`; b.setAttribute("aria-label", `Ask ${page.name} about ${child.name}`);
+  b.onclick = () => askParent(pageId, child.name, requestId);
+  return b;
+}
+function askParent(pageId, childName, requestId) {
+  if (state.current !== pageId || $("msg").disabled) return;
+  const ta = $("msg");
+  ta.value = MaestroLogic.withAskRef(ta.value, MaestroLogic.askRef(childName, requestId));
+  autosize(ta); syncSend(); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+}
 function dockItem(r, pageId) {
   const o = MaestroLogic.requestOrigin(r.session);
   const wrap = el("div", "dk-item"); wrap.dataset.sid = r.sessionId;
@@ -2286,6 +2314,8 @@ function dockItem(r, pageId) {
   const open = el("a", "dk-open", "Open"); open.href = "#s=" + r.sessionId; open.title = `Open ${o.name}`; open.setAttribute("aria-label", `Open ${o.name}`);
   head.append(el("span", "dk-name", o.name), el("span", "sb-tag sb-agent", o.agent), el("span", "dk-role", o.label));
   if (r.via) head.append(el("span", "dk-via", "via " + r.via));
+  const ask = askButton(r.session, r.approval && r.approval.requestId, pageId);
+  if (ask) head.append(ask);
   head.append(open);
   const route = el("div", "dk-route"); route.hidden = true;
   const it = { el: wrap, route, outcome: null, card: null, r, closing: false, timer: 0 };

@@ -886,3 +886,19 @@ textarea.aq-ans:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (max-width: 800px) {
   .dock-body { max-height: 48vh; }
 }
+
+/* Ask <parent>: reference line into the parent's composer (dock cards, right panel rows) */
+.dk-ask { margin-left: auto; flex: none; display: inline-flex; align-items: center; min-height: 44px; margin-block: -7px; padding: 0 10px; color: var(--accent); font-weight: 500; font-size: inherit; background: none; border: 0; cursor: pointer; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-ask:hover { text-decoration: underline; }
+.dk-ask + .dk-open { margin-left: 0; }
+.pn-kidrow { display: flex; align-items: center; gap: 4px; }
+.pn-kidrow .pn-kid { flex: 1; width: auto; min-width: 0; }
+.pn-ask { margin: 0; padding: 0 8px; min-height: 30px; font-size: 12.5px; max-width: none; }
+/* digest note in the transcript: muted line, expandable to the text the model was given */
+.digest-note { display: block; margin: 10px 0; text-align: left; }
+.digest-note::before, .digest-note::after { content: none; }
+.digest-note summary { cursor: pointer; text-align: center; color: var(--faint); font-size: 12px; list-style: none; }
+.digest-note summary::-webkit-details-marker { display: none; }
+.digest-note summary:hover { color: var(--muted); }
+.digest-note[open] summary { margin-bottom: 6px; }
+.digest-text { margin: 0 auto; max-width: 100%; padding: 8px 10px; background: var(--hover); border-radius: 8px; color: var(--muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
