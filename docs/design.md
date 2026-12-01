@@ -1,6 +1,8 @@
 # Maestro（maestro-ai）设计文档（v0.2，设计 + 现状）
 
-> 状态：设计稿 + 实现现状。正文 §1–§13 已按变更记录十八–四十对齐到当前代码（schema v11，单测 134 项）；一眼看现状见 §0。标记“待验证 / UNVERIFIED”的内容未在本机实验中确认。变更记录在下方（新的在前）；它们是历史，正文与某条旧记录冲突时以正文为准（四十统一整理过）。
+> 状态：设计稿 + 实现现状。正文 §1–§13 已按变更记录十八–四十对齐到当前代码（schema v11，单测 138 项）；一眼看现状见 §0。标记“待验证 / UNVERIFIED”的内容未在本机实验中确认。变更记录在下方（新的在前）；它们是历史，正文与某条旧记录冲突时以正文为准（四十统一整理过）。
+> 变更记录：2026-11-30（四十一）：**chat 与 Maestro 可通过 MCP 归档 / 取消归档自己的后代；删除与重命名仍只有用户**（代码 + 单测 + 真实 Claude haiku 实跑；只写实际做并验证了的）。(1) **新 MCP 工具** `archive_session({session_id, stop?})`、`unarchive_session({session_id})`：chat 与 Maestro 角色的工具集里有（worker 没有）。目标检查与 `stop_session` 相同（沿 `parent_session_id` 链必须是调用者的后代，“不是后代”与“不存在”同一错误；自己、祖先、兄弟、别人的会话都等于不存在；Maestro 的范围 = 它起的会话及其后代，复用同一个 `target()`）。语义 = 现有归档端点（`SessionManager.archiveSession` / `unarchiveSession`，MCP 工具直接调 manager）：连带未归档后代；子树里有进程在跑时拒绝并写明“用 `stop:true` 再调”，带 `stop:true` 则先 `stopTree`；丢弃待决审批；每个被归档会话写 status 事件 `archived:{by:"session", decided_by:<调用者名>, with_sub_sessions|with_parent}`，事件 trigger 为 `tool:archive_session`（UI 归档仍是 `by:"user"`，trigger `user`；取消归档同理 `tool:unarchive_session`）。**什么都不删**：worktree 与分支永远保留；结果里若某 worktree 有未提交 / 未合并提交，附 `warning`（“NOT cleaned up, tell the user: <名> (branch …): uncommitted changes and N commits not merged …”，新只读 helper `worktreeWork`），并说明用户可在 UI 的 Archived 区取消归档。**没有任何 MCP 删除 / 重命名工具**；HTTP `/archive` `/unarchive` `DELETE` `PATCH` 仍只收 UI token，MCP 会话 token 仍得 401（测试保留）。(2) **Maestro**：工具集新增 `archive_session`、`unarchive_session`，并补上原来没有的 `stop_session`（只能停自己起的会话及其后代，同一范围检查）；右侧面板的 “Maestro tools: …” 取自 `toolset.mcp_tools`，自动随之更新。(3) **指引（短）**：工具描述里写“只在读过它的 report 之后归档；有未回答的问题或没告知用户的未合并工作不要归档；拿不准就留着”；chat 父 instructions 与 Maestro instructions 各加一句同义的话（G5 ≤2K 的测试仍过）。(4) **UI**：`GET /api/sessions/:id` 与 `/api/state` 新增 `archived_by`（`"user"` / 会话名 / null，取自最近一条归档事件，`Store.archivedBy`）；Archived 区打开的归档会话横幅与右侧面板写 “Archived by you / Archived by <name>”，事件行写 “Archived by <name>”；父会话右侧 Sub-sessions 面板在有已归档子会话时显示 “N archived” 按钮，点击展开侧栏的 Archived 区并滚到它（**没有**过滤到这些子会话，只是展开）；侧栏树里已归档的子会话照旧不显示。(5) **验证**：`test/archive.test.ts` 新增 3 项（chat：仅后代、自己 / 祖先 / 兄弟 / 无关会话都 “no sub-session”、worker 没有此工具、级联、事件记录 `decided_by` 与 trigger、重复归档 / 未归档的错误、取消归档；运行中拒绝与 `stop:true`、未提交 + 未合并提交的 warning、干净 worktree 无 warning、worktree 与分支仍在、结果 ≤2000 字符；Maestro：范围、`stop_session`、级联、子 chat 不能归档 Maestro 或兄弟），原 “UI-token only” 测试改为断言没有 delete / rename 工具、MCP token 仍 401；`logic.test.ts` 加 `archivedByText` 与 `childSummary.archived`；`npm test`（138 项）与 `npm run typecheck` 通过。**真实 Claude haiku**（`npm run e2e:archive -- /var/tmp/<scratch>`，进程内一次性 daemon，env 无 API key）：chat 父 `spawn_subsession` → worker 写 hello.txt（故意不提交）并 `report_result done` → 父被唤醒、读 report、`archive_session`；worker 进程 report 后仍在（idle），所以第一次调用被 “stop first” 拒绝，模型自己带 `stop:true` 重试成功（原样观察，不是脚本安排）；检查通过：worker 已归档、`archived_by` = 父名、事件 trigger `tool:archive_session` 且 `decided_by` = 父名、结果含 uncommitted 的 warning（模型把它转述给了用户）、worktree 与分支保留、主工作树不变、用父的 MCP token POST `/api/sessions/:id/unarchive` 得 401。(6) **需要重启 daemon**：工具列表变了；chat / Maestro 的工具集在进程启动时固定，运行中的旧会话要等休眠再唤醒才有新工具。**未验证**：浏览器里的 “Archived by …” 横幅与 “N archived” 按钮（只有单测与代码检查，没开 Chrome）；Codex chat / Codex Maestro 真实调用（只走同一工具列表机制，没真实跑）；Maestro 真实调用；多层后代（孙会话）被祖先归档的真实运行（单测覆盖）；模型是否总是遵守“有未合并工作就别归档”的指引（只看到 haiku 一次在有警告时仍归档并转述，未试对抗场景）。
+
 > 变更记录：2026-11-30（四十）：**文档整理（只改 docs，不涉及代码）**。(1) 正文 §1–§13 对齐到十八–三十九的实现现状：session 表新增列（`worker_role`、`interactive`、`permission_mode`、`archived_at`、`resolved_model`、`context_window`、`context_breakdown`、`report`、`branch`）、归档不再是 status、权限模式、worker 的 Agent / Glob / Grep / Task*、Maestro 角色与 `ask_user` / `approve_request`、handoff brief 与额度横幅、归档 / 删除 / 重命名、图片、弹出菜单、输入框布局、右侧面板、Codex chat 稳定 home、侧栏树、Claude Bash 沙箱（可选）；删掉或改写了仍写着“未实现 / M4 前不可用 / S1 / §5.5 遗留”的陈旧句子；§11 里程碑表改为带状态列，原先被状态段落切断的表格已接好。(2) 新增 §0“当前状态一览”（功能 / 验证方式 / 已知缺口）、§11“下一步”（优先级顺序）、§12 末尾“待定设计笔记”（MCP 连接、开源 UI / ACP 调研结论、剩余输入功能、Maestro 换 agent、会话中途换模型、品牌素材、已知遗留）。(3) 没有新增任何实验；凡本次整理时无法从变更记录、m0-results 或代码核实的写成 UNVERIFIED。
 >
 > 变更记录：2026-11-30（三十九）：**输入框 agent 标签垂直居中；Maestro 会话不再显示成 “_MAESTRO” 项目组（只改前端）**。(1) 会话输入框与新建表单底栏的 agent 标签（Claude / Codex）原来盒子与同行的模型文字、圆环、发送键中心线一致（量过，差 <0.01px），但 11px 的字形偏上；现为 20px 高的 inline-flex、`line-height:1`、顶部 2px padding，字形与模型文字对齐。桌面与 380px（同源 iframe）两处都量了中心线，相同。(2) 侧栏树 / Recents / Archived 不再渲染 `_maestro` 项目组（`activeTree` / `archivedTree` 过滤 `isMaestro`，即 `role=maestro` 或项目名 `_maestro`；`buildTree` 本身不变，已有单测证明 Maestro 起的会话在别的项目里本来就是根）。“Maestro” 导航项显示该会话的状态点，等待输入时显示数字角标，打开时高亮（`aria-current`）。Maestro 会话不再出现在 “Needs input” 列表里（导航项的角标代替）；搜索结果照常可点开它。**验证**：单测（含 Maestro 子会话保持根、归档树）；Chrome 一次性 daemon：Maestro 项目组消失、其子会话在 uiproj 下作根、导航项状态点与高亮。**未验证**：浅色主题；Maestro 被归档后的显示（树里不显示，导航项不再找到它）。
@@ -49,7 +51,7 @@
 
 ---
 
-## 0. 当前状态一览（四十）
+## 0. 当前状态一览（四十一）
 
 验证列图例：**fake** = 假 CLI（`fake-claude` / `fake-codex`）下的单测与端到端；**Claude 真** = 真实 Claude（haiku，订阅登录，进程内一次性 daemon）；**Codex 真** = 真实 Codex（gpt-5.6-luna 等）；**浏览器** = 在一次性 daemon 上用 Chrome 看过（多数用 fake CLI，浅色主题与手机真机多数未看）。真实脚本见 `package.json` 的 `e2e:*`。已有 `npm test`（134 项）与 typecheck 通过；schema 版本 v11（启动自动备份并迁移）。
 
@@ -68,7 +70,8 @@
 | Maestro 角色（每 daemon 一个，隐藏 `_maestro` project，侧栏入口） | 已实现（二十四、三十九） | fake；Claude 真（`e2e:maestro`）；浏览器 | Codex Maestro 无真实运行；归档后的显示未验证 |
 | handoff brief（6000 字符）与额度横幅（80% / 95%） | 已实现（二十四） | fake 与单测；浏览器（fake 数据 85%） | 横幅没遇到真实 80% 以上；brief 对 Codex 来源 session 只测了 Claude 形状 |
 | Claude Bash 沙箱（`MAESTRO_CLAUDE_SANDBOX=1`，默认关） | 已实现为可选开关（二十八） | fake；Claude 真（`e2e:sandbox`） | 读不受限、branch refs 可写、`git add -A` 失败（§12）；用户级 settings 是否放松 UNVERIFIED |
-| 归档 / 取消归档 / 永久删除 / 重命名 | 已实现（二十九） | fake；单测；浏览器 | 没用真实 CLI 会话试过；`raw.jsonl` 与 CLI 自己的副本不删（§12） |
+| 归档 / 取消归档 / 永久删除 / 重命名 | 已实现（二十九） | fake；单测；浏览器 | 没用真实 CLI 会话试过（用户路径）；`raw.jsonl` 与 CLI 自己的副本不删（§12） |
+| MCP `archive_session` / `unarchive_session`（chat、Maestro；仅后代；不删任何东西）；Maestro `stop_session` | 已实现（四十一） | fake；Claude 真（`e2e:archive`，chat 父归档完成的 worker） | 浏览器里的 “Archived by …” / “N archived” 没看过；Codex 与 Maestro 真实调用没跑；删除 / 重命名仍无 MCP 工具（设计如此） |
 | 图片输入（粘贴 / 拖放 / 选图，两个 agent） | 已实现（三十） | Claude 真；Codex 真（`e2e:images`）；浏览器 | 手机相机 / 相册、HEIC、动画 GIF、对抗性提示注入未测 |
 | 弹出菜单、两个输入框布局（agent 标签、模型 · effort 文字按钮、上下文环、盾牌、按需提示行） | 已实现（二十九、三十一–三十七） | 浏览器（fake）；单测（`logic.js`） | 浅色主题多数没截图；手机真机；键盘逐项操作 |
 | `resolved_model`、`context_window`、上下文口径修正 | 已实现（三十三、三十四） | Claude 真；Codex 真（`e2e:model`，m0-results S、T） | 新建表单在页面已开时不自动刷新默认模型 |
@@ -317,7 +320,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 ### 5.3 其他工具（全部返回摘要）
 
 - ~~`session_notes_get / update_session_notes`~~、~~`memory_list / memory_read / memory_propose`~~：**DEFERRED**（十八，§3.1、§7.1），不在任何角色的工具集里。
-- Maestro 角色 专用（已实现，二十四；实际集合 `list_sessions`、`list_projects`、`start_session`、`get_quota`、`read_session`、`send_to_session`、`ask_user`，没有 `spawn_subsession` / `search_history`）：`list_sessions`（每行：id、project、agent、status、一行 goal、awaiting 标志）、`start_session`、`send_to_session`（若目标 dormant，默认拒绝并提示代价，需 `wake:true`）、`read_session`（report / 最新计划快照 + 最后一条 assistant 消息前 1K 字符）。
+- Maestro 角色 专用（已实现，二十四；实际集合 `list_sessions`、`list_projects`、`start_session`、`get_quota`、`read_session`、`send_to_session`、`stop_session`、`archive_session`、`unarchive_session`（后三个四十一）、`ask_user`，没有 `spawn_subsession` / `search_history`）：`list_sessions`（每行：id、project、agent、status、一行 goal、awaiting 标志）、`start_session`、`send_to_session`（若目标 dormant，默认拒绝并提示代价，需 `wake:true`）、`read_session`（report / 最新计划快照 + 最后一条 assistant 消息前 1K 字符）。
 
 ### 5.4 父对后代的管理工具（M3 落地）
 
@@ -329,8 +332,11 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | `read_session(session_id, full?)` | 默认只返回该 session 的最终结论/摘要（worker 的 report + 最后一条 assistant 消息，截断）。完整 transcript 仅在显式 `full:true` 时返回，且分页、仍受 G4 限制。 |
 | `send_to_session(session_id, message)` | 向子 session 追加一条用户消息（trigger 记为 `tool:send_to_session`）。daemon 对每个 session 排队，一次只跑一个 turn；目标 dormant 时按 §4 规则唤醒并提示代价。 |
 | `stop_session(session_id)` | 中断子 session 当前 turn 并停止其进程（status → idle/dormant，不删数据）。 |
+| `archive_session(session_id, stop?)` | 四十一：归档已完成的后代及其子树（语义同 UI 归档，§4）：隐藏、永不唤醒、不删任何东西（worktree 与分支保留）；子树有进程在跑时拒绝，除非 `stop:true`；结果带未提交 / 未合并 worktree 的 warning；事件记 `decided_by` = 调用者，UI 显示 “Archived by <名>”。只在读过 report 后用；有未答问题或用户不知道的未合并工作时不要用。chat 与 Maestro 有，worker 没有。 |
+| `unarchive_session(session_id)` | 四十一：撤销上一条（含一同归档的后代）。 |
 
 规则：
+- 没有 `delete_session` / 重命名的 MCP 工具：永久删除与重命名只有用户（UI token）能做；`/archive` `/unarchive` HTTP 端点也仍只收 UI token，MCP 工具直接调 manager（四十一）。
 - 一个 session 只能操作自己的后代：daemon 按 MCP token 识别调用者，沿 `parent_session_id` 链检查目标是否为其后代，否则拒绝（`search_history` 的跨 session 查询同此规则）。
 - 只有 Maestro 角色 可跨 project（§5.3 的 `list_sessions` / `start_session` / `send_to_session` / `read_session`）。
 - 子 session 通过 `wake_when_done` 通知父：正文 ≤约 400 字符，其余用 `read_session` / `search_history` 取。状态变化仍不注入模型上下文（G6）。
@@ -354,7 +360,7 @@ continue-from(X) → 新 session（新 agent/model 可选）
 | `ask_project_reader(question)` | chat | 可选：daemon 找到或新建该 chat 的长寿只读子 session（`worker_role=reviewer`）并转交问题（十九，**UNDECIDED**，未建；今天用 `spawn_subsession` + `send_to_session` 即可做到） | — |
 
 - M3：spawn 组（§5.1、§5.4）+ `report_result`；M4：Maestro 角色 工具 + `ask_user`；M5：不再新增 MCP 工具（handoff brief 与额度提示都在 daemon / UI 侧，§7.3、§7.4）。
-- M3 第 1 步实际分配：chat（含 dev mode）= `spawn_subsession`、`list_children`、`read_session`、`send_to_session`、`stop_session`、`search_history`；worker = `report_result({status: done|failed|blocked, summary, files_changed?})`（写入 `session.report` + 一条 status 事件），二十五起另有 `ask_user`。本表未给 worker 派生权，所以 **worker 不能 spawn**（工具不在其 tools/list 中，调用也被拒）；`MAESTRO_MAX_DEPTH` 仍按祖先数检查，为以后放开预留。Maestro 角色（二十四）：见上表，7 个工具。chat 另有 `ask_user` 与 `approve_request`（二十七起常驻）。
+- M3 第 1 步实际分配：chat（含 dev mode）= `spawn_subsession`、`list_children`、`read_session`、`send_to_session`、`stop_session`、（四十一起）`archive_session`、`unarchive_session`、`search_history`；worker = `report_result({status: done|failed|blocked, summary, files_changed?})`（写入 `session.report` + 一条 status 事件），二十五起另有 `ask_user`。本表未给 worker 派生权，所以 **worker 不能 spawn**（工具不在其 tools/list 中，调用也被拒）；`MAESTRO_MAX_DEPTH` 仍按祖先数检查，为以后放开预留。Maestro 角色（二十四）：见上表（四十一起 10 个工具：加 `stop_session`、`archive_session`、`unarchive_session`）。chat 另有 `ask_user` 与 `approve_request`（二十七起常驻）。
 - **chat session 没有代码读取工具（DECIDED，十九；恢复十四，取代十八 (3) 的“chat 只读”）**：chat（以及将来的 Maestro 角色）**没有任何文件工具、没有 subagent**——Claude 只有清单/plan 工具（`TaskCreate,TaskUpdate,TaskList,TaskGet,ExitPlanMode`，不碰文件）+ maestro-ai MCP 工具；Codex 用不含项目的最小 allow 列表 profile（§6.0、§6.2）。chat 看不到项目代码与用户文件，所以天然隔离 prompt injection。
 - **chat 怎么看代码（DECIDED，十九）**：委托给一个**只读子 session**（`spawn_subsession` + `worker_role=reviewer` 的权限集：无写、无 Bash、无网络、不能 spawn，§6.8），并通过 `send_to_session` + `wake_when_done` **长期复用**它（§5.4），启动成本只付一次；该子 session 回答前应重新读相关文件（代码可能已变），上下文变长时换一个新的。写代码仍只走 worker sub-session。没有专门的 reader 角色；独立评审仍须另起新 reviewer（§6.8）。
 - **现状（四十）**：Claude chat 是 `--tools ""`（没有文件工具，符合本规则，只差清单 / plan 工具，其目标集合 UNVERIFIED，§6.0）；Codex chat 已改为 `chat_min`（二十，§6.2）；`worker_role` 已实现（二十三，§6.8），只读子 session 直接用 `worker_role=reviewer`。
@@ -492,6 +498,8 @@ memory 与会话笔记已 DEFERRED（§7.1）。
 - UI 每个 session 显示：当前工具集（角色 / profile / dev mode 状态 / 实际启用的内置工具），以及被拒请求日志（来自 `approval_resp` 与 `result.permission_denials`）。审批卡片按 `agent_id`（Claude）/ 子 `threadId`（Codex）标注“来自 subagent”（未实现）。
 
 ### 6.6 分级审批
+
+> **MCP 能做什么（四十一）**：MCP 会话 token 只能调 daemon 的 MCP 工具，不能调 /api（401）。会话对自己后代的破坏性动作只有 `stop_session`（停进程，数据保留）与 `archive_session`（隐藏、永不唤醒、什么都不删、用户可取消）；**永久删除与重命名没有 MCP 工具，也没有 HTTP 入口给 MCP token**。归档由 daemon 直接执行并记 `decided_by`，不经审批卡片；是否归档由模型按工具描述里的指引判断（有未答问题 / 用户不知道的未合并工作不归档，拿不准就留着），daemon 只做硬检查（后代范围、运行中拒绝、warning）。
 
 审批分三级，**归属由 daemon 按确定性规则判定，绝不由 LLM 决定**（模型不能自行声明某请求属于哪一级）。
 
