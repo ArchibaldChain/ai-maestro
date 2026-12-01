@@ -124,6 +124,12 @@
       <div id="arch-bar" class="arch-bar" role="status" hidden></div>
       <nav id="tree-bar" class="tree-bar col" aria-label="Session tree" hidden></nav>
       <div id="log" class="log"><div id="log-inner" class="col conv"></div></div>
+      <section id="dock" class="dock" aria-label="Requests from sub-sessions" hidden>
+        <div class="dock-in col">
+          <button type="button" id="dock-bar" class="dock-bar" aria-expanded="true" aria-controls="dock-body"><i data-icon="shield"></i><span id="dock-title" class="dock-title"></span><i data-icon="chevDown" class="dock-chev"></i></button>
+          <div id="dock-body" class="dock-body"></div>
+        </div>
+      </section>
       <div class="composer-wrap">
         <form id="send-form" class="composer col">
           <div id="msg-att" class="att-row" hidden></div>

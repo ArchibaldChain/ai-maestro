@@ -853,3 +853,36 @@ textarea.aq-ans:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
   .ib-meta { min-width: 36px; }
 }
 .ib-nbadge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--warn); color: #1a1a19; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+
+/* "From sub-sessions" dock: pending requests of every descendant, answerable above the composer */
+.dock { flex: none; padding-bottom: 6px; }
+.dock[hidden] { display: none; }
+.dock-in.col { display: flex; flex-direction: column; gap: 6px; }
+.dock-bar { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 12px; border: 1px solid var(--warn); border-radius: 12px; background: var(--warn-soft);
+  color: var(--fg); font-size: 13.5px; font-weight: 600; text-align: left; width: 100%; }
+.dock-bar svg { width: 16px; height: 16px; flex: none; color: var(--warn); }
+.dock-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dock-chev { display: inline-flex; transition: transform .15s; }
+.dock.open .dock-chev { transform: rotate(180deg); }
+.dock.calm .dock-bar { border-color: var(--line2); background: var(--elev); color: var(--fg2); font-weight: 500; }
+.dock.calm .dock-bar svg { color: var(--muted); }
+.dock-body { display: flex; flex-direction: column; gap: 6px; max-height: 42vh; overflow-y: auto; overscroll-behavior: contain; padding: 4px 2px 6px; }
+.dock-body[hidden] { display: none; }
+.dk-item { display: flex; flex-direction: column; gap: 0; }
+.dk-item .approval { margin: 0; }
+.dk-head { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 0 4px 4px; font-size: 12.5px; color: var(--muted); min-width: 0; }
+.dk-name { font-weight: 600; color: var(--fg); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-role, .dk-via { color: var(--faint); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dk-open { margin-left: auto; flex: none; display: inline-flex; align-items: center; min-height: 44px; margin-block: -7px; padding: 0 10px; color: var(--accent); font-weight: 500; text-decoration: none; }
+.dk-open:hover { text-decoration: underline; }
+.dk-route { margin: 0 4px 6px; font-size: 12.5px; color: var(--muted); }
+.dk-route[hidden] { display: none; }
+.dk-route.escalated { color: var(--warn); font-weight: 500; }
+.dk-item.waiting .approval { opacity: .82; border-style: dashed; box-shadow: none; }
+.dk-item.closing { opacity: .75; }
+.dk-more { align-self: center; min-height: 44px; padding: 0 14px; color: var(--accent); font-size: 13px; font-weight: 500; }
+.dk-more[hidden] { display: none; }
+.dk-more:hover { text-decoration: underline; }
+@media (max-width: 800px) {
+  .dock-body { max-height: 48vh; }
+}

@@ -373,8 +373,9 @@ function createConversation(root, opts) {
   function loud(text, cls) { closeGroup(); put(el("div", "sys" + (cls ? " " + cls : ""), text)); }
 
   // Paths inside the session directory are shown relative to it.
+  let relCwd = null; // set while a dock card of another session is built: paths are shown relative to that session's directory
   function rel(v) {
-    const cwd = opts.cwd && opts.cwd();
+    const cwd = relCwd || (opts.cwd && opts.cwd());
     if (!cwd || typeof v !== "string") return v;
     const pre = cwd.replace(/\/+$/, "") + "/";
     return v.split(pre).join("");
@@ -483,7 +484,7 @@ function createConversation(root, opts) {
     return null;
   }
 
-  function approvalCard(sessionId, p, live) {
+  function approvalCard(sessionId, p, live, hk) {
     const r = p.request || {};
     const pol = p.policy || null;
     const tool = r.tool_name || "tool";
@@ -501,7 +502,7 @@ function createConversation(root, opts) {
       card.append(ul);
     }
     if (pol && pol.note) card.append(el("div", "ap-note", pol.note));
-    if (p.routing || (pol && pol.tier === "ask_parent")) { const rn = el("div", "ap-route"); card.append(rn); card.dataset.routed = "1"; paintRoute(rn, opts.routingOf(sessionId, p.request_id) || p.routing); }
+    if ((p.routing || (pol && pol.tier === "ask_parent")) && !(hk && hk.dock)) { const rn = el("div", "ap-route"); card.append(rn); card.dataset.routed = "1"; paintRoute(rn, opts.routingOf(sessionId, p.request_id) || p.routing); }
     const i = r.input && typeof r.input === "object" ? r.input : {};
     const cmd = pol && pol.command != null ? pol.command : (tool === "Bash" || tool === "command") ? (Array.isArray(i.command) ? i.command.join(" ") : String(i.command ?? "")) : null;
     if (cmd != null) {
@@ -523,7 +524,7 @@ function createConversation(root, opts) {
       const btns = [deny, allow];
       const answer = async (ok, before) => {
         btns.forEach((b) => (b.disabled = true));
-        try { if (before) await before(); await opts.answer(sessionId, p.request_id, ok); }
+        try { if (before) await before(); await opts.answer(sessionId, p.request_id, ok); if (hk && hk.decided) hk.decided({ behavior: ok ? "allow" : "deny" }); }
         catch (e) { opts.onError(e); btns.forEach((b) => (b.disabled = false)); }
       };
       deny.onclick = () => answer(false);
@@ -561,12 +562,12 @@ function createConversation(root, opts) {
         row.append(deny, ruleBtn, allow); card.append(row, box);
       } else { row.append(deny, allow); card.append(row); }
     } else resolveCard(card, null);
-    c.cards.set(p.request_id, card);
+    ((hk && hk.reg) || c.cards).set(p.request_id, card);
     return card;
   }
 
   /** ask_user / Codex request_user_input: a question to the user. Choices fill the answer box; with one question a choice sends at once. */
-  function questionCard(sessionId, p, live) {
+  function questionCard(sessionId, p, live, hk) {
     const items = (p.question && p.question.items) || [];
     const card = el("div", "approval askq"); card.dataset.req = p.request_id; card.dataset.q = "1";
     const h = el("div", "ap-head"); h.append(icon("info", "ap-ic"), el("span", "ap-title", items.length > 1 ? "The session has questions for you" : "The session has a question for you"));
@@ -597,24 +598,39 @@ function createConversation(root, opts) {
       const answers = fields.map((f) => f.value.trim());
       if (answers.some((a) => !a)) { opts.onError(new Error(items.length > 1 ? "Answer every question first" : "Write an answer or pick a choice")); return; }
       sendBtn.disabled = true; for (const b of card.querySelectorAll(".aq-choice")) b.disabled = true;
-      try { await opts.answerQuestion(sessionId, p.request_id, answers); }
+      try { await opts.answerQuestion(sessionId, p.request_id, answers); if (hk && hk.decided) hk.decided({ behavior: "answered", answers }); }
       catch (e) { opts.onError(e); sendBtn.disabled = false; for (const b of card.querySelectorAll(".aq-choice")) b.disabled = false; }
     }
     sendBtn.onclick = send;
     for (const ta of fields) ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isTouch()) { e.preventDefault(); send(); } });
     if (live || opts.isPending(sessionId, p.request_id)) card.append(row); else resolveQuestion(card, null);
-    c.cards.set(p.request_id, card);
+    ((hk && hk.reg) || c.cards).set(p.request_id, card);
     return card;
   }
-  /** answers = the given answers, or null when the question closed without one (session stopped, asker went away). */
-  function resolveQuestion(card, answers, why) {
-    card.classList.add("done");
-    for (const x of card.querySelectorAll(".ap-actions, .aq-choices")) x.remove();
-    for (const ta of card.querySelectorAll(".aq-ans")) {
-      if (answers) { const a = el("div", "aq-given", answers[[...card.querySelectorAll(".aq-ans")].indexOf(ta)] || ""); ta.replaceWith(a); } else ta.remove();
+  /**
+   * Card for a pending request of ANOTHER session (the "From sub-sessions" dock): the same card as in that session's transcript, built from a
+   * PendingApproval row. hk = { cwd, decided({behavior, answers}) }; never registered in the transcript's card map.
+   */
+  function pendingCard(sessionId, a, hk) {
+    const p = { request_id: a.requestId, request: { tool_name: a.toolName, input: a.input, agent_id: a.agentId, description: a.description }, policy: a.policy, question: a.question };
+    const h = { dock: true, reg: new Map(), decided: hk && hk.decided };
+    relCwd = (hk && hk.cwd) || null;
+    try { return a.question ? questionCard(sessionId, p, true, h) : approvalCard(sessionId, p, true, h); } finally { relCwd = null; }
+  }
+  /** The request behind a dock card is gone: outcome = what this tab did ({behavior, answers}), else it was answered elsewhere. */
+  function closeCard(card, outcome) {
+    const word = (o) => (o.behavior === "allow" ? "Allowed" : o.behavior === "deny" ? "Denied" : "Answered");
+    if (card.classList.contains("done")) { // closed by the live update before our own answer returned: fix the label
+      const st = card.querySelector(".ap-state");
+      if (st && outcome && st.textContent === "No longer pending") { st.textContent = word(outcome); st.className = "ap-state " + (outcome.behavior === "deny" ? "deny" : "allow"); }
+      return;
     }
-    const head = card.querySelector(".ap-head");
-    if (!head.querySelector(".ap-state")) head.append(el("span", "ap-state " + (answers ? "allow" : "expired"), answers ? "Answered" : why === "cancelled" ? "Cancelled" : "Closed"));
+    if (card.dataset.q) {
+      resolveQuestion(card, outcome && outcome.answers ? outcome.answers : null, outcome ? "answered" : "elsewhere");
+      const st = card.querySelector(".ap-state"); if (st && !outcome) st.textContent = "No longer pending";
+      return;
+    }
+    resolveCard(card, outcome ? outcome.behavior : null, null, outcome ? null : "No longer pending");
   }
 
   /** Medium-risk request routed to the parent session (step 2b): who may answer, until when; later "escalated to you". */
@@ -640,14 +656,14 @@ function createConversation(root, opts) {
     }
     const g = group(); attach(g); g.body.append(n); refresh(g);
   }
-  function resolveCard(card, behavior, by) {
+  function resolveCard(card, behavior, by, label) {
     card.classList.add("done");
     card.querySelector(".ap-title").textContent = card.dataset.tool;
     for (const x of card.querySelectorAll(".ap-actions, .ap-rule")) x.remove();
     card.classList.remove("confirming");
     let st = card.querySelector(".ap-state");
     if (!st) { st = el("span", "ap-state"); card.querySelector(".ap-head").append(st); }
-    st.textContent = (behavior === "allow" ? "Allowed" : behavior === "deny" ? "Denied" : "Expired") + (by ? " by parent " + by.name : "");
+    st.textContent = label || (behavior === "allow" ? "Allowed" : behavior === "deny" ? "Denied" : "Expired") + (by ? " by parent " + by.name : "");
     const rn = card.querySelector(".ap-route"); if (rn) rn.remove();
     st.className = "ap-state " + (behavior || "expired");
   }
@@ -804,7 +820,7 @@ function createConversation(root, opts) {
     for (const r of c.rows.values()) if (r.pending) { r.pending = false; r.spin.hidden = true; if (r.group) { r.group.pending = 0; refresh(r.group); } }
   }
 
-  return { reset, add, delta, setWorking, syncApprovals, settle, hasStream: () => !!c.streamEl };
+  return { reset, add, delta, setWorking, syncApprovals, settle, pendingCard, closeCard, hasStream: () => !!c.streamEl };
 }
 
 // ==== 4. App ====
@@ -1224,15 +1240,21 @@ function openInboxItem(it) {
   inboxMarkRead([it.id]);
   if (!it.session_id) return;
   if (!state.sessions.has(it.session_id)) { toast("That session no longer exists"); return; }
-  state.focusReq = it.status === "open" && it.request_id ? { sid: it.session_id, req: it.request_id, tries: 0 } : null;
+  // an open request of a sub-session is answered in its parent's dock (nearest ancestor); everything else opens the item's own session
+  const t = IB.inboxPage([...state.sessions.values()], it);
+  state.focusReq = it.status === "open" && it.request_id ? { sid: t.page, owner: t.owner, req: it.request_id, tries: 0 } : null;
+  if (t.inDock) state.expandDock = t.page;
   if (isNarrow()) setDrawer(false);
-  if (location.hash === "#s=" + it.session_id && state.view === "chat") focusRequest();
-  else location.hash = "s=" + it.session_id;
+  if (location.hash === "#s=" + t.page && state.view === "chat") { renderDock(); focusRequest(); }
+  else location.hash = "s=" + t.page;
 }
 function focusRequest() {
   const f = state.focusReq;
   if (!f || state.current !== f.sid || state.view !== "chat") return;
-  const card = [...document.querySelectorAll(".approval")].find((c) => c.dataset.req === f.req);
+  const inDock = f.owner && f.owner !== f.sid;
+  if (inDock && f.tries === 0) { dock.open = true; renderDock(); }
+  const card = [...document.querySelectorAll(".approval")].find((c) => c.dataset.req === f.req && (c.dataset.sid || f.sid) === (f.owner || f.sid));
+  if (!card && inDock && f.tries === 2 && !dock.expanded) { dock.expanded = true; renderDock(); } // beyond the first few: show them all
   if (card) { state.focusReq = null; card.scrollIntoView({ block: "center", behavior: "smooth" }); card.classList.add("ib-flash"); setTimeout(() => card.classList.remove("ib-flash"), 2200); return; }
   if (++f.tries < 12) setTimeout(focusRequest, 150); else state.focusReq = null;
 }
@@ -1544,7 +1566,7 @@ function waitSets() {
   return { waiting, pwaiting };
 }
 function renderAwaiting() {
-  const n = state.approvals.filter((a) => !(a.routing && a.routing.state === "waiting")).length;
+  const n = MaestroLogic.needsCount(state.approvals); // each pending request once, wherever it is shown (own transcript, a parent's dock, the inbox)
   $("awaiting").hidden = n === 0; $("awaiting").textContent = String(n);
   const tn = MaestroLogic.inboxTitleCount(n, state.inbox);
   document.title = (tn ? `(${tn}) ` : "") + "Maestro";
@@ -1606,7 +1628,10 @@ function sessionRow(s, waiting, o = {}) {
     b.append(chip);
   }
   b.append(statusIcon(s.status, waiting, o.pw));
-  b.onclick = () => { location.hash = "s=" + s.id; if (isNarrow()) setDrawer(false); };
+  b.onclick = () => {
+    if (o.rollup > 0 || o.pwaitN > 0) { state.expandDock = s.id; if (state.current === s.id && state.view === "chat") renderDock(); } // a badge about sub-sessions' requests: land on the dock
+    location.hash = "s=" + s.id; if (isNarrow()) setDrawer(false);
+  };
   const more = el("button", "sb-more"); more.type = "button"; more.setAttribute("aria-label", "Session actions"); more.append(icon("more"));
   more.onclick = (ev) => { ev.stopPropagation(); openMenu(more, sessionActions(s)); };
   li.append(b, more);
@@ -1658,6 +1683,7 @@ function renderSessions() {
   $("grp-archived").hidden = archived.length === 0; $("arch-n").textContent = String(archived.length);
   const ah = $("sessions-archived"); ah.textContent = "";
   if (archived.length) renderTree(ah, MaestroLogic.archivedTree(all), new Set(), new Set(), "a:");
+  renderDock();
 }
 // Status of the Maestro session on its nav item (it has no tree row): dot, needs-input badge, highlighted while it is open.
 function renderMaestroNav(waiting, pwaiting) {
@@ -1666,8 +1692,10 @@ function renderMaestroNav(waiting, pwaiting) {
   if (!m) { if (st) st.remove(); b.removeAttribute("aria-current"); return; }
   if (!st) { st = el("span", "nav-st"); b.append(st); }
   st.textContent = "";
-  const w = isWaiting(m, waiting, pwaiting), n = state.approvals.filter((a) => a.sessionId === m.id && !(a.routing && a.routing.state === "waiting")).length;
-  if (w) st.append(el("span", "sb-count nav-badge", String(n || 1)));
+  const w = isWaiting(m, waiting, pwaiting), own = state.approvals.filter((a) => a.sessionId === m.id && !(a.routing && a.routing.state === "waiting")).length;
+  const sub = MaestroLogic.dockCounts(MaestroLogic.subRequests([...state.sessions.values()], state.approvals, m.id)).needs; // requests of the sessions it started and their descendants
+  const n = (w ? own || 1 : 0) + sub;
+  if (n) st.append(el("span", "sb-count nav-badge", String(n)));
   st.append(statusIcon(m.status, w, pwaiting.has(m.id)));
   b.title = `Maestro: ${STATUS_LABEL[w ? "awaiting_input" : m.status] || m.status}. The cross-project coordinator session (one per daemon): lists projects and sessions, starts sessions`;
   if (state.current === m.id && state.view === "chat") b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
@@ -1716,6 +1744,7 @@ $("nav-maestro").onclick = async () => {
       m = await api("POST", "/api/maestro", { agent, model: modelValue() || undefined });
       state.sessions.set(m.id, m);
     }
+    if (MaestroLogic.subRequests([...state.sessions.values()], state.approvals, m.id).length) { state.expandDock = m.id; if (state.current === m.id && state.view === "chat") renderDock(); }
     location.hash = "s=" + m.id; if (isNarrow()) setDrawer(false);
   } catch (e) { toast(e.message); }
 };
@@ -2228,6 +2257,87 @@ function renderArchBar(s) {
   const b = el("button", "btn", "Unarchive"); b.type = "button"; b.onclick = () => unarchiveSession(s.id);
   bar.append(el("span", "arch-text", `${MaestroLogic.archivedByText(s)} on ${new Date(s.archived_at).toLocaleDateString()}. This session is read-only and never wakes up until you unarchive it.`), b);
 }
+// "From sub-sessions" dock above the composer (design §9): the pending approvals and ask_user questions of every descendant of the open
+// session, answerable here without opening the child. Same card as in the child's transcript; answers use the child's own endpoints.
+const dock = { owner: null, items: new Map(), open: null, expanded: false, more: null, timer: 0 };
+const DOCK_MAX = 5;
+function dockEl() { return $("dock"); }
+function dockOpen() { return dock.open == null ? !isNarrow() : dock.open; }
+function dockReset(owner) {
+  for (const it of dock.items.values()) clearTimeout(it.timer);
+  dock.items.clear(); $("dock-body").textContent = ""; dock.more = null;
+  dock.owner = owner; dock.open = null; dock.expanded = false;
+}
+function dockItem(r, pageId) {
+  const o = MaestroLogic.requestOrigin(r.session);
+  const wrap = el("div", "dk-item"); wrap.dataset.sid = r.sessionId;
+  const head = el("div", "dk-head");
+  const open = el("a", "dk-open", "Open"); open.href = "#s=" + r.sessionId; open.title = `Open ${o.name}`; open.setAttribute("aria-label", `Open ${o.name}`);
+  head.append(el("span", "dk-name", o.name), el("span", "sb-tag sb-agent", o.agent), el("span", "dk-role", o.label));
+  if (r.via) head.append(el("span", "dk-via", "via " + r.via));
+  head.append(open);
+  const route = el("div", "dk-route"); route.hidden = true;
+  const it = { el: wrap, route, outcome: null, card: null, r, closing: false, timer: 0 };
+  it.card = conv.pendingCard(r.sessionId, r.approval, { cwd: r.session.cwd, decided: (out) => { it.outcome = out; if (it.closing) conv.closeCard(it.card, out); } });
+  it.card.dataset.sid = r.sessionId;
+  wrap.append(head, route, it.card);
+  return it;
+}
+function dockTick() {
+  const page = dock.owner;
+  for (const it of dock.items.values()) {
+    const rt = !it.closing && it.r.approval.routing;
+    it.route.hidden = !rt; it.route.className = "dk-route" + (rt ? " " + rt.state : "");
+    if (rt) it.route.textContent = MaestroLogic.routeLine(rt, page);
+    it.el.classList.toggle("waiting", !!rt && rt.state === "waiting");
+  }
+}
+function dockClose(key, it) {
+  it.closing = true;
+  conv.closeCard(it.card, it.outcome);
+  it.el.classList.add("closing"); it.route.hidden = true;
+  it.timer = setTimeout(() => { it.el.remove(); dock.items.delete(key); renderDock(); }, it.outcome ? 2600 : 1800);
+}
+function renderDock() {
+  const host = dockEl(), L = MaestroLogic;
+  const cur = state.view === "chat" && state.current ? state.sessions.get(state.current) : null;
+  const id = cur ? cur.id : null;
+  if (dock.owner !== id) dockReset(id);
+  if (id && state.expandDock === id) { dock.open = true; state.expandDock = null; }
+  const reqs = cur ? L.subRequests([...state.sessions.values()], state.approvals, id) : [];
+  const win = L.dockWindow(reqs, DOCK_MAX, dock.expanded), keys = new Set(win.shown.map((r) => r.key)), all = new Set(reqs.map((r) => r.key));
+  for (const [k, it] of [...dock.items]) {
+    if (it.closing) continue;
+    if (!all.has(k)) dockClose(k, it);                       // answered (here or elsewhere), session stopped / archived / deleted
+    else if (!keys.has(k)) { clearTimeout(it.timer); it.el.remove(); dock.items.delete(k); } // still pending, just outside the visible window
+  }
+  const body = $("dock-body");
+  let ref = body.firstChild;
+  const skip = () => { while (ref && ref.classList && ref.classList.contains("closing")) ref = ref.nextSibling; };
+  for (const r of win.shown) {
+    let it = dock.items.get(r.key);
+    if (!it) { it = dockItem(r, id); dock.items.set(r.key, it); }
+    else it.r = r;
+    skip();
+    if (it.el === ref) ref = ref.nextSibling; else body.insertBefore(it.el, ref && ref === dock.more ? dock.more : ref); // existing cards are never moved (keeps focus and typed answers)
+  }
+  if (!dock.more) { dock.more = el("button", "dk-more"); dock.more.type = "button"; dock.more.onclick = () => { dock.expanded = !dock.expanded; renderDock(); }; }
+  dock.more.hidden = !(win.hidden > 0 || (dock.expanded && reqs.length > DOCK_MAX));
+  dock.more.textContent = dock.expanded ? "Show fewer" : `+${win.hidden} more`;
+  if (body.lastChild !== dock.more) body.append(dock.more);
+  const open = dockOpen(), c = L.dockCounts(reqs), busyClosing = [...dock.items.values()].some((x) => x.closing);
+  host.hidden = !(reqs.length || busyClosing);
+  host.classList.toggle("calm", !c.needs && !!c.parent);
+  host.classList.toggle("open", open);
+  const bar = $("dock-bar"); bar.setAttribute("aria-expanded", String(open));
+  $("dock-title").textContent = reqs.length ? L.dockSummary(reqs) : "Request handled";
+  $("dock-body").hidden = !open;
+  dockTick();
+  const waiting = [...dock.items.values()].some((x) => !x.closing && x.r.approval.routing && x.r.approval.routing.state === "waiting");
+  if (waiting && !dock.timer) dock.timer = setInterval(() => { if (state.view === "chat") dockTick(); }, 1000);
+  else if (!waiting && dock.timer) { clearInterval(dock.timer); dock.timer = 0; }
+}
+$("dock-bar").onclick = () => { dock.open = !dockOpen(); renderDock(); };
 // Child view: link back to the parent. Parent view: compact strip of child cards (name, agent, status, last report line).
 function renderTreeBar(s) {
   const bar = $("tree-bar"); bar.textContent = "";
