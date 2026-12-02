@@ -112,7 +112,7 @@ test("codex worker: streams, approvals allow/deny, auto-accepts own MCP elicitat
     t.manager.sendMessage(s.id, "PATCH");
     await t.reply(s.id, "patch: accepted");
     const auto = t.store.eventsAfter(0, s.id).filter((e) => e.kind === "approval_resp").map((e) => JSON.parse(e.payload)).find((p) => p.auto);
-    assert.equal(auto.tier, "allow"); assert.equal(auto.tool_name, "file_change"); assert.match(auto.reasons[0], /inside worktree/);
+    assert.equal(auto.tier, "allow"); assert.equal(auto.tool_name, "file_change"); assert.match(auto.reasons[0], /inside the project/);
     assert.ok(auto.tool_use_id.startsWith("patch-"));
     // file change outside: card with risk high; it carries the diff from item/started
     t.manager.sendMessage(s.id, "PATCH@/etc/maestro-test-outside.txt");

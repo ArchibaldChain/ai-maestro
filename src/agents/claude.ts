@@ -40,7 +40,7 @@ class ClaudeSession implements AgentSession {
   private cliMode: string;
   private manual: boolean;
 
-  constructor(runner: ClaudeRunner, sink: Sink, mode: PermissionMode = "default") {
+  constructor(runner: ClaudeRunner, sink: Sink, mode: PermissionMode = "accept_edits") {
     this.cliMode = mode === "plan" ? "plan" : "default";
     this.manual = mode === "manual";
     this.runner = runner;
@@ -54,7 +54,7 @@ class ClaudeSession implements AgentSession {
   send(text: string, images?: AgentImage[]) { this.runner.sendUserMessage(text, images); this.turnActive = true; }
   respondApproval(requestId: string, d: ApprovalDecision) { this.runner.respondPermission(requestId, d); }
   stop() { return this.runner.stop(); }
-  /** plan <-> default over control_request (m0-results K.2); effort is a CLI flag, so a change needs a process restart. */
+  /** plan <-> default (the CLI's own name for our non-plan modes) over control_request (m0-results K.2); effort is a CLI flag, so a change needs a process restart. */
   configure(c: { mode?: PermissionMode; effort?: string | null }) {
     if (c.effort !== undefined) return { applied: false, restart: true, note: "Claude effort is a startup flag: it applies when the session process restarts (next wake)" };
     if (c.mode === undefined) return { applied: true };

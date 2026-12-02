@@ -47,7 +47,8 @@ export interface SessionRow {
   branch: string | null; // git branch of the sub-session worktree (schema v3)
   worker_role: WorkerRole | null; // schema v5; NULL = plain worker (also every worker row from before v5)
   interactive: number; // schema v6; 1 = conversational sub-session (spawn_subsession interactive:true)
-  permission_mode: PermissionMode; // schema v7; default 'default'
+  permission_mode: PermissionMode; // schema v7; v15: default -> accept_edits (the default)
+  prev_permission_mode: PermissionMode | null; // schema v15; last non-plan mode (leaving plan returns to it)
   context_window: number | null; // schema v10; context window size the CLI reported at the last finished turn (NULL = unknown)
   context_breakdown: string | null; // schema v11; JSON {categories,total,max,at} from Claude get_context_usage (NULL = not reported)
   resolved_model: string | null; // schema v9; model id the CLI reported at its last start (NULL = never started / unknown)
@@ -123,7 +124,7 @@ export class Store {
       VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,'idle',?,?,?,?,'local',?,?,?,?,?)`)
       .run(id, projectId, s.name, s.agent ?? "claude", s.model ?? null, s.parentSessionId ?? null, role,
         profile, devMode ? 1 : 0, path.resolve(s.cwd), s.worktree ?? null, s.branch ?? null, s.wakeWhenDone ? 1 : 0,
-        s.createdBy ?? "user", t, t, role === "worker" ? s.workerRole ?? null : null, s.continuedFrom ?? null, role === "worker" && s.interactive ? 1 : 0, s.permissionMode ?? "default", s.effort ?? null);
+        s.createdBy ?? "user", t, t, role === "worker" ? s.workerRole ?? null : null, s.continuedFrom ?? null, role === "worker" && s.interactive ? 1 : 0, s.permissionMode ?? "accept_edits", s.effort ?? null);
     return this.getSession(id)!;
   }
 

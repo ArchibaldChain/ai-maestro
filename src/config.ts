@@ -58,8 +58,8 @@ export interface Config {
    */
   childEnvPassthrough: string[];
   /**
-   * MAESTRO_PARENT_APPROVE (default OFF): medium-risk approval requests of a worker are first sent to its chat parent
-   * session (MCP tool approve_request); high risk and always-deny are never routed (design §6.6, step 2b).
+   * MAESTRO_PARENT_APPROVE (default OFF): new worker sessions that have a parent start in Auto mode instead of Accept edits; in Auto,
+   * medium-risk approval requests are first sent to the parent session (MCP tool approve_request); high risk and always-deny are never routed (design §6.6, step 2b).
    */
   parentApprove: boolean;
   /** MAESTRO_PARENT_APPROVE_TIMEOUT_SEC (default 120): without an answer the request falls back to the user card. */

@@ -53,7 +53,7 @@ async function setup(o: { parentApprove?: boolean; parentApproveTimeoutMs?: numb
 }
 
 const ctx = (o: Partial<PolicyContext> = {}): PolicyContext => ({ role: "worker", profile: "worker", agent: "claude", cwd: "/p", projectDir: "/p",
-  home: "/nohome", dataDir: "/nodata", parentApprove: true, ...o });
+  home: "/nohome", dataDir: "/nodata", parentApprove: true, mode: "auto", ...o });
 
 test("policy: only medium-risk worker requests become ask_parent; high, deny, allow, codex commands, other and the off switch never do", () => {
   const med = decide(ctx(), { tool: "Bash", input: { command: "npm test" } });
@@ -66,7 +66,9 @@ test("policy: only medium-risk worker requests become ask_parent; high, deny, al
   assert.equal(decide(ctx(), { tool: "WebFetch", input: {} }).tier, "ask_user");
   assert.equal(decide(ctx(), { tool: "mcp__x__y", input: {} }).tier, "ask_user"); // medium but kind other
   assert.equal(decide(ctx({ agent: "codex" }), { tool: "command", input: { command: ["/usr/bin/zsh", "-lc", "npm test"] } }).tier, "ask_user");
-  assert.equal(decide(ctx({ role: "chat", profile: "dev" }), { tool: "Bash", input: { command: "npm test" } }).tier, "ask_user");
+  assert.equal(decide(ctx({ role: "chat", profile: "dev" }), { tool: "Bash", input: { command: "npm test" } }).tier, "ask_parent"); // any session with a parent in Auto
+  assert.equal(decide(ctx({ role: "chat", profile: "chat" }), { tool: "Bash", input: { command: "npm test" } }).tier, "ask_user"); // chat profile: no tools
+  for (const mode of ["accept_edits", "manual", "plan"] as const) assert.equal(decide(ctx({ mode }), { tool: "Bash", input: { command: "npm test" } }).tier, "ask_user", mode); // only Auto routes
   // routeToParent is a pure filter on the decision
   const high = decide(ctx({ parentApprove: false }), { tool: "Bash", input: { command: "curl http://x" } });
   assert.equal(routeToParent(ctx(), high), high);
@@ -81,7 +83,7 @@ test("config: parent approval is off by default; MAESTRO_PARENT_APPROVE enables 
   assert.ok(instructionsFor({ name: "b", agent: "claude", role: "chat", cwd: "/p".repeat(100), branch: null }, "chat", true, null, 120).length <= 2000);
 });
 
-test("default mode: medium request is a normal user card, the parent is not messaged and approve_request refuses a child that is not in auto mode", async () => {
+test("accept_edits mode: medium request is a normal user card, the parent is not messaged and approve_request refuses a child that is not in auto mode", async () => {
   const t = await setup();
   try {
     t.manager.sendMessage(t.boss.id, "MCPLIST");
@@ -92,7 +94,7 @@ test("default mode: medium request is a normal user card, the parent is not mess
     assert.equal(a.routing, undefined); assert.equal(a.policy!.tier, "ask_user");
     assert.ok(!t.events(t.boss.id).some((e) => e.trigger === "approval-request"));
     t.manager.sendMessage(t.boss.id, t.call("approve_request", { session_id: wid, request_id: a.requestId, allow: true }));
-    await t.reply(t.boss.id, /^mcp approve_request: ERROR .*not in auto mode/);
+    await t.reply(t.boss.id, /^mcp approve_request: ERROR .*not in Auto mode/);
     t.manager.respondApproval(wid, a.requestId, true);
     await t.reply(wid, /^bash: allowed$/);
     assert.equal(t.events(wid).filter((e) => e.kind === "approval_resp").at(-1)!.trigger, "user");

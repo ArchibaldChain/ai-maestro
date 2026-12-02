@@ -44,9 +44,9 @@ test("migrations: M1 DB (v0/v1) -> latest keeps data, adds node_id, fixes role C
     const st = new Store(file, { log: (s) => logs.push(s) });
     const db = st.db;
     assert.equal(userVersion(db), LATEST_VERSION);
-    assert.equal(LATEST_VERSION, 14);
+    assert.equal(LATEST_VERSION, 15);
     assert.equal(st.migration.from, 0);
-    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14"]);
+    assert.deepEqual(st.migration.applied.map((a) => a.split(" ")[0]), ["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15"]);
 
     // backup taken before migrating, and it is the untouched pre-migration DB
     assert.ok(st.migration.backup && fs.existsSync(st.migration.backup));
@@ -59,7 +59,7 @@ test("migrations: M1 DB (v0/v1) -> latest keeps data, adds node_id, fixes role C
     // data kept
     const s1 = st.getSession("s1")!;
     assert.equal(s1.model, "haiku"); assert.equal(s1.native_id, "nat-1"); assert.equal(s1.dev_mode, 1);
-    assert.equal(s1.permission_mode, "default"); assert.equal(s1.effort, null);
+    assert.equal(s1.permission_mode, "accept_edits"); assert.equal(s1.prev_permission_mode, null); assert.equal(s1.effort, null); // v15: default -> accept_edits
     assert.equal(s1.total_usage, '{"turns":2}'); assert.equal(s1.node_id, "local");
     const s2 = st.getSession("s2")!;
     assert.equal(s2.parent_session_id, "s1");

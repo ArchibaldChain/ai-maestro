@@ -1113,7 +1113,7 @@ function popMenu(anchor, items, o = {}) {
     const tx = el("span", "pm-tx"); tx.append(el("span", "pm-t", it.title));
     if (it.desc) { tx.append(el("span", "pm-d", it.desc)); b.title = it.desc; }
     b.append(ck, tx);
-    if (it.hint) b.append(el("span", "pm-hint", it.hint));
+    if (it.hint || it.num) b.append(el("span", "pm-hint", it.hint ?? String(it.num)));
     b.onclick = (ev) => { ev.stopPropagation(); pmPick(i); };
     b.onmouseenter = () => { if (!it.disabled) pmSetIdx(i); };
     m.append(b);
@@ -1152,6 +1152,10 @@ $("menu").addEventListener("keydown", (e) => {
   else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pmPick(pmState.idx); }
   else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeMenu(true); }
   else if (e.key === "Tab") closeMenu();
+  else if (/^[1-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) { // numbered entries (the mode menu): the digit picks the visible entry
+    const i = items.findIndex((it) => it.num === Number(e.key));
+    if (i >= 0) { e.preventDefault(); pmPick(i); }
+  }
 });
 const openMenu = popMenu;
 document.addEventListener("click", (ev) => {
@@ -1170,11 +1174,11 @@ document.addEventListener("scroll", (ev) => { if (!$("menu").hidden && !$("menu"
 /** Chip + hidden <select> pair: the select keeps the value (every existing handler reads it), the chip opens the popover and writes the choice back. */
 const EFFORT_DESC = { default: "The model's own default effort", minimal: "Almost no reasoning, fastest", low: "Quick answers, little reasoning", medium: "Balanced speed and depth",
   high: "Thorough reasoning for harder tasks", xhigh: "Very deep reasoning, slower and costlier", max: "Deepest reasoning, slowest and costliest" };
-function bindChoice(chipId, selId, title) {
+function bindChoice(chipId, selId, title, numbered = false) {
   const chip = $(chipId), sel = $(selId);
   chip.onclick = () => {
     if (chip.disabled) return;
-    const items = [...sel.options].map((o) => ({ value: o.value, title: o.dataset.title || o.dataset.short || o.textContent, desc: o.dataset.desc || "", checked: o.value === sel.value, disabled: o.disabled }));
+    const items = [...sel.options].map((o, i) => ({ ...(numbered ? { num: i + 1 } : {}), value: o.value, title: o.dataset.title || o.dataset.short || o.textContent, desc: o.dataset.desc || "", checked: o.value === sel.value, disabled: o.disabled }));
     popMenu(chip, items, { title, radio: true, onPick: (it) => { if (sel.value !== it.value) { sel.value = it.value; sel.dispatchEvent(new Event("change")); } } });
   };
 }
@@ -1815,8 +1819,8 @@ function syncNewForm() {
 // New-session mode / effort chips. Effort choices follow the agent (and, for Codex, the chosen model).
 function initNewModes() {
   const sel = $("new-mode"); if (sel.options.length) return;
-  for (const m of globalThis.MaestroLogic.MODES.filter((x) => !x.workerOnly)) { const o = new Option(m.label, m.id); o.dataset.short = m.label; o.dataset.desc = m.desc; sel.append(o); }
-  sel.value = "default";
+  for (const m of globalThis.MaestroLogic.MODES.filter((x) => !x.needsParent)) { const o = new Option(m.label, m.id); o.dataset.short = m.label; o.dataset.desc = m.desc; sel.append(o); }
+  sel.value = "accept_edits";
 }
 function effortOption(value, title) {
   const o = new Option("Effort: " + (value || "default"), value);
@@ -1873,7 +1877,7 @@ $("new-model-chip").onclick = () => {
   popMenu($("new-model-chip"), items, { label: "Model and reasoning effort", radio: true });
 };
 bindChoice("new-agent-tag", "new-agent", "Agent (fixed after creation)");
-bindChoice("new-mode-chip", "new-mode", "Permission mode");
+bindChoice("new-mode-chip", "new-mode", "Permission mode", true);
 $("new-more").onclick = () => {
   const codex = $("new-agent").value === "codex", nm = $("new-name").value.trim();
   popMenu($("new-more"), [
@@ -2226,19 +2230,21 @@ async function modelsFor(agent) {
 let modeCtlFor = "";
 function renderModeControls(s) {
   const L = globalThis.MaestroLogic;
-  const ms = L.modesFor(s), sel = $("mode-sel");
-  const key = s.id + "|" + s.role + "|" + s.agent;
+  const parent = s.parent_session_id ? state.sessions.get(s.parent_session_id) : null;
+  const ms = L.modesFor(s, parent), sel = $("mode-sel");
+  const key = s.id + "|" + s.role + "|" + s.agent + "|" + ms.map((m) => m.id).join();
   if (modeCtlFor !== key) {
     modeCtlFor = key; sel.textContent = "";
     for (const m of ms) { const o = new Option(m.label, m.id); o.dataset.short = m.label; o.dataset.desc = m.desc; sel.append(o); }
   }
-  sel.value = s.permission_mode || "default";
+  const cur = s.permission_mode === "default" ? "accept_edits" : s.permission_mode || "accept_edits";
+  sel.value = ms.some((m) => m.id === cur) ? cur : "";
   $("mode-val").textContent = L.modeLabel(s.permission_mode);
   $("mode-chip").title = "Permission mode: " + L.modeLabel(s.permission_mode);
   const badge = $("mode-badge");
   badge.hidden = false; badge.textContent = L.modeLabel(s.permission_mode);
-  badge.className = "mode-badge m-" + (s.permission_mode || "default");
-  badge.title = (L.MODES.find((m) => m.id === s.permission_mode) || {}).desc || "";
+  badge.className = "mode-badge m-" + cur;
+  badge.title = (L.MODES.find((m) => m.id === cur) || {}).desc || "";
   // effort: Claude one list, Codex per model; hidden for Maestro? no: every agent session may have one
   const es = $("effort-sel");
   const render = (choices) => {
@@ -2262,7 +2268,7 @@ async function setSessionPatch(patch) {
   try { const n = await api("PATCH", `/api/sessions/${id}`, patch); state.sessions.set(id, { ...state.sessions.get(id), ...n }); renderHead(); renderSessions(); }
   catch (e) { toast(e.message); renderHead(); }
 }
-bindChoice("mode-chip", "mode-sel", "Permission mode");
+bindChoice("mode-chip", "mode-sel", "Permission mode", true);
 $("effort-chip").onclick = () => {
   const s = state.sessions.get(state.current); if (!s || $("effort-chip").disabled) return;
   const items = [{ header: "Model (fixed after creation)" }, { title: globalThis.MaestroLogic.sessionModelName(s) || "Default", desc: (s.resolved_model ? s.resolved_model + " · " : "") + "The model cannot be changed once the session exists", checked: true, disabled: true }];

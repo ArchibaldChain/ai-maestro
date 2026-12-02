@@ -43,7 +43,7 @@ test("policy by worker_role: reviewer read-only (Bash allowlist only), tester no
     const d = bash(c, { workerRole: "reviewer" });
     assert.equal(d.tier, "deny", c); assert.match(d.reasons[0], /^reviewer role/, c);
   }
-  assert.equal(bash("npm test", { workerRole: "reviewer", parentApprove: true }).tier, "deny"); // not routed either
+  assert.equal(bash("npm test", { workerRole: "reviewer", parentApprove: true, mode: "auto" }).tier, "deny"); // not routed either
   assert.equal(decide(ctx({ workerRole: "reviewer" }), { tool: "Write", input: { file_path: "/p/a.txt" } }).tier, "deny");
   assert.equal(decide(ctx({ workerRole: "reviewer" }), { tool: "Read", input: { file_path: "/p/a.txt" } }).tier, "allow");
   assert.equal(decide(ctx({ workerRole: "reviewer" }), { tool: "Read", input: { file_path: "/etc/hosts" } }).tier, "ask_user"); // outside: still a card
@@ -51,7 +51,7 @@ test("policy by worker_role: reviewer read-only (Bash allowlist only), tester no
   assert.equal(bash("npm test", { workerRole: "tester" }).tier, "ask_user");
   assert.equal(bash("git status", { workerRole: "tester" }).tier, "allow");
   assert.equal(decide(ctx({ workerRole: "tester" }), { tool: "Edit", input: { file_path: "/p/a.txt" } }).tier, "deny");
-  assert.equal(bash("npm test", { workerRole: "tester", parentApprove: true }).tier, "ask_parent"); // tester commands may go to the parent
+  assert.equal(bash("npm test", { workerRole: "tester", parentApprove: true, mode: "auto" }).tier, "ask_parent"); // tester commands may go to the parent
   // plain worker (and a missing role) unchanged
   assert.equal(bash("npm test").tier, "ask_user");
   assert.equal(bash("npm test", { workerRole: undefined }).tier, "ask_user");

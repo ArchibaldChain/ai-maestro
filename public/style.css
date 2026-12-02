@@ -302,6 +302,7 @@ button.chip { background: none; }
 
 .sess-chips .chip[hidden], .comp-bar .chip[hidden] { display: none; }
 .mode-badge { flex: none; font-size: 11px; line-height: 18px; padding: 0 8px; border-radius: 999px; background: var(--chip); color: var(--muted); white-space: nowrap; }
+.mode-badge.m-auto { background: var(--accent-soft, var(--chip)); color: var(--accent); }
 .mode-badge.m-manual { background: var(--accent-soft, var(--chip)); color: var(--accent); }
 .mode-badge.m-plan { background: var(--accent-soft, var(--chip)); color: var(--fg2); }
 .chip.need { color: var(--accent); }

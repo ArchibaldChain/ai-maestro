@@ -88,7 +88,9 @@ test("decide: Claude file tools (table)", () => {
     ["Edit", W("docs/CLAUDE.md"), {}, "ask_user", "high"],
     ["Write", W(".github/workflows/x.yml"), {}, "ask_user", "high"],
     ["Write", W("package.json"), {}, "allow", "low"],
-    ["Write", W(path.join(f.proj, "main.ts")), {}, "ask_user", "medium"],
+    ["Write", W(path.join(f.proj, "main.ts")), {}, "allow", "low"], // the project dir itself is inside the project
+    ["Write", W(path.join(f.proj, ".env")), {}, "ask_user", "high"],
+    ["Read", { file_path: path.join(f.proj, "main.ts") }, {}, "allow", "low"],
     ["Write", W(path.join(f.outside, "x.txt")), {}, "ask_user", "high"],
     ["Write", W("link-to-secret.txt"), {}, "ask_user", "high"],
     ["Write", W("dangling.txt"), {}, "ask_user", "high"],
@@ -100,7 +102,8 @@ test("decide: Claude file tools (table)", () => {
     ["Read", { file_path: path.join(f.wt, "README.md") }, {}, "allow", "low"],
     ["Read", { file_path: path.join(f.wt, "README.md") }, { decisionReasonType: "workingDir", decisionReason: "outside" }, "ask_user", "medium"],
     ["Write", { file_path: path.join(f.wt, "ok.txt") }, { blockedPath: path.join(f.home, ".ssh", "x") }, "deny", "high"],
-    ["Grep", { pattern: "x", path: "../../../" }, {}, "ask_user", "medium"],
+    ["Grep", { pattern: "x", path: "../../../" }, {}, "allow", "low"], // = the project dir
+    ["Grep", { pattern: "x", path: "../../../../" }, {}, "ask_user", "high"], // above the project
     ["Glob", { pattern: "*", path: f.outside }, {}, "ask_user", "high"],
     ["Write", {}, {}, "ask_user", "medium"],
     ["WebFetch", { url: "https://x" }, {}, "ask_user", "high"],
@@ -251,7 +254,8 @@ test("Codex: commands never auto-allowed (risk label kept), file changes guarded
   assert.equal(fc([{ path: "src/a.ts", kind: "update" }, { path: "b.txt", kind: "add" }]).tier, "allow");
   assert.equal(fc([{ path: "src/a.ts" }, { path: path.join(f.outside, "x") }]).risk, "high");
   assert.equal(fc([{ path: ".git/config" }]).tier, "ask_user");
-  assert.equal(fc([{ path: path.join(f.proj, "main.ts") }]).risk, "medium");
+  assert.equal(fc([{ path: path.join(f.proj, "main.ts") }]).tier, "allow"); // project dir = inside the project
+  assert.equal(fc([{ path: path.join(f.proj, ".git", "config") }]).tier, "ask_user");
   assert.equal(fc([{ path: path.join(f.home, ".ssh", "x") }]).tier, "deny");
   assert.equal(fc([]).tier, "ask_user");
   assert.equal(fc([{ path: "a.txt" }], { grantRoot: f.root }).tier, "ask_user");

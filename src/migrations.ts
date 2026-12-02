@@ -196,7 +196,7 @@ CREATE INDEX allow_rule_project ON allow_rule(project);`);
     up: (db) => { db.exec(`ALTER TABLE session ADD COLUMN interactive INTEGER NOT NULL DEFAULT 0;`); },
   },
   {
-    // Per-session permission mode (design §6.6): manual | default | auto | accept_edits | plan, validated by the daemon
+    // Per-session permission mode (design §6.6): manual | auto | accept_edits | plan (default retired in v15), validated by the daemon
     // (no CHECK: ADD COLUMN stays trivial). Every existing session is 'default' (= today's behaviour). The `effort` column
     // has existed since v1 and is now used.
     version: 7,
@@ -287,6 +287,17 @@ END;`);
     up: (db) => {
       db.exec(`ALTER TABLE session ADD COLUMN digest_seq INTEGER NOT NULL DEFAULT 0;`);
       db.exec(`UPDATE session SET digest_seq = (SELECT COALESCE(MAX(seq),0) FROM event);`);
+    },
+  },
+  {
+    // Four permission modes (design §6.6, change-log 46): `default` is gone (-> accept_edits, the new default). prev_permission_mode =
+    // the last non-plan mode, so leaving plan mode returns to it. The column default stays 'default' (SQLite cannot change it); the
+    // daemon always inserts an explicit mode and accepts `default` as an API alias of accept_edits.
+    version: 15,
+    name: "permission modes: default -> accept_edits, session.prev_permission_mode",
+    up: (db) => {
+      db.exec(`UPDATE session SET permission_mode = 'accept_edits' WHERE permission_mode NOT IN ('manual','auto','accept_edits','plan');`);
+      db.exec(`ALTER TABLE session ADD COLUMN prev_permission_mode TEXT;`);
     },
   },
 ];

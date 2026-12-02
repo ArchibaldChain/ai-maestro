@@ -15,17 +15,21 @@ import { MCP_SERVER_NAME } from "./config.ts";
  *  deny      - answered at once with a reason, recorded, no card
  */
 /**
- * Per-session permission mode (design §6.6, change log 二十七). There is deliberately NO bypass / full-access mode.
+ * Per-session permission mode (design §6.6, change log 二十七 / 四十六). There is deliberately NO bypass / full-access mode.
+ *  auto         accept_edits + medium-risk requests go to the session's parent session first (step 2b), user card on timeout;
+ *               only for sessions that have a parent. High risk and always-deny are never routed and never auto-allowed.
  *  manual       every request becomes a user card (always-deny paths and role denials stay denied); no auto-allow tier
- *  default      the policy below
- *  auto         default + medium-risk requests of a worker go to its chat parent first (step 2b), user card on timeout
- *  accept_edits default + edits inside the worktree are accepted without a card (commands unchanged)
+ *  accept_edits the default: reads / edits inside the project (worktree and project dir, except protected paths) and the
+ *               read-only command allowlist run without a card; everything else asks
  *  plan         CLI-native plan mode (Claude set_permission_mode, Codex plan collaboration mode); NOT a security boundary,
- *               the policy decisions are the default ones
+ *               the policy decisions are the accept_edits ones
+ * `default` is a legacy alias of accept_edits (API input only; stored rows were migrated in schema v15).
  */
-export type PermissionMode = "manual" | "default" | "auto" | "accept_edits" | "plan";
-export const PERMISSION_MODES: PermissionMode[] = ["manual", "default", "auto", "accept_edits", "plan"];
+export type PermissionMode = "auto" | "manual" | "accept_edits" | "plan";
+export const PERMISSION_MODES: PermissionMode[] = ["auto", "manual", "accept_edits", "plan"];
 export const isPermissionMode = (x: unknown): x is PermissionMode => typeof x === "string" && (PERMISSION_MODES as string[]).includes(x);
+/** API input -> mode: accepts the legacy name `default` (= accept_edits); null for anything else. */
+export const parsePermissionMode = (x: unknown): PermissionMode | null => (x === "default" ? "accept_edits" : isPermissionMode(x) ? x : null);
 
 export type Tier = "allow" | "ask_parent" | "ask_user" | "deny";
 export type Risk = "low" | "medium" | "high";
@@ -60,7 +64,7 @@ export interface PolicyContext {
   rules?: AllowRule[];
   /** Step 2b: the session is in auto mode and has a chat parent that may answer medium-risk requests (set by the manager). */
   parentApprove?: boolean;
-  /** The session's permission mode (default 'default'). */
+  /** The session's permission mode (default accept_edits). */
   mode?: PermissionMode;
 }
 
@@ -763,7 +767,8 @@ function fileDecision(ctx: PolicyContext, req: PolicyRequest, write: boolean, de
     case "deny": return { tier: "deny", risk: "high", kind, reasons, summary: `${verb} ${w.real}`, paths };
     case "outside": return { tier: "ask_user", risk: "high", kind, reasons, summary: `Outside project: ${w.real}`, paths };
     case "protected": return { tier: "ask_user", risk: "high", kind, reasons, summary: `${verb} ${w.rel}`, paths };
-    case "project": return { tier: "ask_user", risk: "medium", kind, reasons, summary: `${verb} ${w.rel} (outside worktree)`, paths };
+    // the project's main directory (the worktree is a copy of it): inside the project, protected paths are a separate zone
+    case "project": return { tier: "allow", risk: "low", kind, reasons: [`${write ? "writes" : "reads"} inside the project (${w.rel})`], summary: `${verb} ${w.rel}`, paths };
   }
   if (req.decisionReasonType === "workingDir") {
     // Claude says it is outside its working dirs while we resolve it inside: disagreement, let the user look
@@ -820,12 +825,11 @@ export function unwrapCodexCommand(command: unknown): string {
 }
 
 /**
- * Step 2b routing, applied after the base decision: only a plain medium-risk ask_user of a worker becomes ask_parent.
+ * Step 2b routing, applied after the base decision: only a plain medium-risk ask_user of an auto-mode session with a parent becomes ask_parent.
  * Codex commands never route (an accepted Codex command runs outside the sandbox, J.4). high / deny / allow are untouched.
  */
 export function routeToParent(ctx: PolicyContext, d: Decision): Decision {
-  if (ctx.mode === "manual") return d;
-  if (!ctx.parentApprove || ctx.role !== "worker" || ctx.profile !== "worker") return d;
+  if (ctx.mode !== "auto" || !ctx.parentApprove || ctx.profile === "chat") return d;
   if (d.tier !== "ask_user" || d.risk !== "medium") return d;
   if (d.kind === "other") return d;
   if (ctx.agent === "codex" && d.kind === "command") return d;
@@ -853,22 +857,15 @@ export function restrictForRole(ctx: PolicyContext, req: PolicyRequest, d: Decis
   return d;
 }
 
-const EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "file_change"]);
-
 /**
- * Permission mode, applied after the role restriction and before routing. Only manual can turn an allow into a card and
- * only accept_edits can turn a card into an allow; deny is never touched and high risk is never auto-allowed.
+ * Permission mode, applied after the role restriction and before routing. Only manual changes a decision (allow -> card);
+ * deny is never touched and nothing is ever loosened here: accept_edits / auto / plan share the base policy (which already
+ * auto-allows reads and edits inside the project), auto only adds the parent route in routeToParent.
  */
-export function applyMode(ctx: PolicyContext, req: PolicyRequest, d: Decision): Decision {
+export function applyMode(ctx: PolicyContext, _req: PolicyRequest, d: Decision): Decision {
   if (d.tier === "deny" || ctx.profile === "chat") return d;
   if (ctx.mode === "manual" && d.tier === "allow") {
     return { ...d, tier: "ask_user", rule: undefined, reasons: [...d.reasons, "manual mode: every request asks you"] };
-  }
-  if (ctx.mode === "accept_edits" && d.tier === "ask_user" && d.risk !== "high" && EDIT_TOOLS.has(req.tool)) {
-    const ps = d.paths ?? [];
-    if (ps.length && ps.every((x) => x.zone === "worktree") && !(req.tool === "file_change" && req.grantRoot)) {
-      return { ...d, tier: "allow", risk: "low", reasons: ["accept-edits mode: edit inside the worktree", ...d.reasons.filter((r) => !r.startsWith("Claude flagged it"))] };
-    }
   }
   return d;
 }
@@ -897,8 +894,7 @@ function decideBase(ctx: PolicyContext, req: PolicyRequest): Decision {
       if (!w) return { tier: "ask_user", risk: "medium", kind: "file_change", reasons: ["changed files are unknown", ...reasons], summary };
       if (w.zone === "deny") return { tier: "deny", risk: "high", kind: "file_change", reasons, summary, paths };
       if (w.zone === "outside" || w.zone === "protected" || req.grantRoot) return { tier: "ask_user", risk: "high", kind: "file_change", reasons, summary: w.zone === "outside" ? `Outside project: ${w.real}` : summary, paths };
-      if (w.zone === "project") return { tier: "ask_user", risk: "medium", kind: "file_change", reasons, summary, paths };
-      return { tier: "allow", risk: "low", kind: "file_change", reasons: [`all ${infos.length} changed file${infos.length === 1 ? "" : "s"} inside worktree`], summary, paths };
+      return { tier: "allow", risk: "low", kind: "file_change", reasons: [`all ${infos.length} changed file${infos.length === 1 ? "" : "s"} inside the project`], summary, paths };
     }
     if (tool === "permissions") return { tier: "ask_user", risk: "high", kind: "other", reasons: ["asks for extra sandbox permissions"], summary: "Extra permissions" };
     if (tool.startsWith("mcp__")) return { tier: "ask_user", risk: "medium", kind: "other", reasons: [`tool of MCP server ${tool.slice(5)} (runs outside the sandbox)`], summary: `MCP tool (${tool.slice(5)})` };

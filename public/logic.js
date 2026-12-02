@@ -196,16 +196,19 @@
     return top;
   }
 
-  // Permission modes (design §6.6). `auto` needs a chat parent, so only worker sessions offer it. No bypass / full-access mode exists.
+  // Permission modes (design §6.6, change-log 46): the menu order is Auto, Manual, Accept edits, Plan (numbered 1-4 over the visible entries).
+  // Auto needs a parent session that can decide (needsParent), so top-level sessions do not offer it. No bypass / full-access mode exists.
   const MODES = [
+    { id: "auto", label: "Auto", desc: "Sub-session requests are reviewed by the parent session; system-level commands still ask you", needsParent: true },
     { id: "manual", label: "Manual", desc: "Ask for every request (credential paths stay denied)" },
-    { id: "default", label: "Default", desc: "Maestro policy: safe reads and worktree edits run, risky ones ask" },
-    { id: "auto", label: "Auto", desc: "Default, and the parent session decides medium-risk requests", workerOnly: true },
-    { id: "accept_edits", label: "Accept edits", desc: "Default, and edits inside the worktree never ask" },
+    { id: "accept_edits", label: "Accept edits", desc: "File edits inside the project and sandboxed commands run without asking; risky ones ask" },
     { id: "plan", label: "Plan", desc: "CLI plan mode: plan first, no edits (not a security boundary)" },
   ];
-  const modeLabel = (id) => (MODES.find((m) => m.id === id) || { label: id || "Default" }).label;
-  const modesFor = (s) => MODES.filter((m) => !m.workerOnly || (s && s.role === "worker"));
+  // `default` is the retired name of accept_edits (old rows are migrated; kept so a stale client still shows a label).
+  const modeLabel = (id) => (MODES.find((m) => m.id === (id === "default" ? "accept_edits" : id)) || { label: id || "Accept edits" }).label;
+  // Auto is offered only to a session with a live parent (chat session or Maestro): `parent` = the parent's session object.
+  const canAuto = (s, parent) => !!(s && s.parent_session_id && parent && !parent.archived_at && (parent.role === "chat" || parent.role === "maestro"));
+  const modesFor = (s, parent) => MODES.filter((m) => !m.needsParent || canAuto(s, parent));
   // Effort choices for a session / new-session form from the /api/models answer: Claude has one list, Codex lists them per model.
   function effortChoices(list, model) {
     if (!list) return [];
@@ -543,5 +546,5 @@
     return new Date(t).toISOString().slice(0, 10);
   }
 
-  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime, descendantsOf, subRequests, dockWindow, dockCounts, dockSummary, routeLeft, routeLine, requestOrigin, askRef, withAskRef, nearestAncestor, inboxPage, needsCount };
+  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, canAuto, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime, descendantsOf, subRequests, dockWindow, dockCounts, dockSummary, routeLeft, routeLine, requestOrigin, askRef, withAskRef, nearestAncestor, inboxPage, needsCount };
 })(globalThis);

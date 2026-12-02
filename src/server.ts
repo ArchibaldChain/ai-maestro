@@ -9,7 +9,7 @@ import { FsError, listDirs, resolveRoots } from "./fs-browse.ts";
 import { ModelCatalog } from "./models.ts";
 import { buildBrief } from "./handoff.ts";
 import { gitQuery, gitToplevel } from "./worktree.ts";
-import { canonicalRulePattern, isPermissionMode, PERMISSION_MODES } from "./policy.ts";
+import { canonicalRulePattern, parsePermissionMode, PERMISSION_MODES } from "./policy.ts";
 import type { Store } from "./db.ts";
 import { StateError, type LiveMessage, type SessionManager } from "./session-manager.ts";
 import { NOTIFY_KINDS, type Notifier } from "./notify.ts";
@@ -250,9 +250,10 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
         const effort = typeof b.effort === "string" && b.effort.trim() ? b.effort.trim() : undefined;
         const badEffort = await models.validateEffort(b.agent ?? "claude", model, effort);
         if (badEffort) throw new HttpError(400, badEffort);
-        if (b.permission_mode != null && !isPermissionMode(b.permission_mode)) throw new HttpError(400, `invalid permission_mode (use ${PERMISSION_MODES.join(", ")})`);
+        if (b.permission_mode != null && !parsePermissionMode(b.permission_mode)) throw new HttpError(400, `invalid permission_mode (use ${PERMISSION_MODES.join(", ")}; "default" is accepted as accept_edits)`);
+        if (b.permission_mode === "auto") throw new HttpError(400, "Auto needs a parent session: a new top-level session cannot start in auto mode");
         let s;
-        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: "chat", effort, permissionMode: b.permission_mode ?? undefined }); }
+        try { s = manager.createSession({ cwd: b.cwd, name: b.name, model: model || undefined, devMode: !!b.devMode, agent: b.agent, role: "chat", effort, permissionMode: b.permission_mode != null ? parsePermissionMode(b.permission_mode)! : undefined }); }
         catch (e: any) { throw new HttpError(400, e.message); }
         return send(res, 201, sessionView(s.id));
       }

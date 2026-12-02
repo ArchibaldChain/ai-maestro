@@ -94,8 +94,15 @@ test("quotaAlert: only real windows at >= 80% / >= 95%, dismissal per level, oth
 
 test("permission modes UI logic: auto only for workers, no bypass-like mode exists, effort choices per agent / model", () => {
   const L = (globalThis as any).MaestroLogic;
-  assert.deepEqual(L.modesFor({ role: "chat" }).map((m: any) => m.id), ["manual", "default", "accept_edits", "plan"]);
-  assert.deepEqual(L.modesFor({ role: "worker" }).map((m: any) => m.id), ["manual", "default", "auto", "accept_edits", "plan"]);
+  const ids = (x: any[]) => x.map((m) => m.id);
+  const boss = { id: "b", role: "chat" };
+  assert.deepEqual(ids(L.modesFor({ role: "chat" })), ["manual", "accept_edits", "plan"]); // top level: no Auto
+  assert.deepEqual(ids(L.modesFor({ role: "worker" })), ["manual", "accept_edits", "plan"]); // no parent given
+  assert.deepEqual(ids(L.modesFor({ role: "worker", parent_session_id: "b" }, boss)), ["auto", "manual", "accept_edits", "plan"]);
+  assert.deepEqual(ids(L.modesFor({ role: "chat", parent_session_id: "m" }, { id: "m", role: "maestro" })), ["auto", "manual", "accept_edits", "plan"]); // started by Maestro
+  assert.deepEqual(ids(L.modesFor({ role: "worker", parent_session_id: "b" }, { ...boss, archived_at: "x" })), ["manual", "accept_edits", "plan"]); // parent archived
+  assert.equal(L.modeLabel("default"), "Accept edits"); // retired name
+  assert.equal(L.MODES.find((m: any) => m.id === "auto").desc, "Sub-session requests are reviewed by the parent session; system-level commands still ask you");
   assert.ok(!L.MODES.some((m: any) => /bypass|full|yolo|dangerous/i.test(m.id + m.label)));
   assert.equal(L.modeLabel("accept_edits"), "Accept edits");
   assert.deepEqual(L.effortChoices({ efforts: ["low", "high"], models: [] }, ""), ["low", "high"]);
