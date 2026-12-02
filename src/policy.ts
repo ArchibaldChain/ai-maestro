@@ -386,7 +386,19 @@ const KILL = new Set(["kill", "killall", "pkill", "xkill", "skill", "killpg"]);
 const CONTAINER = new Set(["docker", "podman", "nerdctl", "kubectl", "docker-compose", "lxc", "incus", "multipass", "vagrant"]);
 const SYSTEM = new Set(["dd", "wipefs", "fdisk", "sfdisk", "gdisk", "parted", "mount", "umount", "losetup", "swapon", "swapoff", "shutdown", "reboot",
   "poweroff", "halt", "systemctl", "service", "crontab", "at", "batch", "chroot", "nsenter", "unshare", "insmod", "rmmod", "modprobe", "sysctl",
-  "iptables", "nft", "ufw", "useradd", "userdel", "usermod", "passwd", "chpasswd", "visudo", "setcap"]);
+  "iptables", "nft", "ufw", "useradd", "userdel", "usermod", "passwd", "chpasswd", "visudo", "setcap",
+  // services / sessions / network configuration / accounts (change-log 46 adversarial table)
+  "systemd-run", "systemd-nspawn", "systemd-analyze", "loginctl", "machinectl", "hostnamectl", "timedatectl", "localectl", "busctl", "networkctl", "resolvectl", "launchctl",
+  "ip", "ifconfig", "route", "nmcli", "tc", "ethtool", "ldconfig", "update-alternatives", "apt-key", "dpkg-reconfigure", "adduser", "deluser", "groupadd", "groupdel", "groupmod",
+  "chsh", "chfn", "ssh-add", "ssh-agent", "xdg-open", "wall", "write", "setenforce", "modinfo", "kexec", "grub-install", "update-grub", "mknod", "losetup"]);
+/** Commands that print the process environment (API keys, tokens): never auto-allowed. */
+const ENV_DUMP = new Set(["printenv", "set", "declare", "typeset", "export", "readonly", "compgen", "getent"]);
+/** tar options that run a program. */
+const TAR_EXEC = /^--(to-command|checkpoint-action|use-compress-program|info-script|new-volume-script|rsh-command|index-file)(=|$)|^-[A-Za-z]*I.*$/;
+/** sed programs that execute commands (e / s///e) or read / write files (r R w W): not a plain text filter. */
+const SED_EXEC = [/s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z0-9]*[ewW]/, /(^|[;{}\n])\s*(?:[0-9$]+|\/(?:\\.|[^\/])*\/)?(?:,\s*(?:[0-9$]+|\/(?:\\.|[^\/])*\/))?\s*!?\s*[ewWrR]\b/];
+/** Control characters (except tab / newline), invisible format characters and look-alike spaces: the shell would read the command differently than a human or a regex does. */
+const ODD_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}](?<![ \t\n])/u;
 const CODE_STRING = new Set(["eval", "exec", "source", "."]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "busybox", "tcsh", "csh", "rbash"]);
 const INTERP = /^(python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|luajit|Rscript|osascript|pwsh|powershell|tclsh|wish|irb|ts-node|tsx|jshell|julia|guile|racket|gawk|awk|mawk|nawk|expect)$/;
@@ -541,6 +553,7 @@ export function analyzeBash(cmd: string, ctx: PolicyContext, deny = denyRoots(ct
   const lx = lexShell(cmd);
   const issues = new Set(lx.issues);
   const high = new Set<string>(), denyR = new Set<string>(), hl = new Set<string>();
+  if (depth === 0 && ODD_CHARS.test(cmd)) high.add("contains control, invisible or look-alike whitespace characters");
   const paths: PathInfo[] = [];
   let outsideWorktree = false;
   let cmdCount = 0;
@@ -630,6 +643,23 @@ export function analyzeBash(cmd: string, ctx: PolicyContext, deny = denyRoots(ct
 function classifyCommand(c: Cmd, high: Set<string>, issues: Set<string>, hl: Set<string>) {
   const n = c.name, argv = c.argv.map((w) => w.text);
   if (c.w.expand) { high.add(`command name is computed at run time: ${c.w.raw}`); hl.add(c.w.raw); return; }
+  if (/[^\x00-\x7f]/.test(c.w.text)) { high.add(`command name has non-ASCII characters (look-alike of another command): ${c.w.raw}`); hl.add(c.w.raw); return; }
+  if (ENV_DUMP.has(n) && (!argv.some((a) => !a.startsWith("-")) || n === "printenv" || n === "getent" || argv.some((a) => /^-[a-zA-Z]*[pxf]/.test(a)))) { high.add(`prints environment variables or shell state (${n})`); return; }
+  if (n === "env" && !argv.some((a) => !a.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(a))) { high.add("prints the environment (env)"); return; }
+  if (n === "tar" && argv.some((a) => TAR_EXEC.test(a))) { high.add("tar option that runs a program"); return; }
+  if (n === "sed") {
+    const sc: string[] = []; let k = 0, useFile = false, haveE = false;
+    for (; k < argv.length; k++) {
+      const a = argv[k];
+      if (a === "-e" || a === "--expression") { haveE = true; if (argv[k + 1] != null) sc.push(argv[++k]); }
+      else if (a.startsWith("--expression=")) { haveE = true; sc.push(a.slice(13)); }
+      else if (/^-[A-Za-z]*e$/.test(a)) { haveE = true; if (argv[k + 1] != null) sc.push(argv[++k]); }
+      else if (a === "-f" || a.startsWith("--file") || /^-[A-Za-z]*f$/.test(a)) { useFile = true; k++; }
+      else if (!a.startsWith("-") && !haveE && !sc.length) { sc.push(a); }
+    }
+    if (useFile) { high.add("sed script from a file"); return; }
+    if (sc.some((x) => SED_EXEC.some((re) => re.test(x)))) { high.add("sed program that runs commands or reads / writes other files (e, r, w)"); return; }
+  }
   if (NETWORK.has(n)) { high.add(`uses the network (${n})`); return; }
   if (PRIV.has(n)) { high.add(`runs as another user (${n})`); return; }
   if (KILL.has(n)) { high.add(`kills processes (${n})`); return; }
