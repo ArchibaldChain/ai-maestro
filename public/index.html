@@ -80,6 +80,7 @@
         <form id="new-form" class="composer new-composer" autocomplete="off">
           <div id="new-att" class="att-row" hidden></div>
           <textarea id="new-msg" rows="2" placeholder="Describe a task (optional first message)" enterkeyhint="send"></textarea>
+          <div id="new-voice" class="voice-row" hidden></div>
           <div class="comp-bar">
             <button type="button" class="ibtn round" id="new-plus" aria-label="Attach images" title="Attach images (or paste / drop them)"><i data-icon="plus"></i></button>
             <div class="chips sess-chips">
@@ -95,6 +96,7 @@
             <select id="new-effort" class="state" aria-label="Reasoning effort" hidden></select>
             <button type="button" class="chip icon-only" id="new-more" aria-label="More options" title="More options: dev mode, name" aria-haspopup="menu" aria-expanded="false"><i data-icon="more"></i></button>
             <input id="new-dev" type="checkbox" hidden aria-label="Dev mode">
+            <button type="button" class="ibtn round mic" id="new-mic" aria-label="Start voice input" title="Voice input" aria-pressed="false" hidden><i data-icon="mic"></i></button>
             <button type="submit" class="send" id="new-send" aria-label="Create session" title="Create session"><i data-icon="arrowUp"></i></button>
           </div>
           <div id="pop-cwd" class="pop-in" hidden role="dialog" aria-label="Project directory">
@@ -134,6 +136,7 @@
         <form id="send-form" class="composer col">
           <div id="msg-att" class="att-row" hidden></div>
           <textarea id="msg" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
+          <div id="msg-voice" class="voice-row" hidden></div>
           <div class="comp-bar">
             <button type="button" class="ibtn round" id="plus" aria-label="Attach images" title="Attach images (or paste / drop them)"><i data-icon="plus"></i></button>
             <div class="chips sess-chips">
@@ -145,6 +148,7 @@
             <button type="button" class="chip sel me-chip" id="effort-chip" title="Model and reasoning effort" aria-haspopup="menu" aria-expanded="false"><span class="chip-val" id="effort-val">Default</span><i data-icon="chevDown" class="chip-chev"></i></button>
             <select id="effort-sel" class="state" aria-label="Reasoning effort" hidden></select>
             <span class="ctx-wrap"><button type="button" class="ctx-ring" id="ctx-ring" aria-label="Context usage" aria-expanded="false" aria-describedby="ctx-pop" data-level="none"><svg viewBox="0 0 22 22" width="22" height="22" aria-hidden="true"><circle class="ctx-track" cx="11" cy="11" r="8"/><circle class="ctx-arc" id="ctx-arc" cx="11" cy="11" r="8" stroke-dasharray="0 51"/></svg></button><span id="ctx-pop" class="ctx-pop" role="tooltip" hidden></span></span>
+            <button type="button" class="ibtn round mic" id="mic" aria-label="Start voice input" title="Voice input" aria-pressed="false" hidden><i data-icon="mic"></i></button>
             <button type="submit" class="send" id="send" aria-label="Send" title="Send" disabled><i data-icon="arrowUp" class="ic-send"></i><i data-icon="stop" class="ic-stop"></i></button>
           </div>
         </form>

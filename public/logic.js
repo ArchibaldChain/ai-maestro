@@ -546,5 +546,83 @@
     return new Date(t).toISOString().slice(0, 10);
   }
 
-  root.MaestroLogic = { heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, canAuto, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime, descendantsOf, subRequests, dockWindow, dockCounts, dockSummary, routeLeft, routeLine, requestOrigin, askRef, withAskRef, nearestAncestor, inboxPage, needsCount };
+  // ---- voice input (Web Speech API): text merging and restart guard; the recogniser itself lives in app.js ----
+  const VOICE_LANGS = [{ id: "zh-CN", label: "中文" }, { id: "en-US", label: "English" }];
+  /** Remembered choice, else the browser language (zh* / en*), else Chinese. */
+  function voiceLang(saved, browser) {
+    if (VOICE_LANGS.some((l) => l.id === saved)) return saved;
+    return /^en\b/i.test(str(browser)) ? "en-US" : "zh-CN";
+  }
+  const CJK = /[⺀-鿿豈-﫿︰-﹏＀-￯]/;
+  /** Concatenate two pieces of dictated / typed text: a space between Latin words, none next to Chinese text or full-width punctuation. */
+  function voiceJoin(a, b) {
+    a = str(a); b = str(b);
+    if (!a || !b) return a + b;
+    const x = a[a.length - 1], y = b[0];
+    const tight = /\s/.test(x) || /\s/.test(y) || CJK.test(x) || CJK.test(y) || /[([{<"'`@#\/\\_-]/.test(x) || /[.,;:!?)\]}>%\/\\_-]/.test(y);
+    return a + (tight ? "" : " ") + b;
+  }
+  const voiceKey = (t) => t.toLowerCase().replace(/[\s.,!?;:、。，！？；：]+/g, "");
+  /**
+   * Transcripts of one recogniser's result list -> pieces. Android Chrome in continuous mode repeats finals and makes them cumulative
+   * ("open", "open the", "open the file"); there (`cumulative`) a result that repeats or extends the previous piece replaces it.
+   */
+  function voiceSegments(results, cumulative) {
+    const out = [];
+    for (const r of Array.isArray(results) ? results : []) {
+      const t = str(r).trim();
+      if (!t) continue;
+      const prev = out.length ? voiceKey(out[out.length - 1]) : "";
+      if (cumulative && prev && voiceKey(t).startsWith(prev)) out[out.length - 1] = t; else out.push(t);
+    }
+    return out;
+  }
+  /**
+   * Dictation state: the textarea is `before` + dictated + `after`. `heard` are the pieces written so far by the current recogniser,
+   * `skip` the ones that already belong to the user's text (they edited or moved the cursor), so they are never written twice.
+   */
+  function voiceBegin(value, caret) {
+    const v = str(value), c = Number.isInteger(caret) && caret >= 0 && caret <= v.length ? caret : v.length;
+    return { before: v.slice(0, c), after: v.slice(c), value: v, caret: c, heard: [], skip: [] };
+  }
+  /** The user changed the text or moved the cursor: what is there stays theirs, later words go in at the new cursor. */
+  function voiceRebase(st, value, caret) { return { ...voiceBegin(value, caret), heard: st.heard, skip: st.heard }; }
+  /** New pieces from the recogniser -> state with the new textarea `value` and `caret`. */
+  function voiceHear(st, segments) {
+    let said = "";
+    (Array.isArray(segments) ? segments : []).forEach((t, i) => {
+      let part = str(t);
+      const old = st.skip[i];
+      // a piece the user already has: only what was spoken after it is new (a mere revision of it is dropped)
+      if (old != null) part = part.toLowerCase().startsWith(old.toLowerCase()) ? part.slice(old.length).trim() : "";
+      said = voiceJoin(said, part);
+    });
+    if (!said) return { ...st, heard: segments, value: st.before + st.after, caret: st.before.length };
+    const head = voiceJoin(st.before, said);
+    return { ...st, heard: segments, value: voiceJoin(head, st.after), caret: head.length };
+  }
+  /**
+   * The recogniser ended by itself while the user still wants to listen. `g` counts consecutive cycles without speech (`empty`) and
+   * consecutive immediate deaths (`quick`); `restart` is false once either shows a loop or a long silence.
+   */
+  function voiceRestart(g, cycle) {
+    const heard = !!(cycle && cycle.heard);
+    const empty = heard ? 0 : ((g && g.empty) || 0) + 1;
+    const quick = !heard && cycle && cycle.ms < 1500 ? ((g && g.quick) || 0) + 1 : 0;
+    return { empty, quick, restart: empty < 6 && quick < 3 };
+  }
+  /** Readable text for a SpeechRecognitionErrorEvent.error code ("" = nothing to report). */
+  function voiceError(code, lang) {
+    const name = (VOICE_LANGS.find((l) => l.id === lang) || {}).label || str(lang);
+    switch (code) {
+      case "not-allowed": case "service-not-allowed": return "Microphone permission denied. Allow it in the browser’s site settings, then try again.";
+      case "audio-capture": return "No microphone found.";
+      case "network": return "Network error: speech recognition could not be reached.";
+      case "language-not-supported": return `${name} is not supported for voice input in this browser.`;
+      case "no-speech": case "aborted": return "";
+      default: return `Voice input failed${code ? ` (${str(code)})` : ""}.`;
+    }
+  }
+
+  root.MaestroLogic = { VOICE_LANGS, voiceLang, voiceJoin, voiceSegments, voiceBegin, voiceRebase, voiceHear, voiceRestart, voiceError, heroMark, IMG, classifyImage, imageFiles, imageRoom, planImage, fmtBytes, MODES, modeLabel, canAuto, modesFor, effortChoices, modelEffortLabel, ctxRing, ctxText, fmtTok, ctxPercentText, ctxRatioText, ctxBreakdown, statusDot, childSummary, archivedByText, isMaestro, sessionNotice, CTX_WARN, CTX_CRIT, prettyModel, sessionModelId, sessionModelName, sessionModelText, capFirst, quotaAlert, QWARN, QCRIT, normStatus, fromTodoWrite, parseList, newTasks, apply, applyResult, describeTask, buildTree, partition, activeTree, archivedTree, menuStep, INBOX_KINDS, inboxKind, inboxNeedsYou, inboxUnread, inboxBadge, inboxTitleCount, inboxGroups, inboxApply, inboxWantsPopup, inboxOverview, relTime, descendantsOf, subRequests, dockWindow, dockCounts, dockSummary, routeLeft, routeLine, requestOrigin, askRef, withAskRef, nearestAncestor, inboxPage, needsCount };
 })(globalThis);

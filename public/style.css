@@ -763,6 +763,33 @@ textarea.aq-ans:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .dlg .fsb-foot { justify-content: flex-end; gap: 8px; }
 @media (max-width: 800px) { .dlg { align-items: flex-end; padding: 8px; } .dlg-card { width: 100%; } .dlg .fsb-foot .btn { flex: 1; } }
 
+/* ---- voice input ---- */
+.ibtn.mic { color: var(--muted); }
+.ibtn.mic[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
+.ibtn.mic:disabled { opacity: .5; cursor: default; }
+.voice-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 4px 0 0; font-size: 12.5px; color: var(--muted); }
+.voice-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.voice-text.err { color: var(--bad); margin: 0; }
+.voice-langs { display: inline-flex; gap: 2px; }
+.voice-lang { border: 0; background: none; border-radius: 8px; padding: 2px 8px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.voice-lang[aria-pressed=true] { background: var(--active); color: var(--fg); }
+.voice-note { flex-basis: 100%; color: var(--faint); }
+@media (max-width: 800px) {
+  .voice-lang { min-height: 36px; padding: 0 12px; }
+  .new-composer .mic { order: 8; margin-left: auto; }
+  .new-composer .mic:not([hidden]) + .send { order: 9; margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .voice-dot { animation: none; } }
+/* phone: the session composer has no spare width for one more 44px button, so + and mic get narrower (still 44px tall) */
+@media (max-width: 420px) {
+  #send-form .comp-bar { gap: 0; }
+  #send-form .ibtn.round { width: 34px; }
+  #send-form .send { margin-left: 2px; }
+  #send-form .sess-chips { flex-shrink: 1; overflow: hidden; }
+  #send-form .sess-chips .chip { min-width: 0; padding: 0 4px; }
+  #send-form .sess-chips .chip .ic, #send-form .me-chip .chip-chev { display: none; }
+}
+
 /* ---- image attachments ---- */
 .att-row { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 4px 8px 0; }
 .att-row[hidden] { display: none; }

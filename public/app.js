@@ -15,6 +15,7 @@ const el = (tag, cls, text) => {
 
 const P = {
   plus: '<path d="M12 5v14M5 12h14"/>',
+  mic: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>',
   sidebar: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/>',
   panel: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/>',
@@ -1019,9 +1020,167 @@ $("lb-close").onclick = closeLightbox;
 $("lb").addEventListener("click", (ev) => { if (ev.target === $("lb") || ev.target === $("lb-img")) closeLightbox(); });
 document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !$("lb").hidden) { ev.stopPropagation(); closeLightbox(); } }, true);
 
+// ---- voice input (design §9.1): Web Speech API into the composer's text box. Tap to start, tap to stop; never sends. ----
+// One recogniser at a time, bound to the view + session it was started in: anything that leaves them (or submits) calls voiceKill(),
+// which detaches the recogniser before aborting it, so late results cannot land anywhere. Recognised text stays in the box.
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+const VOICE = { chat: { ta: "msg", btn: "mic", row: "msg-voice" }, new: { ta: "new-msg", btn: "new-mic", row: "new-voice" } };
+const voiceCumulative = /android/i.test(navigator.userAgent);
+let voice = null; // { which, key, rec, st, guard, startedAt, heard, stopping, composing, pending, ended, timer, notice }
+const voiceContext = () => state.view + ":" + (state.current || "");
+const voiceLangNow = () => MaestroLogic.voiceLang(store.get("voiceLang"), navigator.language);
+
+/** The line under the text box: listening indicator + language choice, or a short message. */
+function voiceRow(which, o) {
+  const row = $(VOICE[which].row);
+  clearTimeout(row._t);
+  row.textContent = ""; row.hidden = !o;
+  if (!o) return;
+  if (o.live) row.append(el("span", "voice-dot"));
+  const text = el("span", "voice-text" + (o.error ? " err" : ""), o.text); text.setAttribute("role", o.error ? "alert" : "status");
+  row.append(text);
+  if (o.langs) {
+    const box = el("span", "voice-langs"); box.setAttribute("role", "group"); box.setAttribute("aria-label", "Voice input language");
+    for (const l of MaestroLogic.VOICE_LANGS) {
+      const b = el("button", "voice-lang", l.label); b.type = "button"; b.lang = l.id;
+      b.setAttribute("aria-pressed", String(l.id === voiceLangNow()));
+      b.onmousedown = (e) => e.preventDefault(); // keep the text box focused
+      b.onclick = () => voicePickLang(which, l.id);
+      box.append(b);
+    }
+    row.append(box);
+  }
+  if (o.note) row.append(el("span", "voice-note", o.note));
+  if (!o.live) row._t = setTimeout(() => voiceRow(which, null), 9000);
+}
+function voiceButton(which, on) {
+  const b = $(VOICE[which].btn);
+  b.setAttribute("aria-pressed", String(on));
+  b.setAttribute("aria-label", on ? "Stop voice input" : "Start voice input"); b.title = on ? "Stop voice input" : "Voice input";
+}
+function voiceShowLive() {
+  voiceRow(voice.which, { live: true, text: voice.stopping ? "Finishing\u2026" : "Listening\u2026", langs: !voice.stopping, note: voice.notice });
+}
+
+/** Write the recognised pieces into the text box without touching what the user typed. */
+function voiceWrite(segments) {
+  const v = voice, ta = $(VOICE[v.which].ta);
+  if (v.composing) { v.pending = segments; return; } // an IME composition is open: writing now would break it
+  if (ta.value !== v.st.value || ta.selectionStart !== v.st.caret || ta.selectionEnd !== v.st.caret) v.st = MaestroLogic.voiceRebase(v.st, ta.value, ta.selectionEnd);
+  v.st = MaestroLogic.voiceHear(v.st, segments);
+  if (ta.value !== v.st.value) {
+    ta.value = v.st.value;
+    autosize(ta);
+    if (v.which === "chat") syncSend();
+  }
+  ta.setSelectionRange(v.st.caret, v.st.caret);
+  if (v.st.caret === ta.value.length) ta.scrollTop = ta.scrollHeight;
+}
+
+/** Start a recogniser for the current dictation (the first one, and again after Chrome ends one on its own). */
+function voiceListen() {
+  const v = voice, rec = new Speech();
+  const live = () => voice === v && v.rec === rec;
+  rec.lang = voiceLangNow(); rec.continuous = true; rec.interimResults = true;
+  v.rec = rec; v.startedAt = Date.now(); v.heard = false;
+  v.st = { ...v.st, heard: [], skip: [], before: v.st.value.slice(0, v.st.caret), after: v.st.value.slice(v.st.caret) };
+  rec.onresult = (ev) => {
+    if (!live()) return;
+    if (voiceContext() !== v.key || $(VOICE[v.which].ta).disabled) return voiceKill();
+    v.heard = true;
+    store.set("voiceNoticed", "1"); // the privacy hint is for the first use only
+    voiceWrite(MaestroLogic.voiceSegments(Array.from(ev.results, (r) => (r[0] ? r[0].transcript : "")), voiceCumulative));
+  };
+  rec.onerror = (ev) => {
+    if (!live() || ev.error === "no-speech") return; // silence: onend follows and decides about a restart
+    const msg = MaestroLogic.voiceError(ev.error, rec.lang), which = v.which;
+    voiceKill();
+    if (msg) voiceRow(which, { error: true, text: msg, langs: ev.error === "language-not-supported" });
+  };
+  rec.onend = () => {
+    if (!live()) return;
+    if (v.composing) { v.ended = true; return; } // continue after the composition, so nothing heard is lost
+    voiceEnded();
+  };
+  try { rec.start(); }
+  catch { const which = v.which; voiceKill(); voiceRow(which, { error: true, text: "Voice input could not start. Try again." }); }
+}
+function voiceEnded() {
+  const v = voice;
+  if (v.stopping || voiceContext() !== v.key) return voiceKill();
+  v.guard = MaestroLogic.voiceRestart(v.guard, { heard: v.heard, ms: Date.now() - v.startedAt });
+  if (!v.guard.restart) { const which = v.which; voiceKill(); voiceRow(which, { text: "Stopped listening: no speech heard." }); return; }
+  v.rec = null;
+  v.timer = setTimeout(() => { if (voice === v) voiceListen(); }, 250);
+}
+
+function voiceStart(which) {
+  const ta = $(VOICE[which].ta);
+  if (!window.isSecureContext) return voiceRow(which, { error: true, text: "Voice input needs the HTTPS address of Maestro; this page was opened over plain http." });
+  // while a message is being submitted the box is about to be cleared
+  if (ta.disabled || (which === "chat" ? att.sending : $("new-send").disabled)) return;
+  voiceKill();
+  voice = { which, key: voiceContext(), rec: null, st: MaestroLogic.voiceBegin(ta.value, ta.selectionEnd), guard: null,
+    notice: store.get("voiceNoticed") ? "" : "Chrome sends the audio to Google for recognition." };
+  ta.setSelectionRange(voice.st.caret, voice.st.caret); // a selection is kept, not replaced
+  voiceButton(which, true); voiceShowLive(); voiceListen();
+}
+/** The user's second tap: stop recording but still take the last words. */
+function voiceStop() {
+  const v = voice;
+  if (!v) return;
+  if (v.stopping || !v.rec) return voiceKill();
+  v.stopping = true; voiceButton(v.which, false); voiceShowLive();
+  v.timer = setTimeout(() => { if (voice === v) voiceKill(); }, 3000); // in case onend never comes
+  try { v.rec.stop(); } catch { voiceKill(); }
+}
+/** Stop now; nothing arrives afterwards. */
+function voiceKill() {
+  const v = voice;
+  if (!v) return;
+  voice = null;
+  clearTimeout(v.timer);
+  if (v.rec) { v.rec.onresult = v.rec.onerror = v.rec.onend = null; try { v.rec.abort(); } catch {} }
+  voiceButton(v.which, false); voiceRow(v.which, null);
+}
+function voicePickLang(which, lang) {
+  store.set("voiceLang", lang);
+  if (voice && voice.which === which) {
+    const v = voice;
+    clearTimeout(v.timer);
+    if (v.rec) { v.rec.onresult = v.rec.onerror = v.rec.onend = null; try { v.rec.abort(); } catch {} }
+    v.rec = null; v.guard = null; voiceShowLive();
+    v.timer = setTimeout(() => { if (voice === v) voiceListen(); }, 250);
+  } else voiceRow(which, null);
+}
+for (const which of ["chat", "new"]) {
+  const b = $(VOICE[which].btn), ta = $(VOICE[which].ta);
+  b.hidden = !Speech;
+  b.onmousedown = (e) => e.preventDefault(); // do not steal focus (the on-screen keyboard would close)
+  b.onclick = () => { if (voice && voice.which === which) voiceStop(); else voiceStart(which); };
+  ta.addEventListener("compositionstart", () => {
+    if (!voice || voice.which !== which) return;
+    voice.st = MaestroLogic.voiceRebase(voice.st, ta.value, ta.selectionEnd); voice.composing = true;
+  });
+  ta.addEventListener("compositionend", () => {
+    const v = voice;
+    if (!v || v.which !== which || !v.composing) return;
+    setTimeout(() => { // after the composed text is in the box
+      if (voice !== v) return;
+      v.composing = false;
+      v.st = { ...MaestroLogic.voiceRebase(v.st, ta.value, ta.selectionEnd), heard: v.st.heard, skip: v.st.skip };
+      if (v.pending) { voiceWrite(v.pending); v.pending = null; }
+      if (v.ended) { v.ended = false; voiceEnded(); }
+    }, 0);
+  });
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) voiceKill(); });
+window.addEventListener("pagehide", voiceKill);
+
 // ---- layout: views, sidebar drawer / collapse, right panel ----
 function show(view) {
   state.view = view;
+  if (voice && voice.key !== voiceContext()) voiceKill(); // another view or session
   setTimeout(() => { try { renderQuotaBanner(); } catch {} }, 0);
   for (const v of ["login", "home", "chat", "inbox"]) $(v).hidden = v !== view;
   document.body.classList.toggle("anon", view === "login");
@@ -1919,6 +2078,7 @@ $("new-msg").addEventListener("input", () => autosize($("new-msg")));
 $("new-msg").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isTouch()) { e.preventDefault(); $("new-form").requestSubmit(); } });
 $("new-form").onsubmit = async (ev) => {
   ev.preventDefault();
+  voiceKill();
   const cwd = $("new-cwd").value.trim();
   if (!cwd) { $("new-err").textContent = "Choose a project directory first."; togglePop("pop-cwd", "new-cwd"); return; }
   if (!attReady("new")) return;
@@ -2284,6 +2444,8 @@ function renderArchBar(s) {
   $("msg").disabled = arch; $("mode-chip").disabled = arch; $("effort-chip").disabled = arch; $("plus").disabled = arch || !canImages(s.agent);
   $("msg").placeholder = arch ? "Archived: unarchive to continue" : "Message";
   $("dev-toggle").disabled = arch; $("stop").disabled = arch;
+  $("mic").disabled = arch;
+  if (arch && voice && voice.which === "chat") voiceKill();
   if (!arch) return;
   const b = el("button", "btn", "Unarchive"); b.type = "button"; b.onclick = () => unarchiveSession(s.id);
   bar.append(el("span", "arch-text", `${MaestroLogic.archivedByText(s)} on ${new Date(s.archived_at).toLocaleDateString()}. This session is read-only and never wakes up until you unarchive it.`), b);
@@ -2495,6 +2657,7 @@ window.addEventListener("hashchange", route);
 
 $("send-form").onsubmit = async (ev) => {
   ev.preventDefault();
+  voiceKill(); // what was recognised is in the box already; nothing may arrive after it is read
   const text = $("msg").value, id = state.current, imgs = att.chat;
   if (!text.trim() && !imgs.length) { if (busy(state.sessions.get(id))) stopSession(id); return; }
   if (att.sending || !attReady("chat")) return;

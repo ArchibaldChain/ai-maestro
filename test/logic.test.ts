@@ -460,3 +460,79 @@ test("askRef / withAskRef: reference line for the parent's composer", () => {
   assert.equal(L.withAskRef("draft  \n", "Re: w \u2014 "), "draft\nRe: w \u2014 ");
   assert.equal(L.withAskRef("Re: w \u2014 why?", "Re: w \u2014 "), "Re: w \u2014 why?");
 });
+
+test("voice: language default and remembered choice", () => {
+  assert.equal(L.voiceLang("en-US", "zh-CN"), "en-US");
+  assert.equal(L.voiceLang("zh-CN", "en-US"), "zh-CN");
+  assert.equal(L.voiceLang(null, "en-GB"), "en-US");
+  assert.equal(L.voiceLang("", "zh-TW"), "zh-CN");
+  assert.equal(L.voiceLang("fr-FR", "de"), "zh-CN");
+  assert.equal(L.voiceLang(null, undefined), "zh-CN");
+});
+
+test("voice: joining Chinese and English", () => {
+  assert.equal(L.voiceJoin("hello", "world"), "hello world");
+  assert.equal(L.voiceJoin("Done.", "Next"), "Done. Next");
+  assert.equal(L.voiceJoin("hello ", "world"), "hello world");
+  assert.equal(L.voiceJoin("hello\n", "world"), "hello\nworld");
+  assert.equal(L.voiceJoin("帮我看", "一下"), "帮我看一下");
+  assert.equal(L.voiceJoin("帮我看一下", "server"), "帮我看一下server");
+  assert.equal(L.voiceJoin("好的，", "OK"), "好的，OK");
+  assert.equal(L.voiceJoin("hello", ", world"), "hello, world");
+  assert.equal(L.voiceJoin("", "a"), "a");
+  assert.equal(L.voiceJoin("a", ""), "a");
+});
+
+test("voice: Android's repeated and cumulative finals collapse, desktop results are kept as they are", () => {
+  const android = ["open", "open the", "open the file", "open the file", "then run", "Then run tests."];
+  assert.deepEqual(L.voiceSegments(android, true), ["open the file", "Then run tests."]);
+  assert.deepEqual(L.voiceSegments(["打开", "打开这个文件", "打开这个文件。"], true), ["打开这个文件。"]);
+  assert.deepEqual(L.voiceSegments(["好", "好的我们开始"], false), ["好", "好的我们开始"]);
+  assert.deepEqual(L.voiceSegments([" yes ", "", " yes"], false), ["yes", "yes"]);
+  assert.deepEqual(L.voiceSegments(null, true), []);
+});
+
+test("voice: inserted at the cursor, interim text replaced, typed text kept", () => {
+  let st = L.voiceBegin("please  now", 7);
+  st = L.voiceHear(st, ["rest"]);
+  assert.equal(st.value, "please rest now");
+  st = L.voiceHear(st, ["restart", "the daemon"]);
+  assert.equal(st.value, "please restart the daemon now");
+  assert.equal(st.caret, "please restart the daemon".length);
+  assert.equal(L.voiceHear(L.voiceBegin("abc", 99), ["def"]).value, "abc def");
+  assert.equal(L.voiceHear(L.voiceBegin("看看", 2), []).value, "看看");
+});
+
+test("voice: after a user edit nothing is written twice and their edit stays", () => {
+  let st = L.voiceHear(L.voiceBegin("", 0), ["fix the bug"]);
+  st = L.voiceRebase(st, "fix that bug", 12);
+  // the same utterance goes on, then a new one starts
+  st = L.voiceHear(st, ["fix the bug in login", "and test"]);
+  assert.equal(st.value, "fix that bug in login and test");
+  // a mere revision of words the user already has is dropped, later utterances still arrive
+  let r = L.voiceRebase(L.voiceHear(L.voiceBegin("", 0), ["their"]), "there", 5);
+  r = L.voiceHear(r, ["there", "ok"]);
+  assert.equal(r.value, "there ok");
+  // the user cleared the box: the old words do not come back
+  let c = L.voiceRebase(L.voiceHear(L.voiceBegin("", 0), ["secret"]), "", 0);
+  assert.equal(L.voiceHear(c, ["secret"]).value, "");
+});
+
+test("voice: restart after silence, but never in a loop", () => {
+  let g: any = null;
+  for (let i = 0; i < 2; i++) { g = L.voiceRestart(g, { heard: false, ms: 100 }); assert.equal(g.restart, true); }
+  assert.equal(L.voiceRestart(g, { heard: false, ms: 100 }).restart, false);
+  g = null;
+  for (let i = 0; i < 5; i++) { g = L.voiceRestart(g, { heard: false, ms: 8000 }); assert.equal(g.restart, true); }
+  assert.equal(L.voiceRestart(g, { heard: false, ms: 8000 }).restart, false);
+  assert.deepEqual(L.voiceRestart(g, { heard: true, ms: 100 }), { empty: 0, quick: 0, restart: true });
+});
+
+test("voice: readable errors", () => {
+  assert.match(L.voiceError("not-allowed"), /permission denied/);
+  assert.match(L.voiceError("audio-capture"), /No microphone/);
+  assert.match(L.voiceError("network"), /Network/);
+  assert.match(L.voiceError("language-not-supported", "zh-CN"), /^中文 is not supported/);
+  assert.equal(L.voiceError("no-speech"), "");
+  assert.match(L.voiceError("weird"), /weird/);
+});
