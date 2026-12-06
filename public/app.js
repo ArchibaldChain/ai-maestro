@@ -1364,7 +1364,7 @@ function renderInboxSettings() {
   const box = $("ib-browser"); box.textContent = "";
   box.append(el("h3", null, "Browser notifications"));
   if (!window.isSecureContext) {
-    box.append(para("Not available on this address. Browsers only allow notifications on a secure context: https, or localhost. Plain http over Tailscale (http://100.x.x.x:7777) is not one. Open Maestro on localhost, or put it behind HTTPS (for example with `tailscale serve`), and the toggle appears here.", "note"));
+    box.append(para("Not available on this address. Browsers only allow notifications on a secure context: https, or localhost. Plain http over Tailscale (http://100.x.x.x:7777) is not one. Open Maestro on localhost, or turn on HTTPS (docs/https.md), and the toggle appears here.", "note"));
   } else if (!("Notification" in window)) {
     box.append(para("This browser does not support notifications.", "note"));
   } else {

@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { childEnvPassthrough } from "./claude-runner.ts";
+import type { TlsConfig } from "./tls.ts";
 
 /**
  * Placeholder product name. Rename here only: it drives the data dir
@@ -70,6 +71,11 @@ export interface Config {
    * (m0-results Q, design §6.7). MAESTRO_CLAUDE_SANDBOX_DENY_READ / _ALLOW_READ: extra comma-separated paths (`~/` allowed).
    */
   claudeSandbox: { enabled: boolean; denyRead: string[]; allowRead: string[] };
+  /**
+   * Built-in HTTPS for non-loopback listeners (design §8.2, docs/https.md; default off). MAESTRO_TLS_CERT + MAESTRO_TLS_KEY: PEM files
+   * from any issuer. Or MAESTRO_TLS_TAILSCALE=<machine.tailnet.ts.net>: obtained with `tailscale cert` (MAESTRO_TAILSCALE_BIN).
+   */
+  tls: TlsConfig;
   /** Slack notifications, outbound only (design §8.6). Credentials are read from files, never from env or the DB. */
   slack: SlackConfig;
 }
@@ -94,6 +100,9 @@ export interface SlackConfig {
 const truthy = (v: string | undefined) => /^(1|true|yes|on)$/i.test((v ?? "").trim());
 
 const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+
+/** Absolute, so the same path is what gets read and what sessions are denied. */
+const filePath = (v: string | undefined) => (v?.trim() ? path.resolve(v.trim()) : undefined);
 
 function num(v: string | undefined, def: number, min: number): number {
   const n = v == null || v === "" ? def : Number(v);
@@ -120,6 +129,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     parentApprove: truthy(env.MAESTRO_PARENT_APPROVE),
     parentApproveTimeoutSec: num(env.MAESTRO_PARENT_APPROVE_TIMEOUT_SEC, 120, 0.05),
     claudeSandbox: { enabled: truthy(env.MAESTRO_CLAUDE_SANDBOX), denyRead: list(env.MAESTRO_CLAUDE_SANDBOX_DENY_READ), allowRead: list(env.MAESTRO_CLAUDE_SANDBOX_ALLOW_READ) },
+    tls: {
+      certFile: filePath(env.MAESTRO_TLS_CERT),
+      keyFile: filePath(env.MAESTRO_TLS_KEY),
+      tailscaleName: env.MAESTRO_TLS_TAILSCALE?.trim() || undefined,
+      tailscaleBin: env.MAESTRO_TAILSCALE_BIN?.trim() || "tailscale",
+    },
     slack: {
       channel: env.MAESTRO_SLACK_CHANNEL?.trim() || undefined,
       tokenFile: env.MAESTRO_SLACK_TOKEN_FILE || path.join(dataDir, "slack-token"),

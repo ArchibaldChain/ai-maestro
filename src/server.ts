@@ -50,6 +50,10 @@ function parseCookies(h: string | undefined): Record<string, string> {
   return out;
 }
 
+/** TLS on our own listener, or a reverse proxy that terminates it (it can only make the cookie stricter, so it is not verified). */
+const isHttps = (req: http.IncomingMessage) => (req.socket as { encrypted?: boolean }).encrypted === true
+  || String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase() === "https";
+
 function send(res: http.ServerResponse, status: number, body: unknown) {
   const s = JSON.stringify(body);
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
@@ -154,7 +158,7 @@ export function createHandler(deps: { store: Store; manager: SessionManager; tok
       if (req.method === "POST" && p === "/api/login") {
         const body = await readJson(req);
         if (typeof body.token !== "string" || !tokenEquals(body.token.trim(), token)) throw new HttpError(401, "bad token");
-        res.setHeader("set-cookie", `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
+        res.setHeader("set-cookie", `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000${isHttps(req) ? "; Secure" : ""}`);
         return send(res, 200, { ok: true });
       }
 

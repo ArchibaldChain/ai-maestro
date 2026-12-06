@@ -1,4 +1,5 @@
-import http from "node:http";
+import fs from "node:fs";
+import type http from "node:http";
 import { APP_NAME, MCP_PATH, loadConfig } from "./config.ts";
 import { Store } from "./db.ts";
 import { SessionManager } from "./session-manager.ts";
@@ -10,6 +11,7 @@ import { loadSlack } from "./slack.ts";
 import { Notifier, cleanPublicUrl } from "./notify.ts";
 import { AttentionFeed } from "./attention.ts";
 import { Inbox } from "./inbox.ts";
+import { createListener, describe, setupTls, type TlsRuntime } from "./tls.ts";
 
 const cfg = loadConfig();
 const { token, created } = loadOrCreateToken(cfg.tokenPath);
@@ -22,8 +24,20 @@ if (await tcpProbe("127.0.0.1", cfg.port, 500)) {
 // Bind only loopback + the Tailscale address; never 0.0.0.0 (design §8.2).
 const tsIP = process.env.MAESTRO_NO_TAILSCALE ? null : await detectTailscaleIP();
 
-// Slack credential files must never be readable by sessions: always-deny paths + sandbox denyRead (design §8.6).
-const secretPaths = [cfg.slack.tokenFile, cfg.slack.webhookFile];
+const log = (m: string) => console.log(`[${APP_NAME}] ${m}`);
+
+// HTTPS (design §8.2, docs/https.md): configured but unusable = do not start; never fall back to http.
+let tls: TlsRuntime | null = null;
+try { tls = await setupTls(cfg.tls, cfg.dataDir, log); }
+catch (e: any) {
+  console.error(`[${APP_NAME}] HTTPS: ${e.message}`);
+  process.exit(1);
+}
+
+// Slack credential files and the TLS private key must never be readable by sessions: always-deny paths + sandbox denyRead
+// (design §8.6, §8.2). <data dir>/tls is covered by the data dir itself; a key elsewhere (and a symlink's target) is added here.
+const tlsKeys = cfg.tls.keyFile ? [...new Set([cfg.tls.keyFile, fs.realpathSync(cfg.tls.keyFile)])] : [];
+const secretPaths = [cfg.slack.tokenFile, cfg.slack.webhookFile, ...tlsKeys];
 cfg.claudeSandbox.denyRead = [...new Set([...cfg.claudeSandbox.denyRead, ...secretPaths])];
 
 const store = new Store(cfg.dbPath, { log: (m) => console.log(`[${APP_NAME}] ${m}`) });
@@ -33,8 +47,8 @@ const manager = new SessionManager({ store, dataDir: cfg.dataDir, claudeBin: cfg
   mcpUrl: `http://127.0.0.1:${cfg.port}${MCP_PATH}`, maxDepth: cfg.maxDepth, maxChildren: cfg.maxChildren,
   parentApprove: cfg.parentApprove, parentApproveTimeoutMs: cfg.parentApproveTimeoutSec * 1000, claudeSandbox: cfg.claudeSandbox, secretPaths });
 const slack = loadSlack(cfg.slack);
-const publicUrl = cleanPublicUrl(cfg.slack.publicUrl) ?? (tsIP ? `http://${tsIP}:${cfg.port}` : undefined);
-const log = (m: string) => console.log(`[${APP_NAME}] ${m}`);
+// With HTTPS the link needs the certificate's name; the bare address would not match it.
+const publicUrl = cleanPublicUrl(cfg.slack.publicUrl) ?? (tsIP ? `${tls ? "https" : "http"}://${tls?.hostName ?? tsIP}:${cfg.port}` : undefined);
 const feed = new AttentionFeed({ store, source: manager, log });
 const inbox = new Inbox({ store, feed, source: manager, log });
 const notifier = new Notifier({ store, source: manager, feed, transport: slack.transport, status: slack.status, problem: slack.problem, detail: cfg.slack.detail, publicUrl,
@@ -43,8 +57,10 @@ const handler = createHandler({ store, manager, token, notifier, inbox });
 
 const hosts = ["127.0.0.1", ...(tsIP ? [tsIP] : [])];
 const servers: http.Server[] = [];
+const schemes = new Map<http.Server, "http" | "https">();
 for (const host of hosts) {
-  const srv = http.createServer(handler);
+  const { server: srv, scheme } = createListener(host, handler, tls);
+  schemes.set(srv, scheme);
   srv.requestTimeout = 0; // SSE connections are long-lived
   await new Promise<void>((resolve, reject) => {
     srv.once("error", reject);
@@ -76,7 +92,13 @@ console.log(`[${APP_NAME}] token file: ${cfg.tokenPath} (0600)${created ? " - ge
 if (created) console.log(`[${APP_NAME}] token: ${token}`);
 for (const s of servers) {
   const a = s.address() as { address: string; port: number };
-  console.log(`[${APP_NAME}] listening: http://${a.address}:${a.port}/   (first visit: append #token=<token>)`);
+  const scheme = schemes.get(s)!;
+  const url = scheme === "https" && tls?.hostName ? `https://${tls.hostName}:${a.port}/ (on ${a.address})` : `${scheme}://${a.address}:${a.port}/`;
+  console.log(`[${APP_NAME}] listening: ${url}   (first visit: append #token=<token>)`);
+}
+if (tls) {
+  log(`HTTPS certificate (${tls.source === "tailscale" ? "tailscale cert, renewed daily" : "files"}): ${describe(tls.store.pair)}; reloaded when the files change`);
+  if (![...schemes].some(([s, scheme]) => scheme === "https" && s.listening)) console.warn(`[${APP_NAME}] WARNING: HTTPS is configured but there is no non-loopback listener, so nothing is served over HTTPS`);
 }
 if (!tsIP) console.log(`[${APP_NAME}] ${process.env.MAESTRO_NO_TAILSCALE ? "MAESTRO_NO_TAILSCALE set" : "no Tailscale address found"}; loopback only`);
 
@@ -84,7 +106,7 @@ let stopping = false;
 const shutdown = async () => {
   if (stopping) return;
   stopping = true;
-  notifier.dispose(); inbox.dispose(); feed.dispose();
+  notifier.dispose(); inbox.dispose(); feed.dispose(); tls?.stop();
   for (const s of servers) { s.close(); s.closeAllConnections(); }
   await manager.shutdown();
   store.close();
