@@ -56,7 +56,7 @@ MAESTRO_TAILSCALE_BIN="/mnt/c/Program Files/Tailscale/tailscale.exe" \
 npm start
 ```
 
-The program prints the certificate and key to stdout, so it needs no access to the WSL filesystem. It does need WSL interop; a service manager that strips the interop environment may break the call.
+The program prints the certificate and key to stdout, so it needs no access to the WSL filesystem. It does need WSL interop. Under a systemd user service use `deploy/tailscale-wsl.sh` as `MAESTRO_TAILSCALE_BIN` (docs/deploy.md).
 
 On native Linux, `tailscale cert` needs permission to talk to `tailscaled` (for example `sudo tailscale set --operator=$USER`, once).
 

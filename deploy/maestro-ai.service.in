@@ -1,0 +1,36 @@
+# maestro-ai systemd USER service (template: deploy/install-user-service.sh renders the @...@ placeholders).
+# Rendered to ~/.config/systemd/user/@NAME@.service. Docs: docs/deploy.md
+[Unit]
+Description=Maestro (maestro-ai) daemon
+Documentation=file://@REPO@/docs/deploy.md
+# Retry forever (a crash loop is paced by RestartSec); an unattended machine should not give up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+# Minimal, explicit environment. run.sh additionally rebuilds the process environment from an allow-list
+# (HOME PATH USER LOGNAME LANG SHELL TERM + MAESTRO_*), so nothing else the user manager holds
+# (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) can reach the daemon or its CLI children.
+Environment=NODE_BIN=@NODE@
+Environment=PATH=@PATH@
+Environment=LANG=@LANG@
+Environment=TERM=xterm-256color
+# The MAESTRO_* settings live here (no secrets; 0600). A missing file is an error on purpose.
+EnvironmentFile=@ENVFILE@
+ExecStart=@REPO@/deploy/run.sh
+# Crash (signal, non-zero exit) -> restart. A clean stop (SIGTERM -> exit 0) stays stopped.
+Restart=on-failure
+RestartSec=15
+# SIGTERM makes the daemon stop its sessions, then exit(0). Give it time; then SIGKILL whatever is left.
+TimeoutStopSec=45
+KillSignal=SIGTERM
+SendSIGKILL=yes
+# control-group (the default, spelled out): on stop AND on a crash every process of the service (CLI children,
+# bubblewrap, socat, MCP helpers) is killed, so none can be left orphaned. Do not change this to "process"/"mixed".
+KillMode=control-group
+# Deliberately NO NoNewPrivileges / PrivateTmp / ProtectHome / ProtectSystem / RestrictNamespaces / SystemCallFilter:
+# bubblewrap needs user namespaces and the CLIs need the real home and /tmp (docs/deploy.md).
+
+[Install]
+WantedBy=default.target
